@@ -22,6 +22,10 @@ import {
 } from '../src/launcher/kinds/ssh.mjs';
 import { shellQuote } from '../src/launcher/fileops.mjs';
 import { stubSshCli as stubSsh } from './helpers.mjs';
+import { PROBE_SCRIPT, probeBaseline } from '../src/baseline.mjs';
+import { readFileOp, writeFileOp } from '../src/launcher/fileops.mjs';
+import { makeRunner } from '../src/launcher/run.mjs';
+import { reapScriptFor } from '../src/launcher/kinds/reapscript.mjs';
 
 const CONFIG = { host: 'box', user: 'me' };
 const DEST = 'me@box';
@@ -63,7 +67,8 @@ const CHDIR_SCRIPT = '[ -n "$1" ] && cd -P -- "$1" 2>/dev/null || { printf "code
   + ' directory to %s: %s\\n" "$1" "$(cd -P -- "$1" 2>&1)" >&2; exit 125; }; shift; exec /usr/bin/env "$@"';
 
 // The wire string for `/bin/sh -c <script> sh <dir> …rest`, quoted word by word.
-const wire = (dir, rest) => ['/bin/sh', '-c', CHDIR_SCRIPT, 'sh', dir, ...rest].map(shellQuote).join(' ');
+// The leading space is the contract: the string never begins with `'`.
+const wire = (dir, rest) => ` ${['/bin/sh', '-c', CHDIR_SCRIPT, 'sh', dir, ...rest].map(shellQuote).join(' ')}`;
 
 // What the far login shell does to the single remote string: split it into
 // words, honouring only POSIX single quotes (`'…'` and the `'\''` splice) —
@@ -198,7 +203,7 @@ test('spawnPlan: the whole argv, with the remote command as ONE element', async 
     '-o', 'ControlMaster=no',
     '-o', 'ControlPersist=600',
     '--', DEST,
-    `'/bin/sh' '-c' '${CHDIR_SCRIPT}' 'sh' '/w' '--' 'CC_REMOTE=r1' 'CC_EXEC_TOKEN=tok' 'git' 'status'`,
+    ` '/bin/sh' '-c' '${CHDIR_SCRIPT}' 'sh' '/w' '--' 'CC_REMOTE=r1' 'CC_EXEC_TOKEN=tok' 'git' 'status'`,
   ]);
   assert.equal(p.cwd, undefined, "the frame's cwd rides in the remote command, never as the host child's cwd");
   assert.equal(p.env, undefined, 'the host-side ssh client gets no env of its own');
@@ -1428,7 +1433,7 @@ test('ptyPlan: -tt not -T, LogLevel=ERROR, no escape char, plumbing on the tramp
   assert.ok(runIndex(p.args, ['-e', 'none']) !== -1);
   assert.ok(runIndex(p.args, ['-o', 'ControlMaster=no']) !== -1, 'it multiplexes when a master exists');
   assert.deepEqual(p.args.slice(-3), ['--', DEST,
-    ['/usr/bin/env', '--', 'CC_REMOTE=r1', 'CC_EXEC_TOKEN=tok', ...PTY_REQ.command].map(shellQuote).join(' ')]);
+    ` ${['/usr/bin/env', '--', 'CC_REMOTE=r1', 'CC_EXEC_TOKEN=tok', ...PTY_REQ.command].map(shellQuote).join(' ')}`]);
   assert.equal(p.env, undefined, 'no credential, no client env of its own');
   const pw = transport().ptyPlan({ ...CONFIG, password: 'pw' }, PTY_REQ);
   assert.equal(pw.env?.CODE_SYSTEM_SSH_PASSWORD, 'pw', 'a password remote still carries it in the client env');
@@ -1469,6 +1474,7 @@ test('ptyPlan: the remote string hands the far side every word byte-exact', asyn
   const r = spawnSync('/bin/sh', ['-c', p.args.at(-1)], { cwd: os.tmpdir(), env: { PATH: '/usr/bin:/bin', HOME: '/nowhere' } });
   assert.equal(r.status, 0, String(r.stderr));
   assert.deepEqual(r.stdout.toString('utf8').split('\0').slice(0, -1), values);
+  assert.notEqual(p.args.at(-1)[0], "'", 'the remote string never begins with a single quote');
 });
 
 // `PermitTTY no` on a DIRECT connection: ssh refuses the tty itself, exit 255,
@@ -1480,4 +1486,117 @@ test('classifyFailure: a refused pty request is EPTY', () => {
   assert.equal(v?.code, 'EPTY');
   assert.equal(transport().classifyFailure(CONFIG,
     { code: 255, stdout: 'x', stderr: 'PTY allocation request failed on channel 0\n' }), null, 'a command\'s own output disowns it');
+});
+
+// ── the remote string never begins with a single quote ───────────────
+
+// What a POSIX shell makes of the exact wire string, without running it: the
+// words, NUL-split, as the far login shell would hand them to the command.
+function shellTokens(remote) {
+  const r = spawnSync('/bin/sh', ['-c', `set -- ${remote}; printf "%s\\0" "$@"`],
+    { env: { PATH: '/usr/bin:/bin' } });
+  assert.equal(r.status, 0, String(r.stderr));
+  return r.stdout.toString('utf8').split('\0').slice(0, -1);
+}
+
+// A stub `ssh` that appends its LAST argument (the remote string), NUL-ended,
+// to a file and prints nothing.
+async function captureSsh(t, { out = '' } = {}) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-sshcap-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const log = path.join(dir, 'last.bin');
+  const bin = path.join(dir, 'ssh');
+  await fs.writeFile(bin, [
+    '#!/bin/sh',
+    'for a; do last=$a; done',
+    `printf '%s\\0' "$last" >> '${log}'`,
+    `printf '%s' '${out}'`,
+    '',
+  ].join('\n'), { mode: 0o755 });
+  const captured = async () => {
+    const raw = await fs.readFile(log, 'utf8').catch(() => '');
+    return raw.split('\0').slice(0, -1);
+  };
+  return { cli: [bin], captured };
+}
+
+// PINS the leading-character invariant on every builder and request shape: a
+// remote command beginning with `'` has its arguments dropped by Win32-OpenSSH
+// with Git Bash as DefaultShell.
+test('ssh remote command: never begins with a single quote, on every builder', async (t) => {
+  await withTmpdir(t);
+  const shapes = [
+    req(),
+    req({ argv: null, shell: 'echo hi' }),
+    req({ env: { PATH: '/p' } }),
+    req({ remoteId: null }),
+    req({ cwd: '/' }),
+    req({ cwd: 'rel' }),
+    req({ cwd: '' }),
+    req({ argv: ['', 'x'] }),
+    req({ argv: ['-x'] }),
+    req({ argv: ['/bin/sh', '-c', 'true'], shell: null, cwd: '/', env: null, stdinMode: 'pipe' }),
+    req({ argv: ['/bin/sh', '-c', 'true'], shell: null, cwd: '/', env: null, stdinMode: 'ignore' }),
+  ];
+  for (const r of shapes) {
+    const remote = remoteOf(plan(r));
+    assert.notEqual(remote[0], "'", `spawnPlan ${JSON.stringify(r)}`);
+  }
+  for (const remoteId of ['r1', null]) {
+    const remote = remoteOf(transport().ptyPlan(CONFIG, { ...PTY_REQ, remoteId }));
+    assert.notEqual(remote[0], "'", `ptyPlan remoteId=${remoteId}`);
+  }
+});
+
+// PINS the invariant AND the POSIX round trip on the reap path, which no plan
+// exposes: the captured string splits back to exactly shell, -c, script.
+test('reap: its remote command does not begin with a single quote and round-trips', async (t) => {
+  await withTmpdir(t);
+  for (const handle of [{ token: 'tok', remoteId: 'r1' }, { token: 'tok', remoteId: 'r1', sid: '7' }]) {
+    const stub = await captureSsh(t, { out: 'CCREAP ok 0 1\n' });
+    await createSshTransport({ cli: stub.cli }).reap(CONFIG, handle);
+    const [s] = await stub.captured();
+    assert.notEqual(s[0], "'");
+    assert.deepEqual(shellTokens(s), ['/bin/sh', '-c', reapScriptFor(handle)]);
+  }
+});
+
+// PINS that file ops and the baseline probe reach ssh through spawnPlan (via
+// run.mjs) and so inherit the invariant, with the words they intend.
+test('file ops and the baseline probe reach ssh through the same builder', async (t) => {
+  await withTmpdir(t);
+  const stub = await captureSsh(t);
+  const tr = createSshTransport({ cli: stub.cli });
+  await probeBaseline(tr, { remoteId: 'r1', config: CONFIG }, null);
+  const run = makeRunner(tr, CONFIG, 'r1');
+  await readFileOp(run, { path: '/x' }).catch(() => {});
+  await writeFileOp(run, { path: '/x', data: Buffer.from('hi') }).catch(() => {});
+  const all = await stub.captured();
+  assert.equal(all.length, 3, 'one ssh invocation per op');
+  const head = ['/bin/sh', '-c', CHDIR_SCRIPT, 'sh', '/', '--'];
+  all.forEach((s, i) => {
+    assert.notEqual(s[0], "'");
+    const w = shellTokens(s);
+    assert.deepEqual(w.slice(0, 7), [...head, 'CC_REMOTE=r1']);
+    assert.match(w[7], /^CC_EXEC_TOKEN=./);
+    assert.deepEqual(w.slice(8, 10), ['/bin/sh', '-c']);
+    if (i === 0) assert.equal(w[10], PROBE_SCRIPT);
+  });
+});
+
+// PINS quoting safety on the exec path: hostile argv survives the real
+// trampoline and `env` byte-exact, and the string splits to the intended words.
+test('spawnPlan: arbitrary argv round-trips byte-exact through a real POSIX shell', async (t) => {
+  await withTmpdir(t);
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-sshcwd-'));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const values = ['a file with spaces', 'two\nlines', 'hello — héllo', "it's", '$HOME', '*', 'A=b c', '-n', ''];
+  const argv = ['/usr/bin/printf', '%s\\0', ...values];
+  const remote = remoteOf(plan({ argv, cwd }));
+  assert.notEqual(remote[0], "'");
+  assert.deepEqual(shellTokens(remote),
+    ['/bin/sh', '-c', CHDIR_SCRIPT, 'sh', cwd, '--', 'CC_REMOTE=r1', 'CC_EXEC_TOKEN=tok', ...argv]);
+  const r = spawnSync('/bin/sh', ['-c', remote], { cwd, env: { PATH: '/usr/bin:/bin' } });
+  assert.equal(r.status, 0, String(r.stderr));
+  assert.deepEqual(r.stdout.toString('utf8').split('\0').slice(0, -1), values);
 });

@@ -659,7 +659,12 @@ The ControlPath hash appends `\0password` or `\0key:<path>` when a credential is
 set (the password value is never hashed).
 
 The remote command is a **single argv element**: every token below quoted once
-with `shellQuote` and joined with spaces.
+with `shellQuote`, joined with spaces, **and prefixed with one space**, so the
+string never begins with `'`. Win32-OpenSSH with Git for Windows' `bash.exe` as
+`DefaultShell` drops every argument after the first word of a command that
+begins with `'`; a POSIX login shell skips the blank, so Linux targets parse the
+same argv. `remoteCommand` in `kinds/ssh.mjs` is the one function that builds
+the string, for `spawnPlan`, `ptyPlan` and `reap` alike.
 
 ```
 /bin/sh -c <CHDIR_SCRIPT> sh <dir> [-i] -- [CC_REMOTE=<id>] CC_EXEC_TOKEN=<tok> <command…>
