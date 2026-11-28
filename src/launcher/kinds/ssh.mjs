@@ -18,8 +18,9 @@
 // with spaces and re-parsed by the remote user's login shell. Measured: passing
 // `/bin/sh -c 'pwd; echo $CC_REMOTE'` as separate argv elements ran
 // `/bin/sh -c pwd` and then evaluated `echo $CC_REMOTE` in the LOGIN shell,
-// where it was unset. So the whole remote command is quoted once with
-// fileops.mjs's `shellQuote` and handed over as a SINGLE argv element.
+// where it was unset. So the whole remote command is built ONCE by
+// `remoteCommand` (each word through fileops.mjs's `shellQuote`, behind one
+// leading space) and handed over as a SINGLE argv element.
 // See .wiki/gotchas/ssh-controlmaster-transport.md for every measurement.
 
 import { spawn } from 'node:child_process';
@@ -29,12 +30,23 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { asObject, cdOperand, execEnv, operand, operatorError } from './config.mjs';
+// Only `remoteCommand` may use this.
 import { shellQuote } from '../fileops.mjs';
 // The kill relay's far-side script is SHARED with `docker`: identical
 // mechanism, identical reason (a far-side child is not this process's OS
 // descendant).
 import { REAP_TAG, TOKEN_VAR, reapScriptFor } from './reapscript.mjs';
 import { PTY_ENV_BIN } from './ptyscript.mjs';
+
+// THE ONE PLACE an ssh remote command string is made. Every builder hands it
+// WORDS, never a pre-joined string.
+// The leading space: Win32-OpenSSH with Git Bash as DefaultShell drops every
+// argument after the first word of a command that BEGINS with `'` (measured),
+// and shellQuote always opens with one. A POSIX login shell skips leading
+// blanks, so Linux targets parse the identical argv.
+function remoteCommand(words) {
+  return ` ${words.map(shellQuote).join(' ')}`;
+}
 
 // THE OPERATOR SEAM for a host where the ssh invocation needs to differ (a
 // pinned config file, a wrapper). A WHOLE ARGV, JSON — not a path — because the
@@ -788,7 +800,7 @@ export function createSshTransport({ cli, env = process.env } = {}) {
       // `env` sees its arguments, so `<dir>` is no part of `env`'s option
       // section. The trampoline replaces docker's `-w`, which has no ssh
       // equivalent.
-      const remote = [
+      const remote = remoteCommand([
         CHDIR_SHELL,
         '-c',
         CHDIR_SCRIPT,
@@ -798,7 +810,7 @@ export function createSshTransport({ cli, env = process.env } = {}) {
         '--',
         ...assignments,
         ...command,
-      ].map(shellQuote).join(' ');
+      ]);
 
       return {
         file: argv0[0],
@@ -854,12 +866,12 @@ export function createSshTransport({ cli, env = process.env } = {}) {
     // for every invocation.
     ptyPlan(config, req) {
       const auth = sshAuth(config, env);
-      const remote = [
+      const remote = remoteCommand([
         PTY_ENV_BIN, '--',
         ...(req.remoteId !== null ? [`CC_REMOTE=${req.remoteId}`] : []),
         `${TOKEN_VAR}=${req.token}`,
         ...req.command,
-      ].map(shellQuote).join(' ');
+      ]);
       return {
         file: argv0[0],
         args: [
@@ -1106,7 +1118,7 @@ export function createSshTransport({ cli, env = process.env } = {}) {
 
       // The relay carries NO token in its own environment, so it cannot kill
       // itself — the token appears only inside the script it scans FOR.
-      const remote = [REAP_SHELL, '-c', reapScriptFor(handle)].map(shellQuote).join(' ');
+      const remote = remoteCommand([REAP_SHELL, '-c', reapScriptFor(handle)]);
       const auth = sshAuth(config, env);
       const res = await runSsh(
         argv0, [...sshBaseArgs(controlPath, { master: 'no', config }), ...auth.args, '--', dest, remote],

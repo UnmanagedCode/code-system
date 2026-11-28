@@ -166,6 +166,20 @@ An **ssh** target also needs a POSIX `/bin/sh` and a `/usr/bin/env` that accepts
 `-i` and `--` (BusyBox's does), and its login shell must handle POSIX single
 quotes. It does not need GNU `env --chdir`.
 
+**Windows (Win32-OpenSSH + Git for Windows).** An ssh target can be a Windows
+host when:
+
+- sshd's `DefaultShell` (registry `HKLM\SOFTWARE\OpenSSH\DefaultShell`) is Git's `bash.exe`;
+- project paths are given in POSIX form (`/c/Users/...`);
+- the card's mirror is left **off** (`null`).
+
+Known limits, found live:
+
+- A native Windows child may escape the `/proc`-based kill relay.
+- A forced `command=` in `authorized_keys` is broken under multiplexing, because Win32-OpenSSH keeps `SSH_ORIGINAL_COMMAND` stale across mux sessions.
+- A literal CR inside an argument is stripped (plain and multiplexed connections); every other string measured matched a local `/bin/sh -c` run. File contents are unaffected because they travel as base64.
+- Terminals are untested.
+
 A **Docker** target specifically needs GNU coreutils and findutils, a POSIX
 `/bin/sh`, an executable **`/bin/bash`** (the `shell` exec form is a login
 `bash -lc`), plus `base64`, `tr` and `env`.
