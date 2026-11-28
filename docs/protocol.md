@@ -666,6 +666,9 @@ begins with `'`; a POSIX login shell skips the blank, so Linux targets parse the
 same argv. `remoteCommand` in `kinds/ssh.mjs` is the one function that builds
 the string, for `spawnPlan`, `ptyPlan` and `reap` alike.
 
+The words, in order (each quoted, then joined; the wire string has the one
+leading space in front of the first):
+
 ```
 /bin/sh -c <CHDIR_SCRIPT> sh <dir> [-i] -- [CC_REMOTE=<id>] CC_EXEC_TOKEN=<tok> <command…>
 ```

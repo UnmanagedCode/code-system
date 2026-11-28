@@ -177,6 +177,7 @@ Known limits, found live:
 
 - A native Windows child may escape the `/proc`-based kill relay.
 - A forced `command=` in `authorized_keys` is broken under multiplexing, because Win32-OpenSSH keeps `SSH_ORIGINAL_COMMAND` stale across mux sessions.
+- A literal CR inside an argument is stripped (plain and multiplexed connections); every other string measured matched a local `/bin/sh -c` run. File contents are unaffected because they travel as base64.
 - Terminals are untested.
 
 A **Docker** target specifically needs GNU coreutils and findutils, a POSIX
