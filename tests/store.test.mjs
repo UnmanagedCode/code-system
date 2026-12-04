@@ -495,3 +495,13 @@ test('the startup pass quarantines too-deep and id-mismatch records, and nothing
     assert.equal((await readRemote('off-up')).record.label, 'real');
   });
 });
+
+// PINS absent-as-the-default for the channel cap: `makeRecord` writes the key
+// only when it is set, so "the default" has one spelling and no stored record
+// needs migrating when the field is introduced.
+test('makeRecord writes maxChannels only when set', () => {
+  const base = { remoteId: 'a', kind: 'docker', config: { container: 'a' } };
+  assert.equal(Object.hasOwn(makeRecord(base), 'maxChannels'), false);
+  assert.equal(Object.hasOwn(makeRecord({ ...base, maxChannels: null }), 'maxChannels'), false);
+  assert.equal(makeRecord({ ...base, maxChannels: 8 }).maxChannels, 8);
+});

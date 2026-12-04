@@ -6,8 +6,10 @@ import { brokerStatus } from './agent/supervisor.mjs';
 import { unknownBaseline } from './baseline.mjs';
 import { cardFor, publicRecord, remoteCards } from './cards.mjs';
 import {
-  REGISTERED_KINDS, createTransport, isKnownKind, kindDescriptors, mergeSecrets, mirrorsByDefault, unknownKindMessage,
+  REGISTERED_KINDS, createTransport, hasChannelPool, isKnownKind, kindDescriptors, mergeSecrets, mirrorsByDefault,
+  unknownKindMessage,
 } from './launcher/kinds/index.mjs';
+import { validateMaxChannels } from './launcher/channel.mjs';
 import { handle } from './mcp.mjs';
 import { DEFAULT_MIRROR, validateMirror } from './mirror.mjs';
 import { REQUEST_TIMEOUT_MS, readCapped, registrationState, runRegistration } from './registration.mjs';
@@ -24,6 +26,18 @@ import { deleteRemote, isValidRemoteId, makeRecord, readRemote, writeRemote } fr
 // `config` spread from the stored record. Testing `config !== undefined` here
 // therefore switched the remote off on every rename, while the form's own copy
 // promised it would not.
+// THE FRONT DOOR FOR A REMOTE'S CHANNEL CAP, shared by POST and PATCH. `null`
+// is "the default" and is never stored (makeRecord drops it). A kind with no
+// channel pool refuses any non-null value: the field would do nothing there.
+function checkMaxChannels(kind, raw) {
+  if (raw === null) return { ok: true, value: null };
+  if (!hasChannelPool(kind)) {
+    return { ok: false, error: `kind '${kind}' has no channel pool, so maxChannels does not apply` };
+  }
+  const v = validateMaxChannels(raw);
+  return v.ok ? v : { ok: false, error: v.error };
+}
+
 function sameConfig(a, b) {
   const canon = (o) => JSON.stringify(Object.fromEntries(
     Object.entries(o ?? {}).sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0))));
@@ -94,7 +108,7 @@ export function createApi(deps = {}) {
 
   r.post('/remotes', async (req, res, next) => {
     try {
-      const { remoteId, kind, label, config, mirror } = req.body ?? {};
+      const { remoteId, kind, label, config, mirror, maxChannels } = req.body ?? {};
       if (!isValidRemoteId(remoteId)) {
         return res.status(400).json({ error: `remoteId must match ^[a-z0-9][a-z0-9._-]{0,63}$ (got ${JSON.stringify(remoteId)})` });
       }
@@ -124,11 +138,16 @@ export function createApi(deps = {}) {
       const m = validateMirror(mirror === undefined && mirrorsByDefault(kind) ? DEFAULT_MIRROR : mirror);
       if (!m.ok) return res.status(400).json({ error: m.error });
 
+      // Absent or null is the default and stores no key. Before any write.
+      const cap = checkMaxChannels(kind, maxChannels ?? null);
+      if (!cap.ok) return res.status(400).json({ error: cap.error });
+
       // SWITCHED OFF ON CREATION. An ssh remote genuinely has no master until
       // `connect` runs, so a default-on gate would claim a state nobody
       // established — and the operator's next action is to connect it anyway.
       const record = makeRecord({
-        remoteId, kind, label, config: v.config, enabled: false, mirror: m.mirror, baseline: unknownBaseline(),
+        remoteId, kind, label, config: v.config, enabled: false, mirror: m.mirror, maxChannels: cap.value,
+        baseline: unknownBaseline(),
       });
       await writeRemote(record);
       res.status(201).json({ remote: publicRecord(record) });
@@ -142,7 +161,7 @@ export function createApi(deps = {}) {
     try {
       const cur = await readRemote(req.params.id);
       if (!cur.ok) return res.status(cur.reason === 'absent' ? 404 : 409).json({ error: cur.message });
-      const { label, config, mirror } = req.body ?? {};
+      const { label, config, mirror, maxChannels } = req.body ?? {};
       const record = cur.record;
       let nextConfig = record.config;
       let baseline = record.baseline;
@@ -162,6 +181,16 @@ export function createApi(deps = {}) {
         const m = validateMirror(mirror);
         if (!m.ok) return res.status(400).json({ error: m.error });
         mirrorField = m.mirror;
+      }
+      // THE CHANNEL CAP, CARRIED THROUGH EXPLICITLY and OUTSIDE the `config`
+      // branch for the mirror's reasons: a performance knob on the SAME target
+      // resets neither the gate nor the baseline. Absent keeps what is stored
+      // (even a hand-edited value); `null` removes the key.
+      let maxChannelsField = record.maxChannels;
+      if (maxChannels !== undefined) {
+        const cap = checkMaxChannels(record.kind, maxChannels);
+        if (!cap.ok) return res.status(400).json({ error: cap.error });
+        maxChannelsField = cap.value;
       }
       if (config !== undefined) {
         // BEFORE validation, so `sameConfig` sees a kept secret as unchanged and a
@@ -195,6 +224,7 @@ export function createApi(deps = {}) {
         config: nextConfig,
         enabled,
         mirror: mirrorField,
+        maxChannels: maxChannelsField,
         baseline,
         createdAt: record.createdAt,
       });

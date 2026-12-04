@@ -409,6 +409,7 @@ export class Session {
     const run = this.#channels.tryRun({
       config: state.config,
       remoteId: state.handle.remoteId,
+      maxChannels: remote?.maxChannels,
       script,
       token: req.token,
       // STREAMED, not collected: the frames go out as the bytes arrive, exactly
@@ -627,6 +628,8 @@ export class Session {
       // (a survivor holding stdout open) cannot arise. `pid` stays null; `reap`
       // works by token, not by pid.
       channels: this.#channels,
+      // Captured at open: a file op uses the cap its frame resolved.
+      maxChannels: remote?.maxChannels,
     });
     return { op, runner };
   }

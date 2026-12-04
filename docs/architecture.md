@@ -528,6 +528,14 @@ it out of `sameConfig` (`src/api.mjs`), so editing a mirror — which names the
 same target — does not reset the gate and the baseline the way a config change
 does. Validated once, at the API's front door, by `src/mirror.mjs`.
 
+**`maxChannels` sits beside `mirror`**, for the same reasons: the remote's
+channel cap (see "The held-open channel") is kind-agnostic operator policy, and
+it is outside `sameConfig`, so changing it resets neither the gate nor the
+baseline. It is **written only when set** — absent is the one spelling of "the
+default", so no record needs migrating and no `null` form is ever stored. Only a
+kind with a channel pool (`hasChannelPool`) accepts a non-null value. Validated at
+the API's front door by `validateMaxChannels` (`src/launcher/channel.mjs`).
+
 **"Read fresh per operation" is achieved by having no cache at all.**
 `readRemote` is `readFile` + `JSON.parse` on every call, with no memoisation and
 no `fs.watch`. That absence is the mechanism: the launcher holds no remote state
@@ -589,7 +597,7 @@ serves that build ("Serving and headers" below).
 | `public/theme-init.js` | standalone only: follow the OS theme. Returns at once when the bridge has set `data-cc-theme` |
 | `src/index.css` | Tailwind, cc's `@theme inline` block verbatim, the safe-area padding, and the identity-stripe set (`--cs-stripe-N`, `.stripe-N`) |
 | `src/cc-theme-fallback.css` | a one-time snapshot of cc's `web/src/themeTokens.css` inside `@layer base`, so the page is legible standalone. Embedded, cc's unlayered `/pluginTheme.css` wins. Never re-synced |
-| `src/lib/cardState.mjs` | **pure, DOM-free, plain JS with JSDoc**: every decision a card or form makes — the gate/probe vocabulary, the alerts, the drafts (`createDraft`, `editDraft`, `switchKind`, `mirrorDraft`), the request bodies (`submitRequest`, `remotePath`), `registrationView`, `stripeClass`, the routing, and the mirror form↔wire conversion |
+| `src/lib/cardState.mjs` | **pure, DOM-free, plain JS with JSDoc**: every decision a card or form makes — the gate/probe vocabulary, the alerts, the drafts (`createDraft`, `editDraft`, `switchKind`, `mirrorDraft`), the request bodies (`submitRequest`, `remotePath`), `registrationView`, `stripeClass`, the routing, the mirror form↔wire conversion and the channel-cap payload (`maxChannelsPayload`) |
 | `src/lib/api.ts` | `api(path, init)` + `ApiError` + `json(method, body)`. Throws on a `/`-led path; every request is `cache: 'no-store'` |
 | `src/lib/useRemotes.ts` | the polled data (`GET api/remotes` + `GET api/registration` in parallel) and `refresh()`; `POLL_MS` |
 | `src/lib/tone.ts` | the status palette: `TONE`, `DOT`, `GATE_ON_BUTTON`, `DANGER_BUTTON` |
@@ -646,7 +654,7 @@ button.
 - The tip is absolutely positioned under its `relative` label row; cards do not
   clip overflow.
 
-**The Advanced group** (`RemoteForm`) is a native `<details>`, and it holds **two
+**The Advanced group** (`RemoteForm`) is a native `<details>`, and it holds **three
 kinds of member**:
 
 - an **advanced config field** — a `configFields` entry flagged `advanced: true`
@@ -658,13 +666,20 @@ kinds of member**:
   exclude textarea. The draft holds **form state** — `{on, root, exclude}` with
   `exclude` as raw newline-separated text — and `mirrorPayload` / `mirrorSummary`
   convert to the wire shape and the card badge. **Changing it resets neither**.
+- the **channel cap** (`f-max-channels`, "Max parallel channels") — rendered only
+  when the kind's descriptor serves a `channelCap`. The draft holds the raw text
+  (`''` is the default); `maxChannelsPayload` omits it on create, sends `null` on
+  edit, a number for digits and the trimmed text otherwise, so the backend is the
+  only validator. Placeholder and hint are built from the served `channelCap`.
+  **Changing it resets neither**.
 
 **Open state lives in the draft, not in the checkbox.** `draft.advancedOpen` is
 `false` from `createDraft` and `advancedOpenOnEdit(remote, configFields,
 mirrorDefaults)` from `editDraft`; the `<details>` writes it back on `toggle`. A
 derived state would collapse the group under the cursor when the checkbox
 changes. `advancedOpenOnEdit` is true for a stored advanced config value (or a
-name in `storedSecrets`) or a mirror that is not exactly `mirrorDefaults`. The
+name in `storedSecrets`), a stored `maxChannels`, or a mirror that is not exactly
+`mirrorDefaults`. The
 summary's state span is `advancedSummary(draft.mirror)`, recomputed as the
 operator types. `advancedOpen` is never sent.
 
@@ -773,9 +788,17 @@ stores and resets it exactly like any other config field.
 `tests/kindmeta.test.mjs` pins that last part, so the flag cannot become a
 second, weaker class of field.
 
+`KIND_META.channelPool: true` (docker, agent) says the kind's transport offers
+`channelPlan`, so a record's `maxChannels` means something. `hasChannelPool(kind)`
+reads it — a flag rather than building a transport, because `kindDescriptors()`
+runs on every card poll and a transport factory may throw on a malformed host env.
+`tests/kindmeta.test.mjs` pins the flag to `typeof createTransport(k).channelPlan`.
+`kindDescriptors()` serves `channelCap`: `CHANNEL_CAP` for such a kind, `null`
+otherwise.
+
 **Every lookup by kind name is an own-property lookup** (`own` in
 `src/launcher/kinds/index.mjs`: `createTransport`, `secretFieldsFor`,
-`mirrorsByDefault`, `identityFieldFor`, `kindDescriptors`). A record's `kind` is
+`mirrorsByDefault`, `hasChannelPool`, `identityFieldFor`, `kindDescriptors`). A record's `kind` is
 whatever its file says, and a plain object inherits `constructor`, `__proto__`
 and the rest from `Object.prototype`, so `createTransport` answers `null` for
 those and `cardFor` takes its `unknown kind` path. The routes that act through a
@@ -837,6 +860,7 @@ surfaces.
 | `CODE_SYSTEM_FAKE_PTY` | `tests/fakeTransport.mjs` | `=1` gives `--kind fake` a `ptyPlan`, so terminals are drivable with no docker. Tests only |
 | `CODE_SYSTEM_FAKE_PTY_GATE` / `CODE_SYSTEM_FAKE_PTY_RELAY` / `CODE_SYSTEM_FAKE_RELAY_GATE` | `tests/fakeTransport.mjs` | the fake terminal's seams: hold the trampoline until a file exists; turn on the resize relay; hold the relay's `stty` until a file exists. Tests only |
 | `CODE_SYSTEM_FAKE_CHANNEL` | `tests/fakeTransport.mjs` | `=1` gives `--kind fake` a `channelPlan` over the local `/bin/sh`, so the channel's wiring is drivable with no docker. Tests only; without it every existing fake-kind test is byte-identical |
+| `CODE_SYSTEM_FAKE_CHANNEL_OPENS` | `tests/fakeTransport.mjs` | with `CODE_SYSTEM_FAKE_CHANNEL=1`: a directory each fake channel drops one file in as it starts, so `tests/channel-cap.test.mjs` counts opens live; also makes the bucket key per remote. Tests only |
 | `CC_CHECKOUT` | `tests/ccCheckout.mjs` | gates every conformance run |
 | `CODE_SYSTEM_PYTHON` | `launcher/ptyhost.mjs` → `pythonName`; `tests/agentFixture.mjs`, `tests/conformance-agent.mjs` | the python3 that runs the pty helper; in tests, also the one that runs `agent.py` (the agent suites skip loudly, naming it, without a Python ≥ 3.9) |
 | `CODE_SYSTEM_ALLOW_UNSHARED_PID` | `tests/conformance-docker.mjs` | `=1` permits the bound run when the daemon refuses `--pid=container:`. **Refused by default**: cc's suite SIGKILLs a far-side pid in this namespace, and an unoccupied low pid range is luck, not a guard |
@@ -996,10 +1020,31 @@ one-off call with no shutdown path to close a channel on.
 An op that finds no idle channel is refused **synchronously** and takes today's
 per-op spawn, so the worst case is exactly today's latency and the pool can never
 become a bottleneck; a new channel is opened in the background, one at a time, up
-to `MAX_CHANNELS_PER_TARGET` per (container, identity, remote). A channel is
+to the remote's cap per (container, identity, remote) — the record's `maxChannels`,
+else `CHANNEL_CAP.default` (`src/launcher/channel.mjs`). A channel is
 offered only after a handshake op has proved it alive — without that, a channel
 against a stopped container would be handed an op that failed `ETRANSPORT`,
 losing `classifyFailure`'s operator-facing `ENOREMOTE` message.
+
+**The cap is per remote, and live.** `StoreRemoteSource.lookup` reads the record
+fresh on every request frame and hands its raw `maxChannels` to the session, which
+passes it to `tryRun` on both entry points (`#routeToChannel`, and `makeRunner`
+for `#openFileOp`; a file op keeps the cap its frame resolved). So a change applies
+from the remote's next op, with no reconnect, re-registration or relaunch.
+
+- **Raised:** the next op that finds nothing idle grows the bucket toward the new
+  cap, one channel at a time, as above.
+- **Lowered:** the next op on that remote first retires **idle** channels above
+  the cap (`#trim`). A busy channel is never touched; a later op retires it once
+  it is idle. Leaving the extras to drain would never free them — an idle
+  channel never dies on its own.
+- **A value outside `validateMaxChannels`** (only a hand edit can store one)
+  serves at the default via `channelCapOf`. Passed raw, a string cap makes
+  `length >= cap` false for ever and the bucket grows one shell per miss without
+  bound. The card is where it gets loud: the edit form prefills it and Save
+  answers 400 quoting it.
+- **`CODE_SYSTEM_CHANNEL=0`** still removes the pool, and `maxChannels` is then
+  inert. `CHANNEL_CAP.min` is 1 so that this stays the only off switch.
 
 **A channel whose payload op FAILED is retired, not returned to the pool.** The
 ready marker guarantees the payload is *in* the pipe; nothing guarantees the op

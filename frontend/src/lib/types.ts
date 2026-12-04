@@ -17,6 +17,8 @@ export interface KindDescriptor {
   label: string;
   configFields: ConfigField[];
   mirrorByDefault: boolean;
+  /** The channel cap's bounds (`CHANNEL_CAP`), or null for a kind with no channel pool. */
+  channelCap: { min: number; default: number; max: number } | null;
 }
 
 export interface MirrorDefaults {
@@ -32,6 +34,8 @@ export interface WorkingRemote {
   config?: Record<string, unknown>;
   storedSecrets?: string[];
   mirror?: unknown;
+  /** The stored channel cap; absent means the default. Unknown because a hand edit can hold anything. */
+  maxChannels?: unknown;
   baseline?: { state: string; missing?: { capability: string; probe: string; detail: string }[] };
   reachability?: { connected: boolean; detail?: string } | null;
   broken?: undefined;
@@ -91,6 +95,8 @@ export interface Draft {
   storedSecrets?: string[];
   clear?: Record<string, boolean>;
   mirror: FormMirror | null;
+  /** The channel cap field's raw text; '' is the default. */
+  maxChannels: string;
   advancedOpen: boolean;
 }
 

@@ -36,8 +36,21 @@ export function createTransport(opts = {}) {
     // about the channel is in play. With it, the channel is this machine's own
     // `/bin/sh` — which is exactly what `docker exec -i <container> /bin/sh`
     // hands the pool, minus the container.
+    //
+    // CODE_SYSTEM_FAKE_CHANNEL_OPENS=<dir> makes each channel drop one file in
+    // <dir> as it starts, so a test can count opens live; the trailing remoteId
+    // also makes the pool's bucket key per remote, as docker's `-e CC_REMOTE`
+    // does. Unset, the plan is the plain shell above.
     ...(process.env.CODE_SYSTEM_FAKE_CHANNEL === '1' ? {
       channelPlan(_config, { remoteId = null } = {}) {
+        const opens = process.env.CODE_SYSTEM_FAKE_CHANNEL_OPENS;
+        if (opens) {
+          return {
+            file: '/bin/sh',
+            args: ['-c', ': > "$1/$$"; exec /bin/sh', 'sh', opens, remoteId ?? ''],
+            env: execEnv(null, remoteId),
+          };
+        }
         return { file: '/bin/sh', args: [], env: execEnv(null, remoteId) };
       },
     } : {}),

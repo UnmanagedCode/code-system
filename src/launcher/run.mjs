@@ -53,12 +53,13 @@ function settleResult(transport, config, { code, stdout, stderr }, resolve, reje
  * @param {object} config      the remote's kind-specific config
  * @param {string|null} remoteId
  * @param {{token?:string|null, onSpawn?:Function|null,
- *          channels?:import('./channel.mjs').ChannelPool|null}} opts
+ *          channels?:import('./channel.mjs').ChannelPool|null, maxChannels?:unknown}} opts
  *   `channels` is the held-open channel pool, when the launcher has one. It is
  *   consulted FIRST and answers `null` whenever it has nothing idle — no queue,
  *   no wait — so the worst case here is exactly the spawn below. The backend's
  *   baseline probe (src/baseline.mjs) passes none: it is a one-off call with no
- *   shutdown path to close a channel on.
+ *   shutdown path to close a channel on. `maxChannels` is the remote's raw
+ *   channel cap, forwarded to the pool, which sanitises it.
  * @returns {(req:{script:string, stdinData?:Buffer|null, signal?:AbortSignal|null})
  *            => Promise<{code:number, stdout:Buffer, stderr:string}>}
  *
@@ -68,14 +69,16 @@ function settleResult(transport, config, { code, stdout, stderr }, resolve, reje
  * instruction would be the one this launcher ignores, leaving a far-side
  * process nobody reaps.
  */
-export function makeRunner(transport, config, remoteId = null, { token = null, onSpawn = null, channels = null } = {}) {
+export function makeRunner(transport, config, remoteId = null, {
+  token = null, onSpawn = null, channels = null, maxChannels = undefined,
+} = {}) {
   return ({ script, stdinData = null, signal = null }) => {
     if (signal?.aborted) return Promise.reject(new Error('operation was closed by the client'));
     // ONE TOKEN PER CALL, minted here so BOTH paths reap by the same handle: on
     // the channel it becomes the far-side command's environment prefix, on the
     // spawn path the kind puts it there itself.
     const tok = token ?? randomBytes(12).toString('hex');
-    const viaChannel = channels?.tryRun({ config, remoteId, script, stdinData, token: tok, signal });
+    const viaChannel = channels?.tryRun({ config, remoteId, script, stdinData, token: tok, signal, maxChannels });
     if (viaChannel) {
       return viaChannel.then(res => new Promise((resolve, reject) => {
         settleResult(transport, config, res, resolve, reject);

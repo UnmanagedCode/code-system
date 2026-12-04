@@ -18,7 +18,7 @@ import {
   agentCommands, brokerLine, fillGenerated, generatedSent,
   GATE_COPY, STRIPE_COUNT, baselineNotice, gateCopy, own, cardAlert, configPayload, createDraft, editDraft, fieldLabel, gateStatus,
   mirrorDraft, mirrorPayload, mirrorSummary, probeStatus, advancedOpenOnEdit, advancedSummary, registrationView,
-  remotePath, routeFromSearch, searchForRoute, stripeClass, submitRequest, switchKind,
+  remotePath, routeFromSearch, searchForRoute, stripeClass, submitRequest, switchKind, maxChannelsPayload,
 } from '../frontend/src/lib/cardState.mjs';
 
 const remote = (over = {}) => ({
@@ -284,7 +284,7 @@ const DEFAULTS = { root: '/', exclude: ['/proc', '/dev', '/sys'] };
 test('createDraft drafts the first served kind with its mirror default, collapsed', () => {
   assert.deepEqual(createDraft([SSH, DOCKER], DEFAULTS), {
     remoteId: '', kind: 'ssh', label: '', config: {},
-    mirror: { on: true, root: '/', exclude: '/proc\n/dev\n/sys' }, advancedOpen: false,
+    mirror: { on: true, root: '/', exclude: '/proc\n/dev\n/sys' }, maxChannels: '', advancedOpen: false,
   });
   assert.equal(createDraft([{ ...DOCKER, mirrorByDefault: false }], DEFAULTS).mirror.on, false,
     'a kind that does not mirror by default starts unticked');
@@ -480,4 +480,38 @@ test('brokerLine says where the listener runs, or why not, with refusals', () =>
   assert.equal(down.level, 'err');
   assert.match(down.text, /port in use/);
   assert.deepEqual(down.refusals, ["T p:1 'g': unknown-remote"]);
+});
+
+// PINS the channel cap's draft and wire shapes. Empty is "the default": omitted
+// on create (no key stored), `null` on edit (clears a stored value); digits go
+// as a number; anything else goes verbatim so the backend's 400 quotes it; a
+// kind with no channel pool (`channelCap: null`) never sends the key; and a
+// stored value opens Advanced, like any other stored advanced value.
+test('maxChannels drafts and payloads', () => {
+  assert.ok(DOCKER.channelCap, 'docker serves a channel cap');
+  assert.equal(SSH.channelCap, null, 'ssh does not');
+  const base = { remoteId: 'app', kind: 'docker', config: { container: 'c' }, mirror: null };
+  assert.equal(editDraft(base, DOCKER, DEFAULTS).maxChannels, '', 'absent drafts as empty');
+  assert.equal(editDraft({ ...base, maxChannels: 8 }, DOCKER, DEFAULTS).maxChannels, '8');
+  assert.equal(editDraft({ ...base, maxChannels: { odd: 1 } }, DOCKER, DEFAULTS).maxChannels, '[object Object]',
+    'a hand-edited value drafts as text rather than throwing');
+  assert.equal(switchKind({ ...createDraft([DOCKER], DEFAULTS), maxChannels: '8' }, DOCKER, DEFAULTS).maxChannels, '',
+    'a kind switch clears it');
+
+  const draft = { ...createDraft([DOCKER], DEFAULTS), remoteId: 'app', config: { container: 'c' } };
+  assert.equal('maxChannels' in submitRequest('create', { ...draft, maxChannels: '' }, DOCKER).body, false,
+    'create with an empty field omits the key');
+  assert.equal(submitRequest('create', { ...draft, maxChannels: ' 8 ' }, DOCKER).body.maxChannels, 8);
+  assert.equal(submitRequest('edit', { ...draft, maxChannels: '' }, DOCKER).body.maxChannels, null,
+    'edit with an empty field clears');
+  assert.equal(submitRequest('edit', { ...draft, maxChannels: 'x' }, DOCKER).body.maxChannels, 'x');
+  for (const mode of /** @type {const} */ (['create', 'edit'])) {
+    assert.equal('maxChannels' in submitRequest(mode, { ...draft, kind: 'ssh', maxChannels: '8' }, SSH).body, false,
+      `a kind without a pool never sends it (${mode})`);
+  }
+  assert.equal(maxChannelsPayload(undefined, 'create'), undefined);
+
+  assert.equal(advancedOpenOnEdit({ ...base, maxChannels: 8 }, DOCKER.configFields, DEFAULTS), true,
+    'a stored cap opens Advanced');
+  assert.equal(advancedOpenOnEdit(base, DOCKER.configFields, DEFAULTS), false);
 });

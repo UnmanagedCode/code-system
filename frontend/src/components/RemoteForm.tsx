@@ -23,7 +23,17 @@ const MIRROR_EXCLUDE_HINT = 'One absolute path per line, in normal form. These a
   + ' are the target\'s pseudo-filesystems.';
 const EDIT_NOTE_HINT = 'Including a password, a key file or Run as: a different config may point at a different'
   + ' target, or run as a different user. Saving with every value unchanged, or editing only'
-  + ' the label or the mirror settings, does not.';
+  + ' the label, the mirror settings or Max parallel channels, does not.';
+
+/** Built from the SERVED bounds, so no value is restated here. */
+function maxChannelsHint(cap: { min: number; default: number; max: number }): string {
+  return 'How many commands code-system runs at once on this remote over held-open channels — file reads'
+    + ' and writes, and code-conductor\'s own file lookups. An operation that finds every channel busy runs'
+    + ' as its own one-off command instead; it is never queued.'
+    + ` Empty means the default (${cap.default}); ${cap.min}–${cap.max}.`
+    + ' Applies from the next operation without reconnecting; lowering it closes idle channels above the'
+    + ' new cap. Changing it does not switch this remote off.';
+}
 
 /** A label row: the label, and its "?" when the field has an explanation. The row anchors the tip. */
 function FieldHead({ inputId, label, hint }: { inputId: string; label: string; hint?: string }) {
@@ -62,6 +72,7 @@ export function RemoteForm({ mode, draft, kinds, mirrorDefaults, submitting, err
   const set = (patch: Partial<Draft>) => onChange({ ...draft, ...patch });
   const setConfig = (name: string, value: string) => set({ config: { ...draft.config, [name]: value } });
   const m = draft.mirror;
+  const cap = descriptor?.channelCap ?? null;
   const setMirror = (patch: Partial<FormMirror>) => { if (m) set({ mirror: { ...m, ...patch } }); };
 
   // A SECRET field is a password input, never prefilled (the API never returns its value, and the
@@ -200,8 +211,8 @@ export function RemoteForm({ mode, draft, kinds, mirrorDefaults, submitting, err
           never derived from the mirror checkbox, which would collapse it under the cursor. The summary
           states the mirror, so a collapsed group still says what will be advertised. The mirror half
           waits for the served defaults; the group does not, because an advanced config field has
-          nothing to prefill from. */}
-      {(m || advancedFields.length > 0) && (
+          nothing to prefill from. The channel cap renders only for a kind with a channel pool. */}
+      {(m || advancedFields.length > 0 || cap) && (
         <details
           className="group border-t pt-3"
           open={draft.advancedOpen}
@@ -217,6 +228,22 @@ export function RemoteForm({ mode, draft, kinds, mirrorDefaults, submitting, err
           </summary>
           <div className="mt-3 flex flex-col gap-3">
             {advancedFields.map(configField)}
+            {cap && (
+              <Field>
+                <FieldHead inputId="f-max-channels" label="Max parallel channels (optional)" hint={maxChannelsHint(cap)} />
+                {/* `inputMode`, not `type="number"`: a native constraint bubble would pre-empt the
+                    backend's refusal, which the form shows in its own error line. */}
+                <Input
+                  id="f-max-channels"
+                  className="font-mono"
+                  inputMode="numeric"
+                  value={draft.maxChannels ?? ''}
+                  placeholder={String(cap.default)}
+                  aria-describedby="f-max-channels-tip"
+                  onChange={(e) => set({ maxChannels: e.target.value })}
+                />
+              </Field>
+            )}
             {m && (
               <>
                 <div className="relative flex items-center gap-2">

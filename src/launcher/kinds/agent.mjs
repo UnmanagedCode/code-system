@@ -34,6 +34,8 @@ export const KIND_META = {
   // answers null for this and still throws for a kind that forgot the key.
   identityField: null,
   mirrorByDefault: true,
+  // THIS KIND OFFERS `channelPlan` (see docker.mjs's flag).
+  channelPool: true,
   configFields: [
     {
       name: 'secret',
