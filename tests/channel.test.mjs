@@ -550,6 +550,52 @@ test('lowering the cap retires idle channels above it on the next op', async (t)
   await held;
 });
 
+// PINS that a lowered cap NEVER RETIRES A BUSY CHANNEL: only idle extras go,
+// and the in-flight op finishes cleanly on the channel it started on. A trim
+// that picked any live channel would kill the busy one first — it is the
+// bucket's oldest — and fail its op ETRANSPORT.
+test('lowering the cap while an op is in flight retires only idle channels, never the busy one', async (t) => {
+  const p = pool(t, { maxPerTarget: 1 });
+  const THREE = { ...REQ, maxChannels: 3 };
+  const warm = await until(() => p.tryRun({ ...THREE, script: ':' }));
+  assert.ok(warm);
+  await warm;
+  const busy = p.tryRun({ ...THREE, script: 'sleep 2; printf done' });
+  assert.ok(busy, 'the first channel carries the busy op');
+  let busyOutcome = null;
+  const watched = busy.then(r => { busyOutcome = r; }, e => { busyOutcome = e; });
+  // BOXED, unlike `until`, which awaits what it polls: the second channel's op
+  // must still be PENDING when the third is asked for, or it would carry it.
+  const carried = async (req) => {
+    for (const deadline = Date.now() + 3_000; Date.now() < deadline;) {
+      const run = p.tryRun(req);
+      if (run) return { run };
+      await new Promise(r => setTimeout(r, 10));
+    }
+    return null;
+  };
+  const second = await carried({ ...THREE, script: 'sleep 0.3' });
+  assert.ok(second, 'a second channel opened under the cap of 3');
+  const third = await carried({ ...THREE, script: ':' });
+  assert.ok(third, 'a third channel opened while the second was still busy');
+  await Promise.all([second.run, third.run]);
+  // Two idle channels now, beside the busy one.
+  assert.equal(p.stats().channels, 3);
+  assert.equal(busyOutcome, null, 'the busy op is still in flight');
+
+  const ONE = { ...REQ, maxChannels: 1 };
+  assert.equal(p.tryRun({ ...ONE, script: ':' }), null,
+    'both idle extras were retired, and the one left is busy, so nothing carries this');
+  const res = await busy;
+  await watched;
+  assert.equal(res.code, 0, 'the busy op was never killed');
+  assert.equal(res.stdout.toString(), 'done');
+  const after = p.tryRun({ ...ONE, script: 'printf again' });
+  assert.ok(after, 'the formerly busy channel survived and carries the next op');
+  assert.equal((await after).stdout.toString(), 'again');
+  assert.equal(p.stats().channels, 3, 'and nothing was reopened to get there');
+});
+
 // PINS the REST front door's bounds, both edges and just outside them, and that
 // a refusal quotes what it was given.
 test('validateMaxChannels accepts both bounds and null, and refuses just outside them', () => {

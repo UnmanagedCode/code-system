@@ -591,3 +591,47 @@ test('a reap that could not be proved to have run is reported, and does not kill
   assert.match(warnings[0], /reap/);
   assert.match(warnings[0], /alpha/, 'and it names the remote whose far side may have leaked');
 });
+
+// PINS that an admitted `exec` hands the pool THE REMOTE'S CAP. `#routeToChannel`
+// is the pool's one direct caller in the session, and without the cap its
+// `tryRun` would grow to — and trim down to — `CHANNEL_CAP.default` whatever
+// the record says. The argv is a real admission-table row (`realpath -e`) under
+// the envelope cc's derivations carry, so the frame really reaches the pool; the
+// stub answers `null`, so it then runs on the spawn path as any miss does.
+test("an admitted exec hands the channel pool the remote's maxChannels", async () => {
+  const { Session } = await import('../src/launcher/session.mjs');
+  const CAP = 9;
+  const seen = [];
+  const channels = {
+    tryRun(args) { seen.push(args); return null; },
+    stats() { return { carried: 0, admitted: seen.length, channels: 0 }; },
+    close() {},
+  };
+  const transport = {
+    ...recordingTransport(),
+    channelPlan() { return { file: '/bin/sh', args: [] }; },
+  };
+  const out = [];
+  const session = new Session({
+    transport,
+    source: { hasRemotes: () => true, list: async () => ['alpha'], mirrorFor: () => ({ mirrorRoot: null, exclude: [] }),
+      async lookup(id) { return { ok: true, remote: { remoteId: id, config: {}, root: null, maxChannels: CAP } }; } },
+    capabilities: { processGroupSignal: false, remotes: true, remoteDescriptors: false },
+    write: f => out.push(f),
+    channels,
+    warn: () => {},
+    onFatal: (m) => { throw new Error(m); },
+  });
+  await session.deliver({ type: 'hello', protocol: 1 });
+  await session.deliver({
+    type: 'exec', id: 'adm', remoteId: 'alpha', cwd: '/', stdin: 'ignore',
+    argv: ['env', 'LC_ALL=C', 'realpath', '-e', '--', '/tmp'],
+  });
+  for (let i = 0; i < 200 && !out.some(f => f.id === 'adm' && (f.type === 'exit' || f.type === 'error')); i++) {
+    await new Promise(r => setTimeout(r, 10));
+  }
+  assert.equal(seen.length, 1, `the admitted frame was offered to the pool: ${JSON.stringify(out)}`);
+  assert.equal(seen[0].maxChannels, CAP);
+  assert.equal(seen[0].remoteId, 'alpha');
+  await session.shutdown();
+});

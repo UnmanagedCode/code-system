@@ -489,3 +489,61 @@ test('a client the helper cannot exec is an id-addressed error, reaped once by t
   assert.equal(r[0].sid, null, 'by the whole token');
   assert.equal(r[0].remoteId, 'alpha');
 });
+
+// PINS that the RESIZE RELAY rides the pool under the remote's own channel cap.
+// Without it the relay's `tryRun` falls back to `CHANNEL_CAP.default`: under a
+// lowered cap it could open a channel above it, and under a raised one its
+// `#trim` would cut the remote's idle channels back to the default. Driven
+// in-process so the pool can be a recording stub; the stub answers `null`, so
+// the relay's `stty` still runs, on the fake's spawn path.
+test("the resize relay hands the pool the remote's stored maxChannels", { skip: SKIP }, async (t) => {
+  const { Session } = await import('../src/launcher/session.mjs');
+  const { createTransport } = await import('./fakeTransport.mjs');
+  const CAP = 7;
+  // The fake reads its terminal seams when it is built, so they are set only
+  // around that call.
+  const saved = { pty: process.env.CODE_SYSTEM_FAKE_PTY, relay: process.env.CODE_SYSTEM_FAKE_PTY_RELAY };
+  process.env.CODE_SYSTEM_FAKE_PTY = '1';
+  process.env.CODE_SYSTEM_FAKE_PTY_RELAY = '1';
+  let transport;
+  try { transport = createTransport(); } finally {
+    for (const [k, v] of [['CODE_SYSTEM_FAKE_PTY', saved.pty], ['CODE_SYSTEM_FAKE_PTY_RELAY', saved.relay]]) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+  }
+  const seen = [];
+  const channels = {
+    tryRun(args) { seen.push(args); return null; },
+    stats() { return { carried: 0, admitted: seen.length, channels: 0 }; },
+    close() {},
+  };
+  const cwd = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-term-')));
+  t.after(() => fs.rm(cwd, { recursive: true, force: true }));
+  const out = [];
+  const session = new Session({
+    transport,
+    source: {
+      hasRemotes: () => true, list: async () => ['alpha'], mirrorFor: () => ({ mirrorRoot: null, exclude: [] }),
+      async lookup(id) { return { ok: true, remote: { remoteId: id, config: {}, root: null, maxChannels: CAP } }; },
+    },
+    capabilities: { processGroupSignal: true, remotes: true, remoteDescriptors: false, pty: true },
+    write: f => out.push(f),
+    channels,
+    ptyInterpreter: probe.interpreter,
+    warn: () => {},
+    onFatal: (m) => { throw new Error(m); },
+  });
+  t.after(() => session.shutdown());
+  await session.deliver({ type: 'hello', protocol: 1 });
+  await session.deliver({
+    type: 'exec', id: 't1', remoteId: 'alpha', cwd, argv: ['sh', '-c', 'stty size; read x'], pty: PTY,
+  });
+  const text = () => out.filter(f => f.id === 't1' && f.type === 'stdout')
+    .map(f => Buffer.from(f.dataB64, 'base64').toString('latin1')).join('');
+  assert.ok(await settle(() => /^24 80\r$/m.test(text()), 10_000), `the terminal started: ${JSON.stringify(text())}`);
+  assert.equal(seen.length, 0, 'nothing has asked the pool yet');
+  await session.deliver({ type: 'resize', id: 't1', cols: 100, rows: 40 });
+  assert.ok(await settle(() => seen.length > 0, 10_000), 'the relay asked the pool');
+  assert.equal(seen[0].maxChannels, CAP, 'with the cap its remote resolved');
+  await session.deliver({ type: 'close', id: 't1' });
+});

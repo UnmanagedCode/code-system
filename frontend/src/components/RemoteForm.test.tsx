@@ -540,16 +540,20 @@ describe('Max parallel channels', () => {
     expect((within(form).getByLabelText(LABEL) as HTMLInputElement).value).toBe(String(cap.max));
   });
 
-  // Invariant: the backend is the only validator — a refused cap shows its message in the form, which
-  // stays open with the typed value.
+  // Invariant: the backend is the only validator — the typed cap is SENT, verbatim, and its refusal
+  // shows inside the form, which stays open with the typed value. The stub refuses only a body that
+  // carries the typed value, so a form that dropped the cap would save and close instead.
   it("a refused cap shows the backend's message inside the form and keeps it open", async () => {
     const error = 'maxChannels must be a whole number; got "lots"';
-    const { user, form } = await openEdit('capped', {
+    const { user, form, calls } = await openEdit('capped', {
       remotes: [capped(null)],
-      reply: (path, method) => (method === 'PATCH' && path === 'api/remotes/capped' ? { status: 400, body: { error } } : null),
+      reply: (path, method, body) => (method === 'PATCH' && path === 'api/remotes/capped'
+        && (body as Record<string, unknown> | null)?.maxChannels === 'lots' ? { status: 400, body: { error } } : null),
     });
     await user.type(within(form).getByLabelText(LABEL), 'lots');
     await submit(user, form, 'Save');
+    await waitFor(() => expect(lastBody(calls, 'PATCH', 'api/remotes/capped')).toBeTruthy());
+    expect(lastBody(calls, 'PATCH', 'api/remotes/capped')!.maxChannels).toBe('lots');
     const still = cardEl('capped').querySelector('form')!;
     expect(await within(still).findByText(error)).toBeTruthy();
     expect((within(still).getByLabelText(LABEL) as HTMLInputElement).value).toBe('lots');

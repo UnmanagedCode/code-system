@@ -1027,9 +1027,13 @@ against a stopped container would be handed an op that failed `ETRANSPORT`,
 losing `classifyFailure`'s operator-facing `ENOREMOTE` message.
 
 **The cap is per remote, and live.** `StoreRemoteSource.lookup` reads the record
-fresh on every request frame and hands its raw `maxChannels` to the session, which
-passes it to `tryRun` on both entry points (`#routeToChannel`, and `makeRunner`
-for `#openFileOp`; a file op keeps the cap its frame resolved). So a change applies
+fresh on every request frame and hands its raw `maxChannels` to the session, and
+**every caller of the pool passes it to `tryRun`**: `Session.#routeToChannel`
+directly, and through `makeRunner` both `Session.#openFileOp` (`readFile` /
+`writeFile`) and `Terminals.#relay` (the resize relay). A file op keeps the cap
+its frame resolved, and a terminal the cap resolved when it opened. A new pool
+caller that omits it gets `CHANNEL_CAP.default` — and its `#trim` would cut a
+raised cap back to that. So a change applies
 from the remote's next op, with no reconnect, re-registration or relaunch.
 
 - **Raised:** the next op that finds nothing idle grows the bucket toward the new
