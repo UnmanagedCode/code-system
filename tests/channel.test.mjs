@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ChannelPool, buildOpCommand } from '../src/launcher/channel.mjs';
+import { CHANNEL_CAP, ChannelPool, buildOpCommand, validateMaxChannels } from '../src/launcher/channel.mjs';
 import { makeNonce, readFileOp, writeFileOp } from '../src/launcher/fileops.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 
@@ -462,6 +462,152 @@ test('repeated misses against a busy pool never exceed the cap', async (t) => {
   assert.ok(misses > 10, `the pool really was busy throughout: ${misses} misses`);
   assert.equal(p.stats().channels, 1, 'the cap held: no second channel was opened');
   await busy;
+});
+
+// ── the per-remote cap (`maxChannels`) ───────────────────────────────
+
+// Busy the pool's one channel, then miss against it for half a second — far
+// longer than the ~15 ms an open takes — and answer how many channels opened.
+// Every call carries `req`, so the cap under test is the one each miss sees.
+async function missHard(p, req) {
+  const warm = await until(() => p.tryRun({ ...REQ, ...req, script: ':' }));
+  assert.ok(warm, 'no channel became ready');
+  await warm;
+  const busy = p.tryRun({ ...REQ, ...req, script: 'sleep 1' });
+  assert.ok(busy, 'the warm channel must carry the busy op');
+  const until500 = Date.now() + 500;
+  while (Date.now() < until500) {
+    p.tryRun({ ...REQ, ...req, script: ':' });
+    await new Promise(r => setTimeout(r, 10));
+  }
+  const channels = p.stats().channels;
+  await busy.catch(() => {});
+  return channels;
+}
+
+// PINS that the per-call cap is what growth obeys, ABOVE the constructor's
+// fallback. With `maxChannels` ignored, the pool stays at its fallback of one.
+test('a per-call maxChannels above the constructor fallback lets the pool grow past it', async (t) => {
+  const p = pool(t, { maxPerTarget: 1 });
+  const C = { maxChannels: 2 };
+  const warm = await until(() => p.tryRun({ ...REQ, ...C, script: ':' }));
+  assert.ok(warm, 'no channel became ready');
+  await warm;
+  const busy = p.tryRun({ ...REQ, ...C, script: 'sleep 1' });
+  assert.ok(busy, 'the channel must be idle for this op');
+  let firstDone = false;
+  const settled = busy.then(() => { firstDone = true; }, () => { firstDone = true; });
+  assert.equal(p.tryRun({ ...REQ, ...C, script: ':' }), null, 'a busy pool never queues');
+  const second = await until(() => p.tryRun({ ...REQ, ...C, script: 'printf parallel' }), 3_000);
+  assert.ok(second, 'a second channel must open under the per-call cap of 2');
+  assert.equal(firstDone, false, 'and it was carried concurrently with the busy op');
+  assert.equal((await second).stdout.toString(), 'parallel');
+  assert.equal(p.stats().channels, 2);
+  await busy;
+  await settled;
+});
+
+// PINS the per-call cap BELOW the fallback. With it ignored, the default
+// fallback lets the busy pool grow a second channel within the half second.
+test('a per-call maxChannels below the fallback caps growth', async (t) => {
+  const p = pool(t);
+  assert.ok(CHANNEL_CAP.default > 1, 'the fallback must sit above the cap under test');
+  assert.equal(await missHard(p, { maxChannels: 1 }), 1, 'the per-call cap held at one channel');
+});
+
+// PINS `channelCapOf` on the growth path. Raw, `'lots'` and `NaN` never satisfy
+// `length >= cap`, so the pool grows one shell per miss without bound; `0`
+// opens none at all; `max + 1` grows past the fallback.
+test('a maxChannels outside validateMaxChannels falls back, never grows unbounded', async (t) => {
+  for (const bad of ['lots', 0, CHANNEL_CAP.max + 1, 2.5, NaN]) {
+    const p = pool(t, { maxPerTarget: 1 });
+    assert.equal(await missHard(p, { maxChannels: bad }), 1,
+      `${JSON.stringify(bad)} (${String(bad)}) falls back to the constructor's cap of one`);
+    p.close();
+  }
+});
+
+// PINS `#trim`: a lowered cap retires IDLE channels above it on the next op.
+// Without it the second idle channel stays and carries the probe op below.
+test('lowering the cap retires idle channels above it on the next op', async (t) => {
+  const p = pool(t, { maxPerTarget: 1 });
+  const TWO = { ...REQ, maxChannels: 2 };
+  const warm = await until(() => p.tryRun({ ...TWO, script: ':' }));
+  assert.ok(warm);
+  await warm;
+  const a = p.tryRun({ ...TWO, script: 'sleep 0.3' });
+  assert.ok(a, 'the first channel carries');
+  const b = await until(() => p.tryRun({ ...TWO, script: ':' }), 3_000);
+  assert.ok(b, 'a second channel opened under the cap of 2');
+  await Promise.all([a, b]);
+  assert.equal(p.stats().channels, 2, 'two channels, both idle now');
+
+  const ONE = { ...REQ, maxChannels: 1 };
+  const held = p.tryRun({ ...ONE, script: 'sleep 1' });
+  assert.ok(held, 'one channel survives the trim and carries');
+  assert.equal(p.tryRun({ ...ONE, script: ':' }), null,
+    'the other idle channel was retired, so nothing is left to carry this');
+  await held;
+});
+
+// PINS that a lowered cap NEVER RETIRES A BUSY CHANNEL: only idle extras go,
+// and the in-flight op finishes cleanly on the channel it started on. A trim
+// that picked any live channel would kill the busy one first — it is the
+// bucket's oldest — and fail its op ETRANSPORT.
+test('lowering the cap while an op is in flight retires only idle channels, never the busy one', async (t) => {
+  const p = pool(t, { maxPerTarget: 1 });
+  const THREE = { ...REQ, maxChannels: 3 };
+  const warm = await until(() => p.tryRun({ ...THREE, script: ':' }));
+  assert.ok(warm);
+  await warm;
+  const busy = p.tryRun({ ...THREE, script: 'sleep 2; printf done' });
+  assert.ok(busy, 'the first channel carries the busy op');
+  let busyOutcome = null;
+  const watched = busy.then(r => { busyOutcome = r; }, e => { busyOutcome = e; });
+  // BOXED, unlike `until`, which awaits what it polls: the second channel's op
+  // must still be PENDING when the third is asked for, or it would carry it.
+  const carried = async (req) => {
+    for (const deadline = Date.now() + 3_000; Date.now() < deadline;) {
+      const run = p.tryRun(req);
+      if (run) return { run };
+      await new Promise(r => setTimeout(r, 10));
+    }
+    return null;
+  };
+  const second = await carried({ ...THREE, script: 'sleep 0.3' });
+  assert.ok(second, 'a second channel opened under the cap of 3');
+  const third = await carried({ ...THREE, script: ':' });
+  assert.ok(third, 'a third channel opened while the second was still busy');
+  await Promise.all([second.run, third.run]);
+  // Two idle channels now, beside the busy one.
+  assert.equal(p.stats().channels, 3);
+  assert.equal(busyOutcome, null, 'the busy op is still in flight');
+
+  const ONE = { ...REQ, maxChannels: 1 };
+  assert.equal(p.tryRun({ ...ONE, script: ':' }), null,
+    'both idle extras were retired, and the one left is busy, so nothing carries this');
+  const res = await busy;
+  await watched;
+  assert.equal(res.code, 0, 'the busy op was never killed');
+  assert.equal(res.stdout.toString(), 'done');
+  const after = p.tryRun({ ...ONE, script: 'printf again' });
+  assert.ok(after, 'the formerly busy channel survived and carries the next op');
+  assert.equal((await after).stdout.toString(), 'again');
+  assert.equal(p.stats().channels, 3, 'and nothing was reopened to get there');
+});
+
+// PINS the REST front door's bounds, both edges and just outside them, and that
+// a refusal quotes what it was given.
+test('validateMaxChannels accepts both bounds and null, and refuses just outside them', () => {
+  for (const ok of [CHANNEL_CAP.min, CHANNEL_CAP.max]) {
+    assert.deepEqual(validateMaxChannels(ok), { ok: true, value: ok });
+  }
+  assert.deepEqual(validateMaxChannels(null), { ok: true, value: null });
+  for (const bad of [CHANNEL_CAP.min - 1, CHANNEL_CAP.max + 1, 2.5, '4', true, NaN]) {
+    const v = validateMaxChannels(bad);
+    assert.equal(v.ok, false, `${String(bad)} is refused`);
+    assert.ok(v.error.includes(JSON.stringify(bad)), `the error quotes ${JSON.stringify(bad)}: ${v.error}`);
+  }
 });
 
 // PINS *IDLE*, NOT TOTAL ELAPSED — the distinction the whole constant rests on.

@@ -14,7 +14,11 @@ import path from 'node:path';
 import { listRemoteIds, readRemote } from '../store.mjs';
 
 /**
- * @typedef {{remoteId:string|null, config:object, root:string|null}} ResolvedRemote
+ * @typedef {{remoteId:string|null, config:object, root:string|null, maxChannels?:unknown}} ResolvedRemote
+ *
+ * `maxChannels` is the record's channel cap, RAW: the pool sanitises it
+ * (`channelCapOf` in channel.mjs), so a hand-edited value never reaches growth
+ * unchecked. Absent means the pool's default.
  *
  * `root` is a FENCE — a path outside it is refused EACCES — and is null for a
  * target that is not fenced. It is not the mirror advertisement, which is a
@@ -132,7 +136,9 @@ export class StoreRemoteSource {
     if (gate) return gate;
     return {
       ok: true,
-      remote: { remoteId, config: rec.config ?? {}, root: null },
+      // `maxChannels` PASSED THROUGH UNVALIDATED, exactly as `config` is; read
+      // fresh per frame, which is what makes a changed cap apply with no relaunch.
+      remote: { remoteId, config: rec.config ?? {}, root: null, maxChannels: rec.maxChannels },
     };
   }
 

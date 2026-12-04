@@ -390,6 +390,7 @@ differently on save:
 | **Run as** (docker only) | a **connection config** field the kind validates and stores | **switches the remote off**, like any other config change |
 | **Port** / **Password** / **Private key file** (ssh only) | **connection config** fields the kind validates and stores | **switches the remote off**, like any other config change |
 | **Mirror root** / **Excluded paths** | operator policy beside the config | leaves the gate and the baseline alone |
+| **Max parallel channels** (docker, agent) | operator policy beside the config | leaves the gate and the baseline alone |
 
 ### What a worker can see: the mirror root
 
@@ -422,7 +423,8 @@ session root is the local image of.
   every kind, and its summary states the mirror (`Advanced · mirror /`,
   `Advanced · no mirror`), updating as the box is ticked or the root is typed. On
   edit it starts open when an advanced config value is stored (Port, Password,
-  Private key file, Run as) or the stored mirror is **custom** (a root or exclude
+  Private key file, Run as), a Max parallel channels value is stored, or the
+  stored mirror is **custom** (a root or exclude
   list other than `DEFAULT_MIRROR`); a default or absent mirror stays collapsed.
   Opening or closing it holds across redraws. Changing the create form's **Kind**
   re-applies that kind's mirror default.
@@ -440,6 +442,29 @@ session root is the local image of.
   reconnects.
 - **Editing it does not switch the remote off**, unlike editing a connection
   value — a mirror names the same target.
+
+### How many operations run at once: Max parallel channels
+
+**Max parallel channels** caps how many held-open channels code-system keeps for
+one remote — the shells that carry file reads and writes and code-conductor's own
+file lookups (`docs/architecture.md` → "The held-open channel").
+
+- **Beyond the cap, nothing waits.** An operation that finds every channel busy
+  runs as its own one-off command instead; it is never queued.
+- **Empty means the default.** The field's placeholder shows it; the default and
+  the accepted range are `CHANNEL_CAP` in `src/launcher/channel.mjs`, and the
+  field's "?" states both. A value outside the range, a fraction or anything that
+  is not a whole number is a **400** shown in the form, quoting what was typed.
+- **It applies from the remote's next operation**, with no reconnect: the
+  launcher reads the record on every request. Raising it lets the pool grow
+  toward the new cap; **lowering it closes idle channels above the new cap** on
+  the next operation, while a busy one finishes its work first.
+- **Editing it does not switch the remote off.**
+- **docker and agent only.** An ssh remote has no channel pool, so its form has
+  no such field.
+- **`CODE_SYSTEM_CHANNEL=0` overrides it**: with the pool switched off for the
+  whole launcher, every operation is a one-off command and this field does
+  nothing.
 
 ### Who the actions run as: Run as (docker)
 

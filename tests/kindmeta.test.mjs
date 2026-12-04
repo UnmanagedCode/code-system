@@ -16,8 +16,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  REGISTERED_KINDS, createTransport, exposedConfig, identityFieldFor, kindDescriptors, mirrorsByDefault,
-  withheldFieldsFor,
+  REGISTERED_KINDS, createTransport, exposedConfig, hasChannelPool, identityFieldFor, kindDescriptors,
+  mirrorsByDefault, withheldFieldsFor,
 } from '../src/launcher/kinds/index.mjs';
 import { stubDockerCli } from './helpers.mjs';
 
@@ -263,4 +263,15 @@ test('exposedConfig keeps declared fields and names everything else', () => {
   assert.deepEqual(exposedConfig('ssh', null), { config: {}, withheld: [] });
   assert.deepEqual(exposedConfig('nope', { a: 1, b: 2 }), { config: {}, withheld: ['a', 'b'] });
   assert.deepEqual(exposedConfig('constructor', { a: 1 }), { config: {}, withheld: ['a'] });
+});
+
+// PINS `KIND_META.channelPool` to the transport it describes. The flag exists
+// so the card poll never builds a transport; this is what stops it drifting
+// from whether the kind really offers `channelPlan` — a kind that grew a pool
+// with no flag would hide its cap field, one that lost it would show a dead one.
+test('a kind flags channelPool exactly when its transport offers channelPlan', () => {
+  for (const k of REGISTERED_KINDS) {
+    assert.equal(hasChannelPool(k), typeof createTransport(k).channelPlan === 'function', k);
+  }
+  assert.equal(hasChannelPool('constructor'), false, 'an inherited name is no kind');
 });

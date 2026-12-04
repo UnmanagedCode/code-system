@@ -37,6 +37,9 @@ export const KIND_META = {
   // A container's filesystem belongs to the workload, so imaging all of it is
   // the useful default. Applied AT REGISTRATION ONLY (`mirrorsByDefault`).
   mirrorByDefault: true,
+  // THIS KIND OFFERS `channelPlan`, so its card carries a channel cap
+  // (`hasChannelPool`). tests/kindmeta.test.mjs pins the flag to the method.
+  channelPool: true,
   configFields: [
     {
       name: 'container',

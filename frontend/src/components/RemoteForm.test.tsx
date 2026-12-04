@@ -38,7 +38,7 @@ describe('the add form', () => {
   it('renders one control per descriptor field, per kind, in order', async () => {
     const { user, tile } = await openAdd();
     expect(within(tile).getByRole('heading', { name: 'New remote' })).toBeTruthy();
-    expect(controlIds(tile)).toEqual(['f-id', 'f-kind', 'f-label', 'f-container', 'f-user', 'f-mirror-on', 'f-mirror-root', 'f-mirror-exclude']);
+    expect(controlIds(tile)).toEqual(['f-id', 'f-kind', 'f-label', 'f-container', 'f-user', 'f-max-channels', 'f-mirror-on', 'f-mirror-root', 'f-mirror-exclude']);
     await user.selectOptions(byId<HTMLSelectElement>(tile, 'f-kind')!, 'ssh');
     expect(controlIds(addTile())).toEqual(['f-id', 'f-kind', 'f-label', 'f-host', 'f-user', 'f-port', 'f-password', 'f-identityFile', 'f-mirror-on', 'f-mirror-root', 'f-mirror-exclude']);
     expect(within(addTile()).getByText('User (optional)')).toBeTruthy();
@@ -158,7 +158,7 @@ describe('the add form', () => {
     const { user, tile, calls } = await openAdd({ remotes: [], mirrorDefaults: null });
     expect(byId(tile, 'f-mirror-on')).toBeNull();
     expect(byId(tile, 'f-mirror-exclude')).toBeNull();
-    expect(controlIds(tile)).toEqual(['f-id', 'f-kind', 'f-label', 'f-container', 'f-user']);
+    expect(controlIds(tile)).toEqual(['f-id', 'f-kind', 'f-label', 'f-container', 'f-user', 'f-max-channels']);
     expect(byId(detailsOf(tile), 'f-user')).toBeTruthy();
     expect(detailsOf(tile).open).toBe(false);
     expect(summaryState(tile)).toBe('');
@@ -484,5 +484,79 @@ describe('submitting', () => {
     expect(calls.filter((c) => c.method !== 'GET')).toHaveLength(0);
     await user.click(screen.getByRole('button', { name: 'Add remote' }));
     expect(byId(addTile(), 'f-id')!.value).toBe('');
+  });
+});
+
+describe('Max parallel channels', () => {
+  const LABEL = 'Max parallel channels (optional)';
+  const cap = DOCKER.channelCap!;
+  const capped = (maxChannels: unknown): WorkingRemote => ({
+    remoteId: 'capped', kind: 'docker', label: 'Capped', enabled: true,
+    config: { container: 'app' }, mirror: null, maxChannels, baseline: { state: 'ok', missing: [] },
+    reachability: { connected: true, detail: 'running' },
+  });
+
+  // Invariant: a pool kind's Advanced group holds the field, its placeholder is the SERVED default
+  // (so empty visibly means the default), and its explanation is a linked, hidden tooltip.
+  it('docker Advanced holds Max parallel channels with the default as placeholder and a linked tip', async () => {
+    const { tile } = await openAdd();
+    const input = within(detailsOf(tile)).getByLabelText(LABEL) as HTMLInputElement;
+    expect(input.placeholder).toBe(String(cap.default));
+    expect(input.value).toBe('');
+    const tip = document.getElementById(input.getAttribute('aria-describedby')!)!;
+    expect(tip.getAttribute('role')).toBe('tooltip');
+    expect(tip.hidden).toBe(true);
+    expect(visibleText(tile)).not.toMatch(/never queued/);
+  });
+
+  // Invariant: a kind with no channel pool (`channelCap: null`) offers no field.
+  it('ssh has no Max parallel channels field', async () => {
+    const { tile } = await openAdd({ kinds: SSH_FIRST });
+    expect(within(tile).queryByLabelText(LABEL)).toBeNull();
+    expect(byId(tile, 'f-max-channels')).toBeNull();
+  });
+
+  // Invariant: the typed cap leaves as a NUMBER on Create; clearing a stored one sends null on Save.
+  it('Create posts the typed cap as a number; Save after clearing posts null', async () => {
+    const add = await openAdd({ remotes: [] });
+    await add.user.type(byId(add.tile, 'f-id')!, 'app');
+    await add.user.type(byId(add.tile, 'f-container')!, 'ctr');
+    await add.user.type(within(add.tile).getByLabelText(LABEL), String(cap.max));
+    await submit(add.user, add.tile, 'Create');
+    await waitFor(() => expect(lastBody(add.calls, 'POST', 'api/remotes')?.maxChannels).toBe(cap.max));
+    add.unmount();
+
+    const { user, form, calls } = await openEdit('capped', { remotes: [capped(cap.max)] });
+    await user.clear(within(form).getByLabelText(LABEL));
+    await submit(user, form, 'Save');
+    await waitFor(() => expect(lastBody(calls, 'PATCH', 'api/remotes/capped')).toBeTruthy());
+    expect(lastBody(calls, 'PATCH', 'api/remotes/capped')!.maxChannels).toBeNull();
+  });
+
+  // Invariant: a stored cap opens Advanced on edit, prefilled with the stored value.
+  it('a stored cap opens Advanced prefilled', async () => {
+    const { form } = await openEdit('capped', { remotes: [capped(cap.max)] });
+    expect(detailsOf(form).open).toBe(true);
+    expect((within(form).getByLabelText(LABEL) as HTMLInputElement).value).toBe(String(cap.max));
+  });
+
+  // Invariant: the backend is the only validator — the typed cap is SENT, verbatim, and its refusal
+  // shows inside the form, which stays open with the typed value. The stub refuses only a body that
+  // carries the typed value, so a form that dropped the cap would save and close instead.
+  it("a refused cap shows the backend's message inside the form and keeps it open", async () => {
+    const error = 'maxChannels must be a whole number; got "lots"';
+    const { user, form, calls } = await openEdit('capped', {
+      remotes: [capped(null)],
+      reply: (path, method, body) => (method === 'PATCH' && path === 'api/remotes/capped'
+        && (body as Record<string, unknown> | null)?.maxChannels === 'lots' ? { status: 400, body: { error } } : null),
+    });
+    await user.type(within(form).getByLabelText(LABEL), 'lots');
+    await submit(user, form, 'Save');
+    await waitFor(() => expect(lastBody(calls, 'PATCH', 'api/remotes/capped')).toBeTruthy());
+    expect(lastBody(calls, 'PATCH', 'api/remotes/capped')!.maxChannels).toBe('lots');
+    const still = cardEl('capped').querySelector('form')!;
+    expect(await within(still).findByText(error)).toBeTruthy();
+    expect((within(still).getByLabelText(LABEL) as HTMLInputElement).value).toBe('lots');
+    expect(screen.queryByRole('region', { name: 'Notices' })).toBeNull();
   });
 });

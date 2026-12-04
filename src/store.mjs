@@ -252,7 +252,14 @@ export async function deleteRemote(id) {
 // `enabled` does: it is KIND-AGNOSTIC OPERATOR POLICY, not connection details
 // the kind owns and the store must never inspect. `null` is opted out.
 // src/mirror.mjs validates it at the API's front door.
-export function makeRecord({ remoteId, kind, label, config, enabled = false, mirror = null, baseline = null, createdAt }) {
+//
+// `maxChannels` (the remote's channel cap) is the same kind of operator policy
+// and sits beside `mirror`. It is WRITTEN ONLY WHEN SET: absent is the one
+// spelling of "the default", so no record needs migrating and no `null` form
+// exists. src/launcher/channel.mjs `validateMaxChannels` checks it at the API.
+export function makeRecord({
+  remoteId, kind, label, config, enabled = false, mirror = null, maxChannels = null, baseline = null, createdAt,
+}) {
   const now = new Date().toISOString();
   return {
     schema: SCHEMA,
@@ -262,6 +269,7 @@ export function makeRecord({ remoteId, kind, label, config, enabled = false, mir
     config: config ?? {},
     enabled: enabled === true,
     mirror: mirror ?? null,
+    ...(maxChannels == null ? {} : { maxChannels }),
     baseline: baseline ?? { state: 'unknown', fingerprint: null, missing: [], checkedAt: null },
     createdAt: createdAt ?? now,
     updatedAt: now,

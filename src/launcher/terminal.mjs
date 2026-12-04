@@ -176,6 +176,10 @@ export class Terminals {
       id,
       nonce,
       config: remote?.config ?? {},
+      // The remote's raw channel cap, resolved with the frame that opened the
+      // terminal: the resize relay rides the same pool as every other op on
+      // this remote, so it must obey (and never trim to) any cap but this one.
+      maxChannels: remote?.maxChannels,
       handle: { pid: null, token, remoteId, sid: null },
       started: false,
       closed: false,
@@ -356,7 +360,9 @@ export class Terminals {
   // it held; it never wedges the terminal.
   async #relay(t) {
     t.relaying = true;
-    const run = makeRunner(this.#transport, t.config, t.handle.remoteId, { channels: this.#channels });
+    const run = makeRunner(this.#transport, t.config, t.handle.remoteId, {
+      channels: this.#channels, maxChannels: t.maxChannels,
+    });
     while (t.size && !t.closed) {
       const { cols, rows } = t.size;
       t.size = null;

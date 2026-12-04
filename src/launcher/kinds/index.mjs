@@ -13,6 +13,7 @@ import { KIND_META as DOCKER_META, createDockerTransport } from './docker.mjs';
 import { createHostTransport } from './host.mjs';
 import { KIND_META as SSH_META, createSshTransport } from './ssh.mjs';
 import { asObject } from './config.mjs';
+import { CHANNEL_CAP } from '../channel.mjs';
 
 /**
  * @typedef {object} Transport
@@ -197,6 +198,9 @@ export function kindDescriptors(kinds = REGISTERED_KINDS) {
     }
     return {
       kind, label: meta.label, configFields: meta.configFields, mirrorByDefault: meta.mirrorByDefault === true,
+      // The form's channel-cap bounds come from the ONE constant, and only for
+      // a kind that has a pool to cap.
+      channelCap: hasChannelPool(kind) ? CHANNEL_CAP : null,
     };
   });
 }
@@ -285,6 +289,18 @@ export function mergeSecrets(kind, incoming, stored) {
  */
 export function mirrorsByDefault(kind) {
   return own(METAS, kind)?.mirrorByDefault === true;
+}
+
+/**
+ * Does this kind hold channels open (`Transport.channelPlan`), so that a
+ * record's `maxChannels` means something? Read off `KIND_META.channelPool`
+ * rather than by building a transport: `kindDescriptors()` runs on every card
+ * poll, and a transport factory may throw on a malformed host env.
+ *
+ * NEVER THROWS: a kind with no flag, or no meta, has no pool.
+ */
+export function hasChannelPool(kind) {
+  return own(METAS, kind)?.channelPool === true;
 }
 
 /**

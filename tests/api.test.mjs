@@ -7,7 +7,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_MIRROR } from '../src/mirror.mjs';
-import { SCHEMA } from '../src/store.mjs';
+import { SCHEMA, readRemote } from '../src/store.mjs';
+import { CHANNEL_CAP } from '../src/launcher/channel.mjs';
 import { createTransport } from '../src/launcher/kinds/index.mjs';
 import { operatorError } from '../src/launcher/kinds/config.mjs';
 import { dockerOverrideArgv } from '../src/launcher/kinds/dockerCli.mjs';
@@ -1227,4 +1228,111 @@ test('rotating an agent secret resets the gate and the baseline; a rename does n
   assert.equal(after.config.secret, NEW);
   assert.equal(after.enabled, false, 'a new secret switches the card off');
   assert.equal(after.baseline.state, 'unknown', 'and forgets the baseline verdict');
+});
+
+// ── the channel cap (`maxChannels`) ──────────────────────────────────
+
+// PINS that both bounds are storable, on both kinds that have a channel pool,
+// and that the card carries what was stored.
+test('POST stores maxChannels at both bounds', async (t) => {
+  const { call, store } = await withApi(t);
+  const d = await call('POST', '/remotes', {
+    remoteId: 'lo', kind: 'docker', config: { container: 'a' }, maxChannels: CHANNEL_CAP.min,
+  });
+  assert.equal(d.status, 201, JSON.stringify(d.body));
+  assert.equal(d.body.remote.maxChannels, CHANNEL_CAP.min, 'the card carries it');
+  assert.equal((await stored(store, 'lo')).maxChannels, CHANNEL_CAP.min);
+
+  const a = await call('POST', '/remotes', {
+    remoteId: 'hi', kind: 'agent', config: { secret: AGENT_SECRET }, maxChannels: CHANNEL_CAP.max,
+  });
+  assert.equal(a.status, 201, JSON.stringify(a.body));
+  assert.equal(a.body.remote.maxChannels, CHANNEL_CAP.max);
+  assert.equal((await stored(store, 'hi')).maxChannels, CHANNEL_CAP.max);
+});
+
+// PINS the front door: just outside either bound, a fraction and a numeric
+// STRING are each refused, quoting the value, before anything is written.
+test('POST refuses maxChannels outside the bounds and writes nothing', async (t) => {
+  const { call } = await withApi(t);
+  for (const bad of [CHANNEL_CAP.min - 1, CHANNEL_CAP.max + 1, 2.5, '8']) {
+    const res = await call('POST', '/remotes', {
+      remoteId: 'app', kind: 'docker', config: { container: 'a' }, maxChannels: bad,
+    });
+    assert.equal(res.status, 400, `${JSON.stringify(bad)} is refused`);
+    assert.ok(res.body.error.includes(JSON.stringify(bad)), `the error quotes the value: ${res.body.error}`);
+    assert.equal((await readRemote('app')).reason, 'absent', 'and nothing was written');
+  }
+});
+
+// PINS absent-means-default: no key is written, so "the default" has exactly
+// one spelling on disk and no record ever needs migrating.
+test('POST without maxChannels stores no key', async (t) => {
+  const { call, store } = await withApi(t);
+  assert.equal((await call('POST', '/remotes', { remoteId: 'a', kind: 'docker', config: { container: 'a' } })).status, 201);
+  assert.equal(Object.hasOwn(await stored(store, 'a'), 'maxChannels'), false);
+  assert.equal((await call('POST', '/remotes', {
+    remoteId: 'b', kind: 'docker', config: { container: 'b' }, maxChannels: null,
+  })).status, 201);
+  assert.equal(Object.hasOwn(await stored(store, 'b'), 'maxChannels'), false, 'an explicit null stores no key either');
+});
+
+// PINS that a kind with no channel pool refuses the field rather than storing
+// a value that would do nothing; `null` (the default) is harmless everywhere.
+test('POST maxChannels on ssh is refused by kind', async (t) => {
+  const { call } = await withApi(t);
+  const bad = await call('POST', '/remotes', {
+    remoteId: 's', kind: 'ssh', config: { host: 'h' }, maxChannels: CHANNEL_CAP.default,
+  });
+  assert.equal(bad.status, 400);
+  assert.match(bad.body.error, /'ssh'/);
+  assert.equal((await readRemote('s')).reason, 'absent');
+  const ok = await call('POST', '/remotes', { remoteId: 's', kind: 'ssh', config: { host: 'h' }, maxChannels: null });
+  assert.equal(ok.status, 201);
+});
+
+// PINS the PATCH contract: the cap rides OUTSIDE `config`, so it resets
+// neither the gate nor the baseline; an omitted key keeps it (makeRecord
+// rebuilds from a field list); `null` clears it; a refusal writes nothing.
+test('PATCH maxChannels keeps the gate and the baseline', async (t) => {
+  const { call, store } = await withApi(t);
+  await call('POST', '/remotes', { remoteId: 'app', kind: 'docker', config: { container: 'a' } });
+  const { writeFile } = (await import('node:fs')).promises;
+  const { join } = await import('node:path');
+  const seeded = {
+    ...(await stored(store, 'app')), enabled: true,
+    baseline: { state: 'ok', fingerprint: 'f', missing: [], checkedAt: 'T' },
+  };
+  await writeFile(join(store.dir, 'remotes', 'app.json'), JSON.stringify(seeded, null, 2));
+
+  const set = await call('PATCH', '/remotes/app', { maxChannels: CHANNEL_CAP.max });
+  assert.equal(set.status, 200, JSON.stringify(set.body));
+  let rec = await stored(store, 'app');
+  assert.equal(rec.maxChannels, CHANNEL_CAP.max);
+  assert.equal(rec.enabled, true, 'the gate did not move');
+  assert.deepEqual(rec.baseline, seeded.baseline, 'and neither did the baseline');
+
+  assert.equal((await call('PATCH', '/remotes/app', { label: 'Renamed' })).status, 200);
+  rec = await stored(store, 'app');
+  assert.equal(rec.maxChannels, CHANNEL_CAP.max, 'a PATCH that omits it keeps it');
+
+  const before = await stored(store, 'app');
+  const bad = await call('PATCH', '/remotes/app', { maxChannels: CHANNEL_CAP.max + 1 });
+  assert.equal(bad.status, 400);
+  assert.deepEqual(await stored(store, 'app'), before, 'a refusal leaves the record byte-for-byte as it was');
+
+  assert.equal((await call('PATCH', '/remotes/app', { maxChannels: null })).status, 200);
+  rec = await stored(store, 'app');
+  assert.equal(Object.hasOwn(rec, 'maxChannels'), false, 'null clears the key');
+  assert.equal(rec.enabled, true, 'and clearing it moves no gate either');
+});
+
+// PINS that the form's bounds come from the ONE constant, served only for a
+// kind that has a pool to cap.
+test('GET /api/kinds serves channelCap for pool kinds only', async (t) => {
+  const { call } = await withApi(t);
+  const kinds = Object.fromEntries((await call('GET', '/kinds')).body.kinds.map(k => [k.kind, k]));
+  assert.deepEqual(kinds.docker.channelCap, CHANNEL_CAP);
+  assert.deepEqual(kinds.agent.channelCap, CHANNEL_CAP);
+  assert.equal(kinds.ssh.channelCap, null);
 });

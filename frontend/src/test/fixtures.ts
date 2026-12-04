@@ -14,6 +14,8 @@ export const DOCKER: KindDescriptor = {
   label: 'Docker containers',
   // Served as a boolean on every descriptor: a new docker remote starts ticked.
   mirrorByDefault: true,
+  // The SERVED bounds, never a literal: the cap field's placeholder and hint are built from them.
+  channelCap: kindDescriptors().find((k) => k.kind === 'docker')!.channelCap,
   configFields: [
     { name: 'container', label: 'Container', required: true, placeholder: 'my-app', hint: 'the container' },
     // `advanced: true` routes this one into the Advanced group, not the connection block.

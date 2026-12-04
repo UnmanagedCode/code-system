@@ -204,6 +204,21 @@ export function configPayload(draftConfig, clears, secretNames) {
 }
 
 /**
+ * The channel cap a form submits, from the field's RAW TEXT. Empty is "the
+ * default": OMITTED on create (no key stored), `null` on edit (clears a stored
+ * value). Digits go as a number; anything else goes as the trimmed text, so the
+ * backend — the ONLY validator — refuses it with a message that quotes it.
+ * @param {string|null|undefined} text
+ * @param {'create'|'edit'} mode
+ * @returns {undefined|null|number|string}
+ */
+export function maxChannelsPayload(text, mode) {
+  const t = String(text ?? '').trim();
+  if (t === '') return mode === 'create' ? undefined : null;
+  return /^\d+$/.test(t) ? Number(t) : t;
+}
+
+/**
  * The card badge for an opted-in remote. The ROOT only: the exclude count is not
  * what an operator scans a card for, and the form is one click away.
  * @returns {null|string}
@@ -229,9 +244,9 @@ export function advancedSummary(formMirror) {
 
 /**
  * Whether the edit form opens its Advanced group: an advanced config field holds
- * a stored value, or the stored mirror is a custom one. A default or absent
- * mirror stays collapsed — the summary line already states it.
- * @param {{config?:Record<string,unknown>, storedSecrets?:string[], mirror?:unknown}} remote
+ * a stored value, a channel cap is stored, or the stored mirror is a custom one.
+ * A default or absent mirror stays collapsed — the summary line already states it.
+ * @param {{config?:Record<string,unknown>, storedSecrets?:string[], mirror?:unknown, maxChannels?:unknown}} remote
  * @param {{name:string, advanced?:boolean}[]} configFields
  * @param {{root:string, exclude:string[]}|null|undefined} mirrorDefaults
  */
@@ -241,6 +256,7 @@ export function advancedOpenOnEdit(remote, configFields, mirrorDefaults) {
     return (v !== undefined && v !== null && v !== '') || (remote?.storedSecrets ?? []).includes(name);
   };
   if ((configFields ?? []).some(f => f.advanced === true && stored(f.name))) return true;
+  if (remote?.maxChannels != null) return true;
   const m = remote?.mirror;
   if (!mirrorDefaults || !m || typeof m !== 'object') return false;
   const same = m.root === mirrorDefaults.root
@@ -337,6 +353,7 @@ export function createDraft(kinds, mirrorDefaults) {
     label: '',
     config: {},
     mirror: mirrorDraft(null, descriptor, mirrorDefaults),
+    maxChannels: '',
     advancedOpen: false,
   };
 }
@@ -346,7 +363,9 @@ export function createDraft(kinds, mirrorDefaults) {
  * is dropped from `config`, so the form shows it blank and `configPayload` never
  * re-sends a value the operator did not type. `storedSecrets` is what tells the
  * form one is kept.
- * @param {{remoteId:string, kind:string, label?:string, config?:Record<string,unknown>, storedSecrets?:string[], mirror?:unknown}} remote
+ * The channel cap is drafted as TEXT, `''` for "the default". `String()` never
+ * throws, so a hand-edited value shows as typed and Save refuses it loudly.
+ * @param {{remoteId:string, kind:string, label?:string, config?:Record<string,unknown>, storedSecrets?:string[], mirror?:unknown, maxChannels?:unknown}} remote
  * @param {{configFields?:{name:string, secret?:boolean, advanced?:boolean}[], mirrorByDefault?:boolean}|null|undefined} descriptor
  * @param {{root:string, exclude:string[]}|null|undefined} mirrorDefaults
  */
@@ -363,13 +382,14 @@ export function editDraft(remote, descriptor, mirrorDefaults) {
     storedSecrets: [...(remote.storedSecrets ?? [])],
     clear: {},
     mirror: mirrorDraft(remote, descriptor, mirrorDefaults),
+    maxChannels: remote.maxChannels == null ? '' : String(remote.maxChannels),
     advancedOpen: advancedOpenOnEdit(remote, fields, mirrorDefaults),
   };
 }
 
 /**
- * The create form's Kind switch: the config is the old kind's, so it goes, and
- * the mirror is re-derived from the NEW kind's own default.
+ * The create form's Kind switch: the config and the channel cap are the old
+ * kind's, so they go, and the mirror is re-derived from the NEW kind's own default.
  * @template {{kind:string}} D
  * @param {D} draft
  * @param {{kind:string, mirrorByDefault?:boolean}} descriptor
@@ -377,7 +397,9 @@ export function editDraft(remote, descriptor, mirrorDefaults) {
  * @returns {D}
  */
 export function switchKind(draft, descriptor, mirrorDefaults) {
-  return { ...draft, kind: descriptor.kind, config: {}, mirror: mirrorDraft(null, descriptor, mirrorDefaults) };
+  return {
+    ...draft, kind: descriptor.kind, config: {}, mirror: mirrorDraft(null, descriptor, mirrorDefaults), maxChannels: '',
+  };
 }
 
 /**
@@ -431,15 +453,20 @@ export function remotePath(id, action) {
  * the form has no dirty-tracking. Safe because the backend's `sameConfig`
  * compares values and keeps `mirror` outside it, so re-sending an unchanged
  * record cannot reset the gate. The label goes untrimmed on edit, as typed.
+ *
+ * `maxChannels` goes only for a kind whose descriptor serves a `channelCap`
+ * (`maxChannelsPayload`), so a kind with no channel pool never sends the key.
  * @param {'create'|'edit'} mode
- * @param {{remoteId:string, kind:string, label:string, config:Record<string,unknown>, clear?:Record<string,boolean>, mirror:{on:boolean, root:string, exclude:string}|null}} draft
- * @param {{configFields?:{name:string, secret?:boolean}[]}|null|undefined} descriptor
+ * @param {{remoteId:string, kind:string, label:string, config:Record<string,unknown>, clear?:Record<string,boolean>, mirror:{on:boolean, root:string, exclude:string}|null, maxChannels?:string}} draft
+ * @param {{configFields?:{name:string, secret?:boolean}[], channelCap?:unknown}|null|undefined} descriptor
  * @returns {{method:'POST'|'PATCH', path:string, body:Record<string,unknown>}}
  */
 export function submitRequest(mode, draft, descriptor) {
   const secretNames = (descriptor?.configFields ?? []).filter(f => f.secret === true).map(f => f.name);
   const config = configPayload(draft.config, draft.clear, secretNames);
   const mirror = mirrorPayload(draft.mirror);
+  const maxChannels = descriptor?.channelCap ? maxChannelsPayload(draft.maxChannels, mode) : undefined;
+  const capKey = maxChannels !== undefined ? { maxChannels } : {};
   if (mode === 'create') {
     const label = draft.label.trim();
     return {
@@ -451,13 +478,14 @@ export function submitRequest(mode, draft, descriptor) {
         ...(label ? { label } : {}),
         config,
         ...(mirror !== undefined ? { mirror } : {}),
+        ...capKey,
       },
     };
   }
   return {
     method: 'PATCH',
     path: remotePath(draft.remoteId),
-    body: { label: draft.label, config, ...(mirror !== undefined ? { mirror } : {}) },
+    body: { label: draft.label, config, ...(mirror !== undefined ? { mirror } : {}), ...capKey },
   };
 }
 

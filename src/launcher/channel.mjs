@@ -64,12 +64,53 @@ export const CHANNEL_ENV = 'CODE_SYSTEM_CHANNEL';
 // unusable rather than reclaimed.
 export const CHANNEL_IDLE_MS = 10_000;
 
-// Channels per (container, user, remoteId). A single `sh` is strictly
-// sequential, so without lazy growth any concurrency in cc's lookups would leave
-// all but one op on the slow path. Four idle shells per container is the same
-// order as the transient exec clients today's code creates and destroys per op.
-// A module constant, not a config knob.
-export const MAX_CHANNELS_PER_TARGET = 4;
+// THE BOUNDS OF A REMOTE'S CHANNEL CAP — how many channels one pool bucket, one
+// (container, user, remoteId), may hold. The operator sets it per remote as the
+// record's top-level `maxChannels`; absent means `default`.
+//
+// `default`: a single `sh` is strictly sequential, so without lazy growth any
+// concurrency in cc's lookups would leave all but one op on the slow path. Four
+// idle shells per container is the same order as the transient exec clients
+// the per-op path creates and destroys.
+//
+// `min` IS 1, NOT 0: `CODE_SYSTEM_CHANNEL=0` is the one off switch, and the
+// conformance suite's off arm rests on it being the only one.
+//
+// `max`: each channel holds one host process for its whole life (a docker CLI
+// client, or a node bridge for `agent`), and each agent channel also holds one
+// stream of the agent's `maxStreamsPerSession` (agent/agent.py `PROTOCOL`). The
+// ceiling sits well below that stream limit.
+export const CHANNEL_CAP = Object.freeze({ min: 1, default: 4, max: 16 });
+
+/**
+ * THE STRICT CHECK, the REST front door's. `null` is "the default"; anything
+ * else must be a whole number inside `CHANNEL_CAP`. A string such as `"8"` is
+ * refused, never coerced.
+ *
+ * @returns {{ok:true, value:number|null}|{ok:false, error:string}}
+ */
+export function validateMaxChannels(raw) {
+  if (raw === null) return { ok: true, value: null };
+  if (Number.isInteger(raw) && raw >= CHANNEL_CAP.min && raw <= CHANNEL_CAP.max) return { ok: true, value: raw };
+  return {
+    ok: false,
+    error: `maxChannels must be a whole number from ${CHANNEL_CAP.min} to ${CHANNEL_CAP.max},`
+      + ` or null for the default (${CHANNEL_CAP.default}); got ${JSON.stringify(raw)}`,
+  };
+}
+
+/**
+ * THE LENIENT READ, the pool's: a stored value `validateMaxChannels` accepts,
+ * else `fallback`. Absent and a hand-edited bad value share one rule — the card
+ * is where a bad value gets loud (its edit form prefills it and Save refuses it).
+ *
+ * THIS GUARD IS LOAD-BEARING. A raw string cap makes `length >= "lots"` false
+ * for ever, so the bucket would grow one shell per miss without bound.
+ */
+export function channelCapOf(raw, fallback) {
+  const v = validateMaxChannels(raw ?? null);
+  return v.ok && v.value !== null ? v.value : fallback;
+}
 
 // How much of a stdin payload is handed to the channel at a time. It is not a
 // throughput knob — the whole payload could be written in one call — it is the
@@ -184,7 +225,7 @@ export class ChannelPool {
 
   constructor({
     transport, idleMs = CHANNEL_IDLE_MS,
-    maxPerTarget = MAX_CHANNELS_PER_TARGET, enabled = true,
+    maxPerTarget = CHANNEL_CAP.default, enabled = true,
   }) {
     this.#transport = transport;
     this.#idleMs = idleMs;
@@ -207,11 +248,15 @@ export class ChannelPool {
    * whoever comes next — so the worst case is exactly today's latency and the
    * pool can never become a bottleneck.
    *
+   * `maxChannels` IS THIS REMOTE'S CAP, read off its record on every request
+   * frame, so a change applies from the next op with no relaunch. Sanitised by
+   * `channelCapOf`; the constructor's `maxPerTarget` is the fallback.
+   *
    * @returns {Promise<{code:number, stdout:Buffer, stderr:string}>|null}
    */
   tryRun({
     config, remoteId = null, script, stdinData = null, token,
-    signal = null, collect = true, onStdout = null, onStderr = null,
+    signal = null, collect = true, onStdout = null, onStderr = null, maxChannels = undefined,
   }) {
     if (!this.#enabled || this.#closed) return null;
     this.#admitted += 1;
@@ -220,9 +265,11 @@ export class ChannelPool {
     catch { return null; }
     if (!plan) return null;
 
+    const cap = channelCapOf(maxChannels, this.#maxPerTarget);
     const bucket = this.#bucketFor(plan);
+    this.#trim(bucket, cap);
     const ch = bucket.channels.find(c => c.ready && !c.busy && !c.dead);
-    if (!ch) { this.#grow(bucket); return null; }
+    if (!ch) { this.#grow(bucket, cap); return null; }
     this.#carried += 1;
     return this.#dispatch(ch, { script, stdinData, token, signal, collect, onStdout, onStderr });
   }
@@ -258,12 +305,24 @@ export class ChannelPool {
   // Lazily, in the background, and ONE AT A TIME: an op that finds nothing idle
   // has already taken the spawn path, so a thundering herd of opens would only
   // multiply `docker exec` invocations against a target that may be gone.
-  #grow(bucket) {
+  #grow(bucket, cap) {
     if (this.#closed) return;
     if (bucket.opening > 0) return;
-    if (bucket.channels.length + bucket.opening >= this.#maxPerTarget) return;
+    if (bucket.channels.length + bucket.opening >= cap) return;
     bucket.opening += 1;
     void this.#open(bucket).finally(() => { bucket.opening -= 1; });
+  }
+
+  // A LOWERED CAP RETIRES IDLE CHANNELS ABOVE IT, on the remote's next op. An
+  // idle channel never dies on its own, so leaving the extras to "drain" would
+  // never free their host processes. A BUSY channel is never touched: its op
+  // finishes, and a later op retires it once it is idle.
+  #trim(bucket, cap) {
+    while (bucket.channels.length > cap) {
+      const idle = bucket.channels.find(c => c.ready && !c.busy && !c.dead);
+      if (!idle) return;
+      this.#kill(idle, "the remote's channel cap was lowered");
+    }
   }
 
   async #open(bucket) {
