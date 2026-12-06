@@ -9,7 +9,9 @@
   },
   "frontend": {
     "path": "/",
-    "navLabel": "Code System"
+    "navLabel": "System",
+    "category": "Runtime & systems",
+    "icon": "server"
   },
   "mcp": {
     "endpoint": "/api/mcp",
