@@ -55,11 +55,13 @@ function settleResult(transport, config, { code, stdout, stderr }, resolve, reje
  * @param {{token?:string|null, onSpawn?:Function|null,
  *          channels?:import('./channel.mjs').ChannelPool|null, maxChannels?:unknown}} opts
  *   `channels` is the held-open channel pool, when the launcher has one. It is
- *   consulted FIRST and answers `null` whenever it has nothing idle — no queue,
- *   no wait — so the worst case here is exactly the spawn below. The backend's
- *   baseline probe (src/baseline.mjs) passes none: it is a one-off call with no
- *   shutdown path to close a channel on. `maxChannels` is the remote's raw
- *   channel cap, forwarded to the pool, which sanitises it.
+ *   consulted FIRST: an op it carries may wait briefly in its bucket's queue for
+ *   a free channel (a wait that expires rejects `ETIMEDOUT` and the op never
+ *   ran), and an op it RELEASES (`null`, at once or after queueing) takes the
+ *   spawn below, whose failure the transport classifies. The backend's baseline
+ *   probe (src/baseline.mjs) passes none: it is a one-off call with no shutdown
+ *   path to close a channel on. `maxChannels` is the remote's raw channel cap,
+ *   forwarded to the pool, which sanitises it.
  * @returns {(req:{script:string, stdinData?:Buffer|null, signal?:AbortSignal|null})
  *            => Promise<{code:number, stdout:Buffer, stderr:string}>}
  *
@@ -80,9 +82,13 @@ export function makeRunner(transport, config, remoteId = null, {
     const tok = token ?? randomBytes(12).toString('hex');
     const viaChannel = channels?.tryRun({ config, remoteId, script, stdinData, token: tok, signal, maxChannels });
     if (viaChannel) {
-      return viaChannel.then(res => new Promise((resolve, reject) => {
-        settleResult(transport, config, res, resolve, reject);
-      }));
+      return viaChannel.then((res) => {
+        if (res === null) {
+          if (signal?.aborted) throw new Error('operation was closed by the client');
+          return spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData, signal });
+        }
+        return new Promise((resolve, reject) => { settleResult(transport, config, res, resolve, reject); });
+      });
     }
     return spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData, signal });
   };

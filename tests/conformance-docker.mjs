@@ -431,7 +431,8 @@ async function main() {
     }
   }
   log(`${SCRIPT}: launcher said — ${diag.sessions} session(s) reported a channel census:`
-    + ` carried ${diag.carried} of ${diag.admitted} admitted ops on ${diag.channels} channels`
+    + ` carried ${diag.carried} of ${diag.admitted} admitted ops on ${diag.channels} channels,`
+    + ` released ${diag.released} to their own exec, ${diag.expired} wait(s) expired`
     + `; ${diag.drift.length} admission-drift alarm(s)`);
   for (const line of diag.other) log(`${SCRIPT}: launcher said — ${line}`);
   log(`${SCRIPT}: ${EXPECTED.length} rows are expected not to pass`

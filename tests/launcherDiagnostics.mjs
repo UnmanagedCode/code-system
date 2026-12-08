@@ -12,9 +12,11 @@
 
 import { ADMISSION_DRIFT_WARNING, CHANNEL_CENSUS_PREFIX } from '../src/launcher/session.mjs';
 
-// The census line's numeric tail, anchored on the prefix session.mjs exports so
-// the two halves cannot disagree about the words.
-const CENSUS_RE = new RegExp(`${CHANNEL_CENSUS_PREFIX} (\\d+) of (\\d+) admitted ops on (\\d+) channels`);
+// The census line (docs/architecture.md → "The channel census line"): its head,
+// anchored on the prefix session.mjs exports so the two halves cannot disagree
+// about the words, then the phase and the key=value tail.
+const CENSUS_RE = new RegExp(`${CHANNEL_CENSUS_PREFIX} (\\d+) of (\\d+) admitted ops on (\\d+) channels`
+  + ' \\| (interim|final)((?: [a-z0-9_]+=(?:\\d+|inf))+)$');
 
 /**
  * TWO DIFFERENT JOBS, and only one of them is a guard.
@@ -24,7 +26,9 @@ const CENSUS_RE = new RegExp(`${CHANNEL_CENSUS_PREFIX} (\\d+) of (\\d+) admitted
  * per-op spawn — a change no outcome in cc's battery can show, because admission
  * fails CLOSED and the slow path is still correct. Its presence reds the run.
  *
- * The census is a MEASUREMENT: it answers "was the channel carrying ops". The
+ * The census is a MEASUREMENT: it answers "was the channel carrying ops". Only
+ * a `final` line is a session; an `interim` line is the same launcher's
+ * periodic report, parsed (so a moved format is still loud) but not summed. The
  * channel-off arm correctly produces none at all, since src/launcher/main.mjs
  * builds no pool for `CODE_SYSTEM_CHANNEL=0`, so an absent census is not a
  * problem and is not treated as one.
@@ -48,10 +52,12 @@ const CENSUS_RE = new RegExp(`${CHANNEL_CENSUS_PREFIX} (\\d+) of (\\d+) admitted
  *   a channel pool, i.e. `channelEnabled(env)`. The channel-off arm builds none
  *   (src/launcher/main.mjs), so its silence is correct and must stay silent.
  * @returns {{drift:string[], sessions:number, carried:number, admitted:number,
- *   channels:number, problems:string[], other:string[]}}
+ *   channels:number, released:number, expired:number, problems:string[], other:string[]}}
  */
 export function readLauncherDiagnostics(text, { expectCensus = false } = {}) {
-  const out = { drift: [], sessions: 0, carried: 0, admitted: 0, channels: 0, problems: [], other: [] };
+  const out = {
+    drift: [], sessions: 0, carried: 0, admitted: 0, channels: 0, released: 0, expired: 0, problems: [], other: [],
+  };
   const lines = String(text ?? '').split('\n').map(l => l.trim()).filter(Boolean);
 
   // DEDUPED: cc spawns a launcher per connection, so one standing condition
@@ -70,10 +76,14 @@ export function readLauncherDiagnostics(text, { expectCensus = false } = {}) {
       out.problems.push(`a census line this runner cannot parse — the line format moved: ${line}`);
       continue;
     }
+    if (m[4] !== 'final') continue;
+    const tail = Object.fromEntries(m[5].trim().split(' ').map(kv => kv.split('=')));
     out.sessions++;
     out.carried += Number(m[1]);
     out.admitted += Number(m[2]);
     out.channels += Number(m[3]);
+    out.released += Number(tail.released ?? 0);
+    out.expired += Number(tail.expired ?? 0);
   }
 
   if (expectCensus && out.sessions === 0) {

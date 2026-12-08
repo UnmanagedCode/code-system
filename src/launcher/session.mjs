@@ -48,6 +48,30 @@ export const ADMISSION_DRIFT_WARNING =
   'a derivation-shaped exec matched no admission row and took the per-op spawn path';
 export const CHANNEL_CENSUS_PREFIX = 'channel carried';
 
+// How often the periodic census line may go out. One a minute is fine enough to
+// watch a burst and coarse enough to be noise-free; a line is written only when
+// the counters changed since the last one, so an idle launcher writes nothing.
+export const CHANNEL_CENSUS_INTERVAL_MS = 60_000;
+
+/**
+ * THE CENSUS LINE, the one place it is composed. `phase` is `interim` (the
+ * periodic line) or `final` (the shutdown line). The format is documented in
+ * docs/architecture.md → "The channel census line", and read back by
+ * tests/launcherDiagnostics.mjs.
+ *
+ * @param {ReturnType<import('./channel.mjs').ChannelPool['stats']>} c
+ * @param {'interim'|'final'} phase
+ */
+export function censusLine(c, phase) {
+  const n = (v) => (v === Infinity ? 'inf' : String(v));
+  return `code-system launcher: ${CHANNEL_CENSUS_PREFIX} ${c.carried} of ${c.admitted}`
+    + ` admitted ops on ${c.channels} channels | ${phase}`
+    + ` released=${n(c.released)} waited=${n(c.waited)} expired=${n(c.expired)} withdrawn=${n(c.withdrawn)}`
+    + ` open_failed=${n(c.openFailed)} idle_closed=${n(c.idleClosed)} live=${n(c.live)} peak=${n(c.peak)}`
+    + ` queued=${n(c.queued)} wait_p50_ms=${n(c.waitP50Ms)} wait_p95_ms=${n(c.waitP95Ms)}`
+    + ` wait_max_ms=${n(c.waitMaxMs)} op_p50_ms=${n(c.opP50Ms)} op_p95_ms=${n(c.opP95Ms)}`;
+}
+
 const sleep = (ms) => new Promise(r => setTimeout(r, ms).unref?.());
 
 function errMsg(e) { return e instanceof Error ? e.message : String(e); }
@@ -74,6 +98,9 @@ export class Session {
   // redirects that stream to a file of its own and reads the alarm there
   // (tests/conformance-docker.mjs).
   #driftWarned = false;
+  // The periodic census timer, and the snapshot its last line reported.
+  #censusTimer = null;
+  #censusLast = null;
 
   #execs = new Map();
   #writes = new Map();
@@ -98,6 +125,7 @@ export class Session {
     // The probed python3 that runs the pty helper, or null when `pty` is not
     // advertised.
     ptyInterpreter = null,
+    censusIntervalMs = CHANNEL_CENSUS_INTERVAL_MS,
   }) {
     this.#transport = transport;
     this.#source = source;
@@ -112,6 +140,17 @@ export class Session {
       transport, write, warn, channels, interpreter: ptyInterpreter,
       reap: (config, handle) => this.#reap({ config, handle }),
     });
+    if (channels) {
+      this.#censusLast = JSON.stringify(channels.stats());
+      this.#censusTimer = setInterval(() => {
+        const c = channels.stats();
+        const key = JSON.stringify(c);
+        if (key === this.#censusLast) return;
+        this.#censusLast = key;
+        this.#warn(censusLine(c, 'interim'));
+      }, censusIntervalMs);
+      this.#censusTimer.unref?.();
+    }
   }
 
   // Frames are handled STRICTLY IN ARRIVAL ORDER. Resolving a remote is an
@@ -240,12 +279,16 @@ export class Session {
       token,
     };
 
-    // THE HELD-OPEN CHANNEL, when this frame is one of cc's own derivations and
-    // a channel is idle. Everything else — every user command, every frame
-    // carrying a deadline or a real cwd, and `removeTree` — falls through to the
-    // per-op spawn below, unchanged.
+    // THE HELD-OPEN CHANNEL, when this frame is one of cc's own derivations.
+    // Everything else — every user command, every frame carrying a deadline or a
+    // real cwd, and `removeTree` — falls through to the per-op spawn, unchanged.
     if (this.#channels && this.#routeToChannel(f, id, remote, req)) return;
+    this.#spawnExec(f, id, remote, req);
+  }
 
+  // The per-op spawn: an `exec` frame as its own host-side child.
+  #spawnExec(f, id, remote, req) {
+    const { stdinMode, token } = req;
     let plan;
     try { plan = this.#transport.spawnPlan(remote?.config ?? {}, req); }
     catch (e) { this.#fail(id, classifySpawnError(e), errMsg(e)); return; }
@@ -364,11 +407,14 @@ export class Session {
   }
 
   /**
-   * Try to put this `exec` frame on a channel. Answers whether it went.
+   * Try to put this `exec` frame on a channel. Answers whether the pool took it.
    *
-   * REFUSING IS FREE AND IS THE DEFAULT: `admits` fails closed, and a frame the
-   * pool has no idle channel for is refused synchronously, so nothing here can
-   * ever make a frame slower than the spawn path it falls back to.
+   * REFUSING IS THE DEFAULT: `admits` fails closed. An admitted frame the pool
+   * takes may WAIT in its bucket's queue for a free channel; the pool may later
+   * RELEASE it (`null`), and then it takes the per-op spawn exactly as a refused
+   * frame does. A queued frame that cc closes or signals is WITHDRAWN through
+   * `state.ac` — it never reaches a channel, so a command cc abandoned can never
+   * run later. Once dispatched, it is a channel op like any other.
    */
   #routeToChannel(f, id, remote, req) {
     const verdict = admits(f);
@@ -400,6 +446,12 @@ export class Session {
       errTail: '',
       config: remote?.config ?? {},
       handle: { pid: null, token: req.token, remoteId: remote?.remoteId ?? null },
+      // WITHDRAWS the op while it is queued; never aborted once `dispatched`.
+      ac: new AbortController(),
+      dispatched: false,
+      // The signal a queued op was terminated with, for its `exit` frame.
+      signalName: null,
+      release: () => this.#spawnExec(f, id, remote, req),
     };
     // The argv becomes a script through the same quoter fileops.mjs uses, so the
     // channel runner has ONE input shape — identical to `makeRunner`'s
@@ -418,6 +470,8 @@ export class Session {
       collect: false,
       onStdout: (b) => this.#channelChunk(id, state, 'stdout', b),
       onStderr: (b) => this.#channelChunk(id, state, 'stderr', b),
+      signal: state.ac.signal,
+      onDispatch: () => { state.dispatched = true; },
     });
     if (!run) return false;
     this.#execs.set(id, state);
@@ -446,8 +500,21 @@ export class Session {
       // `close`, `detach` or shutdown got here first. They own the reap.
       return;
     }
-    state.closed = true;
     this.#execs.delete(id);
+    if (!err && res === null) {
+      // RELEASED: the pool could not serve it, so it runs on the spawn path,
+      // which registers it under the same id.
+      state.release();
+      return;
+    }
+    state.closed = true;
+    if (err?.notStarted && state.terminated) {
+      // A `signal` withdrew it from the queue: nothing ran, so nothing may
+      // survive. `code 1` mirrors the spawn path's `code ?? 1` for a signalled
+      // child.
+      this.#write({ type: 'exit', id, code: 1, signal: state.signalName, timedOut: false });
+      return;
+    }
     if (err) {
       // THE CHANNEL DIED WITH THIS OP IN FLIGHT. `ETRANSPORT` and never a
       // retry: cc's `#derive` reads it through `spawnErrorCode` and keeps it out
@@ -503,7 +570,12 @@ export class Session {
     // — which is the whole reason the token rides as the command's env prefix —
     // so the channel survives, the op settles with its sentinel, and the slot is
     // returned to the pool.
+    //
+    // A QUEUED channel op has not run at all: it is withdrawn, and nothing is
+    // reaped. A DISPATCHED one is never aborted.
     if (state.channel) {
+      state.signalName = signal;
+      if (!state.dispatched) { state.ac.abort(); return; }
       state.orphaned = true;
       void this.#reap(state);
       return;
@@ -547,9 +619,9 @@ export class Session {
       if (state.killTimer) clearTimeout(state.killTimer);
       this.#execs.delete(id);
       this.#terminate({ ...state, closed: false }, 'SIGKILL', true);
-      // `#terminate` already reaped a CHANNEL op — that relay IS its kill, not a
-      // follow-up to one — so a second call here would only cost another round
-      // trip into the container.
+      // `#terminate` already reaped a dispatched CHANNEL op — that relay IS its
+      // kill, not a follow-up to one — and withdrew a queued one, which never
+      // ran; a second call here would only cost another round trip.
       if (!state.channel) void this.#reap(state);
     }
     this.#writes.delete(id);
@@ -823,7 +895,9 @@ export class Session {
       if (state.killTimer) clearTimeout(state.killTimer);
       // The host-side child (its group where the kind detached it) goes first,
       // then the kind reaps whatever it left on the far side. A CHANNEL op has
-      // no host-side child; the reap is the whole of its kill.
+      // no host-side child; the reap is the whole of its kill — and a QUEUED one
+      // has not run, so it is withdrawn and needs no reap.
+      if (state.channel && !state.dispatched) { state.ac.abort(); continue; }
       if (!state.channel) {
         try {
           if (state.detached && state.child.pid) process.kill(-state.child.pid, 'SIGKILL');
@@ -841,14 +915,12 @@ export class Session {
       pending.push(this.#reap(op));
     }
     this.#fileOps.clear();
+    if (this.#censusTimer) { clearInterval(this.#censusTimer); this.#censusTimer = null; }
     if (this.#channels) {
-      // THE CENSUS LINE: one line beside the reap warnings already emitted here,
+      // THE FINAL CENSUS LINE: beside the reap warnings already emitted here,
       // answering "was the channel carrying ops" for any session that ended
-      // cleanly. `channels` counts channels that OPENED — a target whose channel
-      // could never be started reports 0 and every op took the spawn path.
-      const c = this.#channels.stats();
-      this.#warn(`code-system launcher: ${CHANNEL_CENSUS_PREFIX} ${c.carried} of ${c.admitted}`
-        + ` admitted ops on ${c.channels} channels`);
+      // cleanly. Queued ops were withdrawn above, so they count as withdrawn.
+      this.#warn(censusLine(this.#channels.stats(), 'final'));
       // The channels themselves need no reap token: a shell blocked on a
       // `docker exec`'s stdin dies with its host client (measured), and closing
       // stdin ends it cleanly. In-flight channel OPS are reaped above, by their

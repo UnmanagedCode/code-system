@@ -189,7 +189,8 @@ async function main() {
   log(`${SCRIPT}: agent session ${after?.session === st.session ? 'unchanged' : `CHANGED (${after?.session ?? 'gone'})`}`
     + ` across the run; replacements ${after?.replacements ?? '?'}`);
   log(`${SCRIPT}: launcher said — ${diag.sessions} session(s) reported a channel census:`
-    + ` carried ${diag.carried} of ${diag.admitted} admitted ops on ${diag.channels} channels`
+    + ` carried ${diag.carried} of ${diag.admitted} admitted ops on ${diag.channels} channels,`
+    + ` released ${diag.released} to their own exec, ${diag.expired} wait(s) expired`
     + `; ${diag.drift.length} admission-drift alarm(s)`);
   for (const line of diag.other) log(`${SCRIPT}: launcher said — ${line}`);
   log(`${SCRIPT}: ${EXPECTED_AGENT.length} rows are expected not to pass — see`

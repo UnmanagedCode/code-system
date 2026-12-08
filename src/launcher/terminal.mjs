@@ -357,7 +357,10 @@ export class Terminals {
 
   // THE RESIZE RELAY: `stty` on the far tty, through the kind's own exec path,
   // holding input until it lands. A failed relay warns once and releases what
-  // it held; it never wedges the terminal.
+  // it held; it never wedges the terminal. A relay queued in the channel pool
+  // behind busy channels is bounded by `RELAY_TIMEOUT_MS`, well inside the
+  // pool's own `CHANNEL_WAIT_MS`: its abort withdraws it from the queue, and
+  // that is one more failed relay.
   async #relay(t) {
     t.relaying = true;
     const run = makeRunner(this.#transport, t.config, t.handle.remoteId, {

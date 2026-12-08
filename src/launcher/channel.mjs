@@ -64,12 +64,48 @@ export const CHANNEL_ENV = 'CODE_SYSTEM_CHANNEL';
 // unusable rather than reclaimed.
 export const CHANNEL_IDLE_MS = 10_000;
 
+// HOW LONG AN ADMITTED OP MAY WAIT IN ITS BUCKET'S QUEUE for a channel before
+// it fails `ETIMEDOUT` without having run.
+//
+// LOWER BOUND: above `CHANNEL_IDLE_MS` plus one open, so the waiters behind a
+// desynced channel outlive the watchdog reclaiming it and the replacement's
+// handshake (itself watchdog-bounded). UPPER BOUND: well under cc's 60 s abandon
+// (`DEFAULT_OP_TIMEOUT_MS`), so the launcher answers first, with a clear code,
+// and an op that does get a channel still has most of cc's window to run.
+// Healthy ops take 2–7 ms, so even a cap of 1 with fifteen queued clears in well
+// under 100 ms: expiry is a pathology signal, not a throttle.
+export const CHANNEL_WAIT_MS = 20_000;
+
+// HOW LONG A CHANNEL MAY SIT IDLE before it closes itself. No warm minimum.
+//
+// NOT SHORTER: a reopen costs one handshake exec (84–95 ms), the price of one op
+// on the spawn path, and an agent session's ops cluster inside a turn with model
+// gaps of seconds to tens of seconds. NOT LONGER: an idle channel holds one host
+// process (docker CLI or node bridge) and one container `sh`. NO WARM MINIMUM:
+// the launcher cannot tell a quiet bucket from a stale one (a recreated container
+// or a changed `user` is a new bucket key), so keeping even one channel warm
+// would keep every stale bucket's shell alive for ever.
+export const CHANNEL_LINGER_MS = 60_000;
+
+// AFTER THE n-TH CONSECUTIVE FAILED OPEN, no open is attempted for
+// `min(firstMs·2^(n-1), maxMs)`; a successful open resets the count.
+//
+// `firstMs` 1 s picks a restarting container up almost at once. `maxMs` 30 s caps
+// a down target at one handshake exec per 30 s per bucket instead of one per
+// miss, and is the longest the pool keeps sending ops to their own exec after
+// the target recovers — which is the unpooled path, so nothing regresses.
+export const CHANNEL_OPEN_BACKOFF = Object.freeze({ firstMs: 1_000, maxMs: 30_000 });
+
+// The census's latency histogram, in ms. A percentile is reported as its
+// bucket's UPPER BOUND: bounded memory and a deterministic line.
+export const LATENCY_BUCKETS_MS = Object.freeze([1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, Infinity]);
+
 // THE BOUNDS OF A REMOTE'S CHANNEL CAP — how many channels one pool bucket, one
 // (container, user, remoteId), may hold. The operator sets it per remote as the
 // record's top-level `maxChannels`; absent means `default`.
 //
-// `default`: a single `sh` is strictly sequential, so without lazy growth any
-// concurrency in cc's lookups would leave all but one op on the slow path. Four
+// `default`: a single `sh` is strictly sequential, so without growth any
+// concurrency in cc's lookups would queue every op behind one channel. Four
 // idle shells per container is the same order as the transient exec clients
 // the per-op path creates and destroys.
 //
@@ -104,8 +140,9 @@ export function validateMaxChannels(raw) {
  * else `fallback`. Absent and a hand-edited bad value share one rule — the card
  * is where a bad value gets loud (its edit form prefills it and Save refuses it).
  *
- * THIS GUARD IS LOAD-BEARING. A raw string cap makes `length >= "lots"` false
- * for ever, so the bucket would grow one shell per miss without bound.
+ * THIS GUARD IS LOAD-BEARING. Passed raw, an out-of-range number grows the
+ * bucket past `CHANNEL_CAP.max`, and a non-number makes the cap arithmetic `NaN`,
+ * so the bucket never opens a channel and every op waits out its wait.
  */
 export function channelCapOf(raw, fallback) {
   const v = validateMaxChannels(raw ?? null);
@@ -212,71 +249,151 @@ class Scan {
   }
 }
 
+/** A fixed-bucket latency histogram; see `LATENCY_BUCKETS_MS`. */
+class Histogram {
+  #counts = new Array(LATENCY_BUCKETS_MS.length).fill(0);
+  #total = 0;
+  max = 0;
+
+  add(ms) {
+    const v = Math.max(0, ms);
+    this.#counts[LATENCY_BUCKETS_MS.findIndex(b => v <= b)] += 1;
+    this.#total += 1;
+    if (v > this.max) this.max = v;
+  }
+
+  /** The upper bound of the bucket holding the p-th sample; 0 with no samples. */
+  percentile(p) {
+    if (this.#total === 0) return 0;
+    const rank = Math.ceil(p * this.#total);
+    let seen = 0;
+    for (let i = 0; i < this.#counts.length; i++) {
+      seen += this.#counts[i];
+      if (seen >= rank) return LATENCY_BUCKETS_MS[i];
+    }
+    return Infinity;
+  }
+}
+
+const isIdle = (c) => c.ready && !c.busy && !c.dead;
+
 export class ChannelPool {
   #transport;
   #idleMs;
   #maxPerTarget;
   #enabled;
+  #waitMs;
+  #lingerMs;
+  #backoff;
+  #now;
   #buckets = new Map();
-  #admitted = 0;
-  #carried = 0;
-  #opened = 0;
   #closed = false;
+  #n = {
+    admitted: 0, carried: 0, channels: 0, released: 0, waited: 0, expired: 0,
+    withdrawn: 0, openFailed: 0, idleClosed: 0, peak: 0,
+  };
+  #wait = new Histogram();
+  #op = new Histogram();
 
   constructor({
     transport, idleMs = CHANNEL_IDLE_MS,
     maxPerTarget = CHANNEL_CAP.default, enabled = true,
+    waitMs = CHANNEL_WAIT_MS, lingerMs = CHANNEL_LINGER_MS,
+    backoff = CHANNEL_OPEN_BACKOFF, now = Date.now,
   }) {
     this.#transport = transport;
     this.#idleMs = idleMs;
     this.#maxPerTarget = maxPerTarget;
     this.#enabled = enabled === true && typeof transport?.channelPlan === 'function';
-  }
-
-  /** What `shutdown()` reports: carried / admitted / channels opened. */
-  stats() {
-    return { carried: this.#carried, admitted: this.#admitted, channels: this.#opened };
+    this.#waitMs = waitMs;
+    this.#lingerMs = lingerMs;
+    this.#backoff = backoff;
+    this.#now = now;
   }
 
   /**
-   * Run one op on an idle channel, or answer `null` — NEVER a queued promise.
+   * The census counters. `docs/architecture.md` → "The channel census line"
+   * defines every field. Carried ops are counted at dispatch, so
+   * `admitted = carried + released + expired + withdrawn + queued` at any instant.
+   */
+  stats() {
+    let live = 0;
+    let queued = 0;
+    for (const b of this.#buckets.values()) { live += b.channels.length; queued += b.waiters.length; }
+    return {
+      ...this.#n,
+      live,
+      queued,
+      buckets: this.#buckets.size,
+      waitP50Ms: this.#wait.percentile(0.5),
+      waitP95Ms: this.#wait.percentile(0.95),
+      waitMaxMs: this.#wait.max,
+      opP50Ms: this.#op.percentile(0.5),
+      opP95Ms: this.#op.percentile(0.95),
+    };
+  }
+
+  /**
+   * Run one op on a channel of this op's bucket.
    *
-   * NO OP EVER WAITS. A single `sh` is strictly sequential, so an op that queued
-   * behind a busy channel would serialise cc exactly as `#readFileOpen`'s
-   * detached body exists to prevent. An op that finds nothing idle takes today's
-   * per-op spawn immediately, and a new channel is opened in the BACKGROUND for
-   * whoever comes next — so the worst case is exactly today's latency and the
-   * pool can never become a bottleneck.
+   * ANSWERS ONE OF THREE THINGS:
+   *   - `null`, synchronously: the pool does not apply (off, closed, no plan), or
+   *     the bucket has no live channel, no open in flight and is backing off —
+   *     the target is presumed down, so take your own exec now, with no
+   *     handshake exec on top;
+   *   - a promise of the result, when the op was carried;
+   *   - a promise of `null` ("released"): the pool could not serve this op, so
+   *     take your own exec now. That keeps the transport's classified error
+   *     (`classifyFailure` → `ENOREMOTE`) for a down target.
+   *
+   * AN OP THAT FINDS EVERY CHANNEL BUSY WAITS in its bucket's FIFO, never forks:
+   * an unbounded fork per op under a burst is the host-load hazard this queue
+   * exists to remove. A wait is bounded by `waitMs` and fails `ETIMEDOUT`;
+   * aborting `signal` while queued WITHDRAWS the op (rejects with `notStarted`),
+   * so a command cc abandoned can never run later. Once dispatched — the only
+   * way out of the queue onto a channel — `signal` orphans the op as before,
+   * and the watchdog, `ETRANSPORT` on death and never-retried all apply.
+   *
+   * `onDispatch()` is called synchronously when the op is written to a channel.
    *
    * `maxChannels` IS THIS REMOTE'S CAP, read off its record on every request
    * frame, so a change applies from the next op with no relaunch. Sanitised by
    * `channelCapOf`; the constructor's `maxPerTarget` is the fallback.
    *
-   * @returns {Promise<{code:number, stdout:Buffer, stderr:string}>|null}
+   * @returns {Promise<{code:number, stdout:Buffer, stderr:string}|null>|null}
    */
   tryRun({
     config, remoteId = null, script, stdinData = null, token,
     signal = null, collect = true, onStdout = null, onStderr = null, maxChannels = undefined,
+    onDispatch = null,
   }) {
     if (!this.#enabled || this.#closed) return null;
-    this.#admitted += 1;
     let plan;
     try { plan = this.#transport.channelPlan(config ?? {}, { remoteId }); }
     catch { return null; }
     if (!plan) return null;
+    this.#n.admitted += 1;
+    const startedAt = this.#now();
+    const opts = { script, stdinData, token, signal, collect, onStdout, onStderr, onDispatch };
 
     const cap = channelCapOf(maxChannels, this.#maxPerTarget);
     const bucket = this.#bucketFor(plan);
-    this.#trim(bucket, cap);
-    const ch = bucket.channels.find(c => c.ready && !c.busy && !c.dead);
-    if (!ch) { this.#grow(bucket, cap); return null; }
-    this.#carried += 1;
-    return this.#dispatch(ch, { script, stdinData, token, signal, collect, onStdout, onStderr });
+    bucket.cap = cap;
+    this.#trim(bucket);
+    // THE FIRST idle channel in array order, always: the hot set stays compact,
+    // so a surplus channel ages out under steady load.
+    const ch = bucket.channels.find(isIdle);
+    if (ch) return this.#carry(ch, opts, startedAt);
+    if (bucket.channels.length === 0 && bucket.opening === 0 && this.#now() < bucket.retryAt) {
+      this.#n.released += 1;
+      return null;
+    }
+    return this.#enqueue(bucket, opts, startedAt);
   }
 
   /**
-   * Close every channel. Called from `Session.shutdown()` inside its existing
-   * reap deadline.
+   * Close every channel and reject every waiter. Called from
+   * `Session.shutdown()` inside its existing reap deadline.
    *
    * THE CHANNEL NEEDS NO REAP TOKEN OF ITS OWN, and that is measured rather than
    * assumed: a shell blocked on a `docker exec`'s stdin dies with its host
@@ -287,6 +404,10 @@ export class ChannelPool {
   close() {
     this.#closed = true;
     for (const bucket of this.#buckets.values()) {
+      for (const w of bucket.waiters.splice(0)) {
+        this.#unhook(w);
+        w.reject(new ProtocolError('ETRANSPORT', 'the launcher is shutting down'));
+      }
       for (const ch of [...bucket.channels]) this.#kill(ch, 'the launcher is shutting down');
     }
     this.#buckets.clear();
@@ -298,33 +419,168 @@ export class ChannelPool {
     // candidate op. No separate key derivation to keep in step with the plan.
     const key = JSON.stringify([plan.file, ...plan.args]);
     let bucket = this.#buckets.get(key);
-    if (!bucket) { bucket = { plan, channels: [], opening: 0 }; this.#buckets.set(key, bucket); }
+    if (!bucket) {
+      bucket = {
+        key, plan, cap: this.#maxPerTarget, channels: [], opening: 0, waiters: [], failures: 0, retryAt: 0,
+      };
+      this.#buckets.set(key, bucket);
+    }
     return bucket;
   }
 
-  // Lazily, in the background, and ONE AT A TIME: an op that finds nothing idle
-  // has already taken the spawn path, so a thundering herd of opens would only
-  // multiply `docker exec` invocations against a target that may be gone.
-  #grow(bucket, cap) {
-    if (this.#closed) return;
-    if (bucket.opening > 0) return;
-    if (bucket.channels.length + bucket.opening >= cap) return;
-    bucket.opening += 1;
-    void this.#open(bucket).finally(() => { bucket.opening -= 1; });
+  // The one way an op reaches a channel, from `tryRun` or from the queue.
+  #carry(ch, opts, startedAt) {
+    this.#n.carried += 1;
+    if (ch.lingerTimer) { clearTimeout(ch.lingerTimer); ch.lingerTimer = null; }
+    const run = this.#dispatch(ch, opts);
+    opts.onDispatch?.();
+    const done = () => this.#op.add(this.#now() - startedAt);
+    run.then(done, done);
+    return run;
   }
 
-  // A LOWERED CAP RETIRES IDLE CHANNELS ABOVE IT, on the remote's next op. An
-  // idle channel never dies on its own, so leaving the extras to "drain" would
-  // never free their host processes. A BUSY channel is never touched: its op
-  // finishes, and a later op retires it once it is idle.
-  #trim(bucket, cap) {
-    while (bucket.channels.length > cap) {
-      const idle = bucket.channels.find(c => c.ready && !c.busy && !c.dead);
+  #enqueue(bucket, opts, startedAt) {
+    return new Promise((resolve, reject) => {
+      const w = { resolve, reject, opts, startedAt, enqueuedAt: this.#now(), waitTimer: null, onAbort: null };
+      if (opts.signal?.aborted) { this.#withdraw(bucket, w, false); return; }
+      bucket.waiters.push(w);
+      w.waitTimer = setTimeout(() => this.#expire(bucket, w), this.#waitMs);
+      w.waitTimer.unref?.();
+      if (opts.signal) {
+        w.onAbort = () => this.#withdraw(bucket, w);
+        opts.signal.addEventListener('abort', w.onAbort, { once: true });
+      }
+      this.#grow(bucket);
+    });
+  }
+
+  #unhook(w) {
+    if (w.waitTimer) { clearTimeout(w.waitTimer); w.waitTimer = null; }
+    if (w.onAbort) { w.opts.signal.removeEventListener('abort', w.onAbort); w.onAbort = null; }
+  }
+
+  #dequeue(bucket, w) {
+    const i = bucket.waiters.indexOf(w);
+    if (i === -1) return false;
+    bucket.waiters.splice(i, 1);
+    this.#unhook(w);
+    return true;
+  }
+
+  // NO FS ERRNO TOKEN IN THE MESSAGE: cc re-parses refusal text for one
+  // (.wiki/gotchas/refusal-message-errno-tokens.md). `ETIMEDOUT` because cc's
+  // protocol defines it as "a bounded wait elapsed"; `ETRANSPORT` would claim
+  // the connection is gone, which is false.
+  #expire(bucket, w) {
+    if (!this.#dequeue(bucket, w)) return;
+    this.#n.expired += 1;
+    w.reject(new ProtocolError('ETIMEDOUT', `no held-open channel to this remote came free within`
+      + ` ${this.#waitMs}ms (cap ${bucket.cap}, all busy); the operation did not run`));
+  }
+
+  #withdraw(bucket, w, queued = true) {
+    if (queued && !this.#dequeue(bucket, w)) return;
+    this.#n.withdrawn += 1;
+    w.reject(Object.assign(new Error('operation was closed by the client'), { notStarted: true }));
+  }
+
+  // THE POOL CANNOT SERVE THIS BUCKET: no live channel and no open in flight.
+  // Every waiter takes its own exec, whose failure the transport classifies.
+  #releaseIfStranded(bucket) {
+    if (bucket.channels.length > 0 || bucket.opening > 0) return;
+    for (const w of bucket.waiters.splice(0)) {
+      this.#unhook(w);
+      this.#n.released += 1;
+      w.resolve(null);
+    }
+  }
+
+  // HANDOFF, synchronous: while a waiter and an idle channel both exist, the
+  // head waiter takes the channel. So an idle channel never coexists with a
+  // non-empty queue. Over-cap idle channels are retired first, so a lowered cap
+  // is never handed past.
+  #serve(bucket) {
+    this.#trim(bucket);
+    while (bucket.waiters.length > 0) {
+      const ch = bucket.channels.find(isIdle);
+      if (!ch) return;
+      const w = bucket.waiters.shift();
+      this.#unhook(w);
+      this.#n.waited += 1;
+      this.#wait.add(this.#now() - w.enqueuedAt);
+      this.#carry(ch, w.opts, w.startedAt).then(w.resolve, w.reject);
+    }
+  }
+
+  // A channel just went idle (or opened): hand it on, else start its linger.
+  #idle(ch) {
+    if (ch.dead || !ch.ready) return;
+    this.#serve(ch.bucket);
+    if (!isIdle(ch) || ch.lingerTimer) return;
+    ch.lingerTimer = setTimeout(() => {
+      ch.lingerTimer = null;
+      this.#kill(ch, `idle for ${this.#lingerMs}ms`);
+      this.#n.idleClosed += 1;
+      const b = ch.bucket;
+      if (b.channels.length === 0 && b.opening === 0 && b.waiters.length === 0 && this.#now() >= b.retryAt
+        && this.#buckets.get(b.key) === b) {
+        this.#buckets.delete(b.key);
+      }
+    }, this.#lingerMs);
+    ch.lingerTimer.unref?.();
+  }
+
+  // DEMAND-DRIVEN: one open per unserved waiter, up to the cap — but while the
+  // bucket is UNPROVEN (no live channel) only one at a time, so a dead target
+  // costs one failed exec rather than `cap` of them. Host processes stay bounded
+  // by the cap either way. Nothing opens while the bucket backs off.
+  #grow(bucket) {
+    if (this.#closed || this.#now() < bucket.retryAt) return;
+    const limit = bucket.channels.length === 0 ? 1 : bucket.cap - bucket.channels.length;
+    while (bucket.opening < Math.min(bucket.waiters.length, limit)
+      && bucket.channels.length + bucket.opening < bucket.cap) {
+      bucket.opening += 1;
+      void this.#open(bucket).then((ch) => {
+        bucket.opening -= 1;
+        if (ch) this.#opened(bucket, ch);
+        else this.#openFailed(bucket);
+      });
+    }
+  }
+
+  #opened(bucket, ch) {
+    bucket.failures = 0;
+    bucket.retryAt = 0;
+    ch.ready = true;
+    bucket.channels.push(ch);
+    this.#n.channels += 1;
+    let live = 0;
+    for (const b of this.#buckets.values()) live += b.channels.length;
+    if (live > this.#n.peak) this.#n.peak = live;
+    this.#idle(ch);
+    this.#grow(bucket);
+  }
+
+  #openFailed(bucket) {
+    this.#n.openFailed += 1;
+    bucket.failures += 1;
+    const { firstMs, maxMs } = this.#backoff;
+    bucket.retryAt = this.#now() + Math.min(firstMs * 2 ** (bucket.failures - 1), maxMs);
+    this.#releaseIfStranded(bucket);
+  }
+
+  // A LOWERED CAP RETIRES IDLE CHANNELS ABOVE IT, on the remote's next op or the
+  // next handoff. A BUSY channel is never touched: its op finishes, and the
+  // handoff after it retires the channel if the bucket is still over the cap.
+  #trim(bucket) {
+    while (bucket.channels.length > bucket.cap) {
+      const idle = bucket.channels.find(isIdle);
       if (!idle) return;
       this.#kill(idle, "the remote's channel cap was lowered");
     }
   }
 
+  /** @returns {Promise<object|null>} the proved-alive channel, or null */
   async #open(bucket) {
     let proc;
     try {
@@ -332,8 +588,10 @@ export class ChannelPool {
         stdio: ['pipe', 'pipe', 'pipe'],
         env: bucket.plan.env ?? undefined,
       });
-    } catch { return; }
-    const ch = { proc, bucket, ready: false, busy: false, dead: false, op: null, timer: null };
+    } catch { return null; }
+    const ch = {
+      proc, bucket, ready: false, busy: false, dead: false, op: null, timer: null, lingerTimer: null,
+    };
     proc.stdin.on('error', () => { /* a dead far side is reported by the op, not here */ });
     proc.stdout.on('data', b => this.#onData(ch, 'out', b));
     proc.stderr.on('data', b => this.#onData(ch, 'err', b));
@@ -349,12 +607,10 @@ export class ChannelPool {
       const res = await this.#dispatch(ch, {
         script: ':', token: randomBytes(12).toString('hex'), collect: false,
       });
-      if (res.code !== 0) { this.#kill(ch, `the channel answered ${res.code} to its handshake`); return; }
-    } catch { return; }
-    if (ch.dead || this.#closed) { this.#kill(ch, 'the launcher is shutting down'); return; }
-    ch.ready = true;
-    bucket.channels.push(ch);
-    this.#opened += 1;
+      if (res.code !== 0) { this.#kill(ch, `the channel answered ${res.code} to its handshake`); return null; }
+    } catch { return null; }
+    if (ch.dead || this.#closed) { this.#kill(ch, 'the launcher is shutting down'); return null; }
+    return ch;
   }
 
   #dispatch(ch, { script, stdinData = null, token, signal = null, collect = true, onStdout = null, onStderr = null }) {
@@ -545,7 +801,11 @@ export class ChannelPool {
     // channel death.
     if (op.stdinData && op.code !== 0) {
       this.#kill(ch, `a stdin payload op exited ${op.code} and may not have drained its payload`);
+      return;
     }
+    // HANDOFF AFTER THE RETIREMENT DECISION, so a retired channel is never
+    // handed on.
+    this.#idle(ch);
   }
 
   // A DEAD CHANNEL IS NOT OFFERED AGAIN, and its in-flight op is NEVER RETRIED —
@@ -557,10 +817,15 @@ export class ChannelPool {
   // `ETRANSPORT` is what keeps it out of cc's errno classifier: `#derive` reads
   // it through `spawnErrorCode` and throws `SystemError('ETRANSPORT')` rather
   // than matching the message for an errno.
+  //
+  // QUEUED WAITERS ARE UNTOUCHED by a death — nothing of theirs was dispatched —
+  // and a replacement is opened for them, subject to backoff; with none possible
+  // they are released to their own exec.
   #kill(ch, why) {
     if (ch.dead) return;
     ch.dead = true;
     if (ch.timer) { clearTimeout(ch.timer); ch.timer = null; }
+    if (ch.lingerTimer) { clearTimeout(ch.lingerTimer); ch.lingerTimer = null; }
     const i = ch.bucket.channels.indexOf(ch);
     if (i !== -1) ch.bucket.channels.splice(i, 1);
     const op = ch.op;
@@ -573,6 +838,12 @@ export class ChannelPool {
     }
     try { ch.proc.stdin.end(); } catch { /* already gone */ }
     try { ch.proc.kill('SIGKILL'); } catch { /* already gone */ }
+    // Only a REGISTERED channel's death changes what the bucket can serve; a
+    // channel still in its handshake is accounted for by its open's outcome.
+    if (i !== -1 && ch.bucket.waiters.length > 0) {
+      this.#grow(ch.bucket);
+      this.#releaseIfStranded(ch.bucket);
+    }
   }
 }
 
