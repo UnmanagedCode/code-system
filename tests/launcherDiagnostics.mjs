@@ -79,10 +79,11 @@ export function readLauncherDiagnostics(text, { expectCensus = false } = {}) {
     if (m[4] !== 'final') continue;
     const tail = Object.fromEntries(m[5].trim().split(' ').map(kv => kv.split('=')));
     // A summed field that went missing would read as zero — a run that released
-    // and expired nothing — so its absence is a problem, not a default.
-    const missing = ['released', 'expired'].filter(k => tail[k] === undefined);
+    // and expired nothing — and one that is not a count (`inf`) would poison the
+    // totals with NaN, so either is a problem and the line is not summed.
+    const missing = ['released', 'expired'].filter(k => !/^\d+$/.test(tail[k] ?? ''));
     if (missing.length > 0) {
-      out.problems.push(`a census line lacks ${missing.join(', ')} — the line format moved: ${line}`);
+      out.problems.push(`a census line lacks a count for ${missing.join(', ')} — the line format moved: ${line}`);
       continue;
     }
     out.sessions++;

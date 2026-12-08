@@ -519,6 +519,12 @@ test('wait percentiles are reported from ops that waited', async (t) => {
   assert.ok(s.waitMaxMs >= 90, `the queued waits really were ~100 ms: ${JSON.stringify(s)}`);
   assert.ok(s.waitP50Ms >= 100, `the median wait is a long one: ${JSON.stringify(s)}`);
   assert.ok(s.opP95Ms >= 100, `the slowest carried ops include the 100 ms one: ${JSON.stringify(s)}`);
+  // Op latency runs from the `tryRun` call, so it INCLUDES queue time. The four
+  // carried ops are the warm-up (an open, a few ms), the 100 ms busy op and the
+  // two waiters (~100 ms queued + ~1 ms run): the second-smallest is ≥ 100 ms.
+  // Measured from dispatch instead, the waiters read ~1 ms and the median
+  // falls to the first bucket.
+  assert.ok(s.opP50Ms >= 100, `the op median includes queue time: ${JSON.stringify(s)}`);
 });
 
 // ── makeRunner ───────────────────────────────────────────────────────

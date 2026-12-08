@@ -276,7 +276,13 @@ test('a final census line missing a summed tail field is a problem', () => {
     const d = readLauncherDiagnostics(line);
     assert.equal(d.problems.length, 1, `missing ${key} is reported`);
     assert.match(d.problems[0], new RegExp(key));
+    assert.equal(d.sessions, 0, 'and the malformed line is not summed as a session');
   }
+  // A count printed as `inf` matches the line's shape but is not a count.
+  const inf = readLauncherDiagnostics(censusLine(3, 4, 1, 'final', { released: Infinity }));
+  assert.equal(inf.problems.length, 1, 'a non-numeric summed field is reported');
+  assert.deepEqual({ sessions: inf.sessions, released: inf.released }, { sessions: 0, released: 0 },
+    'and nothing NaN reaches the totals');
 });
 
 // PINS: an ABSENT census is not a problem. The channel-off arm builds no pool
