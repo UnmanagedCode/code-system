@@ -266,6 +266,19 @@ test('interim census lines are parsed but not summed, and the tail is read', () 
     { sessions: 2, carried: 5, admitted: 6, released: 1, expired: 3 });
 });
 
+// PINS that a tail field the reader SUMS cannot silently vanish: a final line
+// without `released=` or `expired=` would otherwise read as zero, exactly like a
+// run that released and expired nothing.
+test('a final census line missing a summed tail field is a problem', () => {
+  for (const key of ['released', 'expired']) {
+    const line = censusLine(3, 4, 1).replace(new RegExp(` ${key}=\\d+`), '');
+    assert.equal(line.includes(`${key}=`), false, 'the fixture really dropped the field');
+    const d = readLauncherDiagnostics(line);
+    assert.equal(d.problems.length, 1, `missing ${key} is reported`);
+    assert.match(d.problems[0], new RegExp(key));
+  }
+});
+
 // PINS: an ABSENT census is not a problem. The channel-off arm builds no pool
 // and prints no census at all, so a reader that treated silence as a fault would
 // red half of every bound run.

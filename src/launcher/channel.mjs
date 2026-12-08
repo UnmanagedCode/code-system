@@ -314,7 +314,8 @@ export class ChannelPool {
   /**
    * The census counters. `docs/architecture.md` → "The channel census line"
    * defines every field. Carried ops are counted at dispatch, so
-   * `admitted = carried + released + expired + withdrawn + queued` at any instant.
+   * `admitted = carried + released + expired + withdrawn + queued` at any
+   * instant while the pool is open; `close()` rejects its waiters uncounted.
    */
   stats() {
     let live = 0;

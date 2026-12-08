@@ -78,12 +78,19 @@ export function readLauncherDiagnostics(text, { expectCensus = false } = {}) {
     }
     if (m[4] !== 'final') continue;
     const tail = Object.fromEntries(m[5].trim().split(' ').map(kv => kv.split('=')));
+    // A summed field that went missing would read as zero — a run that released
+    // and expired nothing — so its absence is a problem, not a default.
+    const missing = ['released', 'expired'].filter(k => tail[k] === undefined);
+    if (missing.length > 0) {
+      out.problems.push(`a census line lacks ${missing.join(', ')} — the line format moved: ${line}`);
+      continue;
+    }
     out.sessions++;
     out.carried += Number(m[1]);
     out.admitted += Number(m[2]);
     out.channels += Number(m[3]);
-    out.released += Number(tail.released ?? 0);
-    out.expired += Number(tail.expired ?? 0);
+    out.released += Number(tail.released);
+    out.expired += Number(tail.expired);
   }
 
   if (expectCensus && out.sessions === 0) {

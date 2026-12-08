@@ -656,6 +656,9 @@ export class Session {
     const state = this.#execs.get(id);
     if (!state) return;
     state.closed = true;
+    // A QUEUED channel exec has not started, so there is nothing to leave
+    // running: withdraw it, or it would run later with nobody listening.
+    if (state.channel && !state.dispatched) state.ac.abort();
     // HYGIENE, AND CURRENTLY UNOBSERVABLE: `state.closed` above already neuters
     // both timers — `#terminate`'s `send` and the SIGKILL backstop behind it
     // each early-return on it — so deleting these two lines changes nothing you

@@ -217,6 +217,7 @@ test('opens in flight never exceed unserved waiters, nor the cap', async (t) => 
   await Promise.all(many);
   assert.equal(await r.opens(), 4, 'ten waiters grew the bucket to the cap and no further');
   assert.equal(p.stats().channels, 4);
+  assert.equal(p.stats().peak, 4, 'peak records the most channels live at once');
   await busy;
 });
 
@@ -247,6 +248,7 @@ test('a failed open backs off: misses during backoff open nothing and return nul
   const p = pool(t, r, { now: c.now, backoff: { firstMs: 1_000, maxMs: 30_000 } });
   assert.equal(await p.tryRun({ ...REQ, script: ':' }), null, 'the waiter was released, not failed');
   assert.equal(await r.opens(), 1);
+  assert.equal(p.stats().openFailed, 1, 'the failed open is counted');
   for (let i = 0; i < 3; i++) {
     assert.equal(p.tryRun({ ...REQ, script: ':' }), null, 'inside the backoff the answer is a synchronous null');
   }
@@ -258,6 +260,7 @@ test('a failed open backs off: misses during backoff open nothing and return nul
   assert.ok(run instanceof Promise, 'at firstMs the next miss tries again');
   assert.equal(await run, null);
   assert.equal(await r.opens(), 2, 'with exactly one more open');
+  assert.equal(p.stats().openFailed, 2, 'and every failed open is counted, none skipped during backoff');
 });
 
 // PINS THE SCHEDULE: doubling, capped at maxMs, and reset by a success.
@@ -278,6 +281,7 @@ test('backoff doubles to its ceiling and a success resets it', async (t) => {
     assert.equal(await run, null);
     assert.equal(await r.opens(), before + 1);
   }
+  assert.equal(p.stats().openFailed, 5, 'one failed open per attempt');
   // Recovery: the next attempt succeeds and resets the count.
   await r.clear('down');
   c.step(4_000);
@@ -326,18 +330,66 @@ test('when the last live channel dies and no open can replace it, its waiters ar
     'and the dead op ran exactly once');
 });
 
+// PINS HANDOFF AFTER RETIREMENT: a payload op that exits non-zero retires its
+// channel, and a waiter queued behind it is carried on a REPLACEMENT — never
+// handed the retired channel, whose stdin may hold the undrained payload.
+test('a waiter behind a failed payload op is carried on a replacement, never the retired channel', async (t) => {
+  const r = await rig(t);
+  const p = pool(t, r, { maxPerTarget: 1 });
+  await warm(p);
+  const big = Buffer.alloc(256 * 1024, 0x61);
+  const failed = p.tryRun({ ...REQ, script: 'exit 3', stdinData: big });
+  const queued = p.tryRun({ ...REQ, script: 'printf fresh' });
+  assert.equal((await failed).code, 3);
+  const res = await queued;
+  assert.equal(res.code, 0, 'the waiter was carried');
+  assert.equal(res.stdout.toString(), 'fresh');
+  assert.equal(p.stats().channels, 2, 'on a replacement channel');
+});
+
+// PINS RELEASE ONLY WHEN NOTHING CAN SERVE: when the last channel dies against
+// a healthy target, the replacement open is in flight, so the waiter waits for
+// it and rides it rather than being released to its own exec.
+test('a waiter whose channel dies with a replacement opening is carried, not released', async (t) => {
+  const r = await rig(t);
+  const p = pool(t, r, { maxPerTarget: 1 });
+  await warm(p);
+  const busy = p.tryRun({ ...REQ, script: `sleep 0.1; ${KILL_THE_CHANNEL}` });
+  const queued = p.tryRun({ ...REQ, script: 'printf replaced' });
+  await assert.rejects(busy, (e) => e.code === 'ETRANSPORT');
+  const res = await queued;
+  assert.equal(res?.code, 0, 'the waiter was carried');
+  assert.equal(res.stdout.toString(), 'replaced');
+  assert.equal(p.stats().released, 0, 'nothing was released to its own exec');
+  assert.equal(p.stats().channels, 2);
+});
+
+// PINS that `admitted` counts only ops the pool could plan for: a transport
+// whose `channelPlan` answers null is not offered anything, so the census
+// identity holds with nothing counted.
+test('an op with no channel plan is not admitted', (t) => {
+  const p = new ChannelPool({ transport: { kind: 'fake', channelPlan: () => null } });
+  t.after(() => p.close());
+  assert.equal(p.tryRun({ ...REQ, script: ':' }), null, 'null, synchronously');
+  const s = p.stats();
+  assert.equal(s.admitted, 0);
+  assert.equal(s.admitted, s.carried + s.released + s.expired + s.withdrawn + s.queued);
+});
+
 // ── idle close ───────────────────────────────────────────────────────
 
 // PINS LINGER and BUCKET RETIREMENT: an idle channel closes by itself, and its
 // emptied bucket is forgotten even though no op ever names it again.
 test('a channel idle past lingerMs closes, and its emptied bucket is forgotten with no further op naming it', async (t) => {
   const r = await rig(t);
-  const p = pool(t, r, { lingerMs: 150 });
+  // A 400 ms linger against r2 ops every 40 ms: r2's channel survives a host
+  // stall of ~360 ms, while r1's closes about 400 ms in.
+  const p = pool(t, r, { lingerMs: 400 });
   await warm(p, { remoteId: 'r1' });
   assert.equal(p.stats().buckets, 1);
-  // Only r2 from here on, often enough that r2's own channel never lingers out.
-  const deadline = Date.now() + 500;
-  while (Date.now() < deadline) {
+  // Only r2 from here on, until r1's channel has closed (bounded).
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline && p.stats().idleClosed === 0) {
     await p.tryRun({ ...REQ, remoteId: 'r2', script: ':' });
     await new Promise(res => setTimeout(res, 40));
   }
@@ -361,7 +413,10 @@ test('a busy channel is never closed by the idle timer', async (t) => {
 // a surplus one ages out. Alternating between idle channels would keep both warm.
 test('under steady sequential load the surplus channel ages out', async (t) => {
   const r = await rig(t);
-  const LINGER = 150;
+  // Ops every 50 ms against a 400 ms linger: the picked channel survives a host
+  // stall of ~350 ms. Alternating would use each channel every 100 ms and keep
+  // both warm until the bounded loop gives up.
+  const LINGER = 400;
   const p = pool(t, r, { maxPerTarget: 2, lingerMs: LINGER });
   await warm(p);
   const busy = p.tryRun({ ...REQ, script: 'sleep 0.1' });
@@ -369,9 +424,9 @@ test('under steady sequential load the surplus channel ages out', async (t) => {
   await busy;
   assert.equal(p.stats().live, 2, 'two channels to start with');
   const deadline = Date.now() + 3 * LINGER;
-  while (Date.now() < deadline) {
+  while (Date.now() < deadline && p.stats().live > 1) {
     await p.tryRun({ ...REQ, script: ':' });
-    await new Promise(res => setTimeout(res, LINGER / 3));
+    await new Promise(res => setTimeout(res, 50));
   }
   assert.equal(p.stats().live, 1, 'the channel nobody picked closed');
 });
@@ -456,9 +511,14 @@ test('wait percentiles are reported from ops that waited', async (t) => {
   const s = p.stats();
   assert.ok(s.waited >= 2, JSON.stringify(s));
   assert.ok(s.waitMaxMs > 0, 'the longest wait is recorded');
-  assert.ok(s.waitMaxMs <= s.waitP95Ms, 'p95 is a bucket upper bound at or above the max of so few samples');
-  assert.ok(s.waitP50Ms <= s.waitP95Ms);
-  assert.ok(s.opP50Ms > 0 && s.opP50Ms <= s.opP95Ms);
+  assert.ok(s.opP50Ms > 0, 'carried ops are recorded');
+  // Three ops waited: the warm-up (for the open, a few ms) and two behind a
+  // 100 ms op (each ≥ ~100 ms). The median is one of the long ones, so it
+  // reports a bucket bound of at least 100; a percentile read off the wrong
+  // rank, or off the open's wait alone, reports less.
+  assert.ok(s.waitMaxMs >= 90, `the queued waits really were ~100 ms: ${JSON.stringify(s)}`);
+  assert.ok(s.waitP50Ms >= 100, `the median wait is a long one: ${JSON.stringify(s)}`);
+  assert.ok(s.opP95Ms >= 100, `the slowest carried ops include the 100 ms one: ${JSON.stringify(s)}`);
 });
 
 // ── makeRunner ───────────────────────────────────────────────────────

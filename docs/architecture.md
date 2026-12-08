@@ -1082,7 +1082,7 @@ the tests inject small values; `createChannelPool` passes the defaults.
 
 **Session side.** `Session.#routeToChannel` hands the pool an `AbortController`
 signal and an `onDispatch` that marks the exec dispatched. A queued exec that cc
-`close`s is **withdrawn** and nothing is written for its id; a `signal` frame on
+`close`s or `detach`es is **withdrawn** and nothing is written for its id; a `signal` frame on
 a queued exec withdraws it and answers `exit` with `code: 1` and that signal (no
 reap: nothing ran); `shutdown()` withdraws queued execs instead of reaping them.
 A **dispatched** exec is never aborted — `close` and `signal` reap it by token as
@@ -1285,7 +1285,10 @@ code-system launcher: channel carried <carried> of <admitted> admitted ops on <c
   bucket holding the percentile; 0 with no samples; a value in the last
   (`Infinity`) bucket prints `inf`.
 - **Identity:** `admitted = carried + released + expired + withdrawn + queued`,
-  at any instant (carried ops are counted at dispatch).
+  at any instant **while the pool is open** (carried ops are counted at
+  dispatch). `ChannelPool.close()` rejects its remaining waiters `ETRANSPORT`
+  uncounted; the `final` line is written before `close()`, after `shutdown()`
+  has withdrawn every queued exec and file op, so it holds the identity.
 - `stats()` also reports `buckets` (bucket entries now), which the line omits.
 - **Not measured:** the latency of `released` ops — they run outside the pool;
   only their count is recorded.

@@ -13,7 +13,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, promises as fs } from 'node:fs';
+import { constants, existsSync, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ChannelPool } from '../src/launcher/channel.mjs';
@@ -28,9 +28,29 @@ import { readLauncherDiagnostics } from './launcherDiagnostics.mjs';
 const CHANNEL_SCRIPT = '[ -e "$1/down" ] && exit 3; [ -e "$1/nochannel" ] && exit 3; exec /bin/sh';
 const SPAWN_SCRIPT = 'd=$1; shift; [ -e "$d/down" ] && { echo "target is down" >&2; exit 3; }; exec "$@"';
 
+// Feed a FIFO without blocking: a reader still parked on it gets its byte and
+// ends; with no reader the open fails ENXIO and there is nothing to free.
+async function unblock(fifo) {
+  let fh;
+  try { fh = await fs.open(fifo, constants.O_WRONLY | constants.O_NONBLOCK); }
+  catch { return; }
+  try { await fh.write('x'); } catch { /* reader gone mid-write */ } finally { await fh.close(); }
+}
+
 async function rig(t, poolOpts = {}, sessionOpts = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-chsess-'));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const fifos = [];
+  // ONE cleanup, in order, and on the FAILURE path too: a far-side reader left
+  // parked on a FIFO (or an `env` wrapper spinning on `slow`) outlives its
+  // channel — the fake `reap` kills nothing — and holds this process's pipes,
+  // so without it a failed assertion hangs the runner instead of failing.
+  let session = null;
+  t.after(async () => {
+    await fs.rm(path.join(dir, 'slow'), { force: true });
+    await Promise.all(fifos.map(unblock));
+    await session?.shutdown();
+    await fs.rm(dir, { recursive: true, force: true });
+  });
   await fs.mkdir(path.join(dir, 'bin'));
   await fs.writeFile(path.join(dir, 'bin', 'env'),
     `#!/bin/sh\nwhile [ -e ${JSON.stringify(path.join(dir, 'slow'))} ]; do sleep 0.01; done\nexec /usr/bin/env "$@"\n`,
@@ -62,7 +82,7 @@ async function rig(t, poolOpts = {}, sessionOpts = {}) {
     : new ChannelPool({ transport, maxPerTarget: 1, lingerMs: 60_000, ...poolOpts });
   const frames = [];
   const warnings = [];
-  const session = new Session({
+  session = new Session({
     transport,
     source: {
       hasRemotes: () => true, list: async () => ['alpha'], mirrorFor: () => ({ mirrorRoot: null, exclude: [] }),
@@ -75,11 +95,10 @@ async function rig(t, poolOpts = {}, sessionOpts = {}) {
     onFatal: (m) => { throw new Error(m); },
     ...sessionOpts,
   });
-  t.after(() => session.shutdown());
   await session.deliver({ type: 'hello', protocol: 1 });
   const at = (name) => path.join(dir, name);
   return {
-    dir, at, pool, session, frames, warnings, reaps,
+    dir, at, pool, session, frames, warnings, reaps, fifos,
     set: (name) => fs.writeFile(at(name), ''),
     clear: (name) => fs.rm(at(name), { force: true }),
     send: (f) => session.deliver(f),
@@ -103,6 +122,7 @@ const terminal = (r, id) => until(() => r.of(id).find(f => ['exit', 'error', 're
 async function hold(r) {
   const fifo = r.at('hold.fifo');
   execFileSync('mkfifo', [fifo]);
+  r.fifos.push(fifo);
   await r.send({ type: 'readFile', id: 'hold', remoteId: 'alpha', path: fifo, length: 1 });
   assert.ok(await until(() => r.pool.stats().carried >= 1), 'the read holds the channel');
   return async () => {
@@ -220,8 +240,55 @@ test('the interim census line appears only while counters change, and shutdown e
   const finals = r.warnings.filter(w => / \| final /.test(w));
   assert.equal(finals.length, 1);
   const d = readLauncherDiagnostics(r.warnings.join('\n'), { expectCensus: true });
-  assert.deepEqual(d.problems, []);
+  assert.deepEqual(d.problems, [], 'every line parses, the tail fields the reader sums included');
   assert.equal(d.sessions, 1, 'only the final line is a session');
   assert.equal(d.carried, 1);
   assert.equal(d.admitted, 1);
+});
+
+// The key=value tail of a census line, as numbers.
+const tailOf = (line) => Object.fromEntries(line.split(' | ')[1].split(' ').slice(1)
+  .map(kv => kv.split('=')).map(([k, v]) => [k, Number(v)]));
+const headOf = (line) => {
+  const m = /channel carried (\d+) of (\d+) admitted/.exec(line);
+  return { carried: Number(m[1]), admitted: Number(m[2]) };
+};
+
+// PINS SHUTDOWN WITH QUEUED EXECS: they are withdrawn, not reaped and never run,
+// nothing is written for them, and the final census counts them as withdrawn
+// with the identity intact.
+test('queued channel execs at shutdown are withdrawn, silent, and counted in the final census', async (t) => {
+  const r = await rig(t);
+  await hold(r);
+  const w = r.at('made');
+  await r.send(mkdirFrame('e', w));
+  assert.equal(r.pool.stats().queued, 1);
+  await r.session.shutdown();
+  const final = r.warnings.find(x => / \| final /.test(x));
+  assert.ok(final, `a final census line: ${JSON.stringify(r.warnings)}`);
+  const tail = tailOf(final);
+  const head = headOf(final);
+  assert.equal(tail.withdrawn, 1, 'the queued exec counts as withdrawn');
+  assert.equal(tail.queued, 0);
+  assert.equal(head.admitted, head.carried + tail.released + tail.expired + tail.withdrawn + tail.queued,
+    `the identity holds: ${final}`);
+  assert.deepEqual(r.of('e'), [], 'nothing was written for it');
+  assert.equal(r.reaps.length, 1, 'only the dispatched read was reaped, not the queued exec');
+  await Promise.all(r.fifos.map(unblock));
+  assert.equal(await until(() => existsSync(w), 300), null, 'and it never ran');
+});
+
+// PINS that `detach` on a QUEUED exec withdraws it: a detached op that
+// dispatched later would run with nobody listening.
+test('a queued channel exec that cc detaches is withdrawn and never runs', async (t) => {
+  const r = await rig(t);
+  const release = await hold(r);
+  const w = r.at('made');
+  await r.send(mkdirFrame('e', w));
+  await r.send({ type: 'detach', id: 'e' });
+  assert.equal(r.pool.stats().queued, 0, 'it left the queue at once');
+  await release();
+  assert.equal(await until(() => existsSync(w), 300), null, 'it never ran');
+  assert.deepEqual(r.of('e'), []);
+  assert.equal(r.pool.stats().withdrawn, 1);
 });
