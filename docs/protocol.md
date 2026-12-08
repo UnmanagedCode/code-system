@@ -608,7 +608,7 @@ addition an admitted frame alone can see:
 |---|---|---|
 | `{type:'error', id, code:'ETIMEDOUT', message}` | an admitted `exec`, `readFile` or `writeFile` found every channel of its remote busy and none came free within `CHANNEL_WAIT_MS` (`src/launcher/channel.mjs`) | the operation **never started**. The message holds no FS errno token (`.wiki/gotchas/refusal-message-errno-tokens.md`) |
 | `{type:'exit', id, code:1, signal:<sig>, timedOut:false}` | a `signal` frame named an admitted `exec` still **queued** for a channel | withdrawn; it never ran, so no `descendantsMaySurvive` |
-| nothing | `close` named an admitted `exec` still queued | withdrawn; it never ran |
+| nothing | `close` or `detach` named an admitted `exec` still queued | withdrawn; it never ran |
 
 An admitted op whose remote has no live channel and cannot open one takes the
 per-op spawn, so a stopped container still answers `ENOREMOTE` as above.
