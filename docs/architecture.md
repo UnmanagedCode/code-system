@@ -1016,15 +1016,81 @@ authors them, nothing frame-supplied reaches them except as a quoted operand, an
 they background nothing. The backend's baseline probe passes no pool: it is a
 one-off call with no shutdown path to close a channel on.
 
-**Never queue, and a lazily-grown pool.** A single `sh` is strictly sequential.
-An op that finds no idle channel is refused **synchronously** and takes today's
-per-op spawn, so the worst case is exactly today's latency and the pool can never
-become a bottleneck; a new channel is opened in the background, one at a time, up
-to the remote's cap per (container, identity, remote) — the record's `maxChannels`,
-else `CHANNEL_CAP.default` (`src/launcher/channel.mjs`). A channel is
-offered only after a handshake op has proved it alive — without that, a channel
-against a stopped container would be handed an op that failed `ETRANSPORT`,
-losing `classifyFailure`'s operator-facing `ENOREMOTE` message.
+**A bounded pool with a wait queue.** A single `sh` is strictly sequential. The
+pool is bucketed per (container, identity, remote) — the plan's own argv — and
+each bucket holds at most the remote's cap: the record's `maxChannels`, else
+`CHANNEL_CAP.default` (`src/launcher/channel.mjs`). `ChannelPool.tryRun` answers:
+
+| Answer | When | The caller |
+|---|---|---|
+| `null`, synchronously | pool off or closed, no plan, **or** the bucket has no live channel, no open in flight, and is backing off | takes its own exec now, with no handshake exec on top |
+| a promise of the result | the op was carried — at once on an idle channel, or after waiting | uses the result |
+| a promise of `null` ("released") | the bucket can no longer serve it: no live channel and no open in flight (its open failed, or the last channel died and none can replace it) | takes its own exec now |
+| a rejection `ETIMEDOUT` | it waited `CHANNEL_WAIT_MS` and no channel came free; the op never ran | fails the op |
+| a rejection with `notStarted` | its `signal` aborted while queued (withdrawal); the op never ran | treats it as cancelled |
+
+- **Waiting, not forking.** An op that finds every channel busy waits in the
+  bucket's FIFO. An unbounded fork per op under a burst is the host-load hazard
+  the queue removes; a queued op costs no process.
+- **Handoff is synchronous** (`#serve`): when a channel settles, opens, or a
+  lowered cap is trimmed, the head waiter takes the first idle channel in the
+  same turn — so an idle channel never coexists with a non-empty queue.
+  Dispatch is the **only** way out of the queue onto a channel; from then on the
+  watchdog, `ETRANSPORT` on death and never-retried apply unchanged.
+- **First idle in array order**, always: the hot set stays compact and a
+  surplus channel ages out under steady load.
+- **Demand growth** (`#grow`): one open per unserved waiter, up to the cap, so a
+  burst of N reaches `min(N, cap)` channels in about one handshake. While the
+  bucket is **unproven** (no live channel) only **one** open is in flight, so a
+  dead target costs one failed exec, not `cap` of them. Host processes stay
+  bounded by the cap either way.
+- **Open backoff** (`CHANNEL_OPEN_BACKOFF`): after the n-th consecutive failed
+  open (spawn error, exit or close before ready, non-zero handshake, handshake
+  watchdog) no open is attempted for `min(firstMs·2^(n-1), maxMs)`; a successful
+  open resets it. A channel *death* sets no backoff.
+- **Release keeps `ENOREMOTE`.** A released op's own exec fails through
+  `classifyFailure`, the operator-facing message the handshake exists to
+  preserve: a channel is offered only after a handshake op has proved it alive,
+  because a channel against a stopped container would otherwise be handed an op
+  that failed `ETRANSPORT`.
+- **Queue time is not charged to the watchdog**: `CHANNEL_IDLE_MS` is armed
+  only at dispatch. A queued op is bounded by `CHANNEL_WAIT_MS`, a dispatched
+  one by the watchdog.
+- **Idle close** (`CHANNEL_LINGER_MS`): a channel idle with no waiter closes
+  itself, with **no warm minimum**; a bucket left with no channel, no open, no
+  waiter and no active backoff is deleted from the pool. The launcher cannot
+  tell a quiet bucket from a stale one (a recreated container or a changed
+  `user` is a new key), so a warm minimum would keep every stale bucket's shell
+  alive for ever.
+- **Ordering** is FIFO per bucket; nothing is promised across buckets.
+- **`close()`** rejects every waiter `ETRANSPORT` (`the launcher is shutting
+  down`), clears every wait and linger timer, and kills the channels.
+
+The constants, each a symbol in `src/launcher/channel.mjs` (the comment beside
+it carries the full reasoning; none is an operator setting):
+
+| Constant | Bounded by |
+|---|---|
+| `CHANNEL_WAIT_MS` | above `CHANNEL_IDLE_MS` plus one open, so waiters outlive a desynced channel's reclaim and replacement; well under cc's `DEFAULT_OP_TIMEOUT_MS`, so the launcher answers first |
+| `CHANNEL_LINGER_MS` | long enough to keep a turn's hot set warm across model gaps; a reopen costs one handshake exec, the price of one op on the spawn path |
+| `CHANNEL_OPEN_BACKOFF` | `firstMs` picks a restarting target up at once; `maxMs` caps a down target at one handshake exec per `maxMs` per bucket |
+| `CHANNEL_CENSUS_INTERVAL_MS` (`session.mjs`) | coarse enough to be noise-free; a line goes out only when the counters changed |
+
+`ChannelPool` takes `idleMs`, `waitMs`, `lingerMs`, `backoff` and `now` (the
+backoff clock) as constructor options, and `Session` takes `censusIntervalMs`:
+the tests inject small values; `createChannelPool` passes the defaults.
+
+**Session side.** `Session.#routeToChannel` hands the pool an `AbortController`
+signal and an `onDispatch` that marks the exec dispatched. A queued exec that cc
+`close`s or `detach`es is **withdrawn** and nothing is written for its id; a `signal` frame on
+a queued exec withdraws it and answers `exit` with `code: 1` and that signal (no
+reap: nothing ran); `shutdown()` withdraws queued execs instead of reaping them.
+A **dispatched** exec is never aborted — `close` and `signal` reap it by token as
+before. A released exec runs `Session.#spawnExec`, the same spawn path a refused
+frame takes. A withdrawal must not be a soft cancel: a closed queued op that
+dispatched later would run a command cc abandoned. `Terminals.#relay`'s
+`RELAY_TIMEOUT_MS` sits inside `CHANNEL_WAIT_MS`, so a queued resize relay is
+withdrawn by its own timeout and takes the existing warn-once path.
 
 **The cap is per remote, and live.** `StoreRemoteSource.lookup` reads the record
 fresh on every request frame and hands its raw `maxChannels` to the session, and
@@ -1036,17 +1102,19 @@ caller that omits it gets `CHANNEL_CAP.default` — and its `#trim` would cut a
 raised cap back to that. So a change applies
 from the remote's next op, with no reconnect, re-registration or relaunch.
 
-- **Raised:** the next op that finds nothing idle grows the bucket toward the new
-  cap, one channel at a time, as above.
+- **Raised:** the next ops that wait grow the bucket toward the new cap, by
+  demand, as above.
 - **Lowered:** the next op on that remote first retires **idle** channels above
-  the cap (`#trim`). A busy channel is never touched; a later op retires it once
-  it is idle. Leaving the extras to drain would never free them — an idle
-  channel never dies on its own.
+  the cap (`#trim`), and so does every handoff, so a channel freed above the new
+  cap is retired rather than handed on. A busy channel is never touched. Idle
+  extras would also close after `CHANNEL_LINGER_MS`, but trimming frees them at
+  once.
 - **A value outside `validateMaxChannels`** (only a hand edit can store one)
-  serves at the default via `channelCapOf`. Passed raw, a string cap makes
-  `length >= cap` false for ever and the bucket grows one shell per miss without
-  bound. The card is where it gets loud: the edit form prefills it and Save
-  answers 400 quoting it.
+  serves at the default via `channelCapOf`. Passed raw, an out-of-range number
+  grows the bucket past `CHANNEL_CAP.max`, and a non-number turns the cap
+  arithmetic into `NaN`, so the bucket never opens and every op waits out
+  `CHANNEL_WAIT_MS`. The card is where it gets loud: the edit form prefills it
+  and Save answers 400 quoting it.
 - **`CODE_SYSTEM_CHANNEL=0`** still removes the pool, and `maxChannels` is then
   inert. `CHANNEL_CAP.min` is 1 so that this stays the only off switch.
 
@@ -1070,9 +1138,10 @@ simply not offered, and the op takes the unchanged spawn path — including all 
 `ETRANSPORT` and it is **never retried, for any op kind**: cc's `#derive` reads
 that code through `spawnErrorCode` and keeps it out of the errno classifier,
 which is what stops a retried exclusive create's `EEXIST` being reported as a
-failure that actually succeeded. There is no second restart/backoff layer —
-`ProviderConnection` owns restart-on-demand; a dead channel is just not offered
-and the next op that finds the pool short reopens one.
+failure that actually succeeded. A death sets no backoff — `ProviderConnection`
+owns restart-on-demand; a dead channel is just not offered, its queued waiters
+(none of which was dispatched) are untouched, and a replacement opens for them
+subject to the open backoff, else they are released.
 
 ### The idle watchdog
 
@@ -1175,13 +1244,57 @@ addresses are unchanged) and reads it back with
    its log holds no census, rather than reporting a drift-free run it has no
    evidence for. A deliberate exclusion (`removeTree`) and an ordinary user
    command emit nothing.
-2. **The census line, once, in `shutdown()`:**
-   `channel carried <n> of <m> admitted ops on <k> channels`. `m` counts ops
-   OFFERED to the pool; `k` counts channels that opened, so a target whose
-   channel could never start reports 0 and every op took the spawn path. The
-   bound run sums it across every launcher session of an arm and prints the
-   total; it is a measurement, not a gate, and the channel-off arm correctly
-   reports none at all.
+2. **The census line** — `final` once in `shutdown()`, `interim` periodically
+   while the counters change; the format is in "The channel census line" below.
+   The bound run sums the `final` lines across every launcher session of an arm
+   and prints the totals, `released` and `expired` included; it is a
+   measurement, not a gate, and the channel-off arm correctly reports none at
+   all.
+
+### The channel census line
+
+The one place its format is defined. Composed only by `censusLine` in
+`src/launcher/session.mjs` (head anchored on `CHANNEL_CENSUS_PREFIX`), read back
+only by `readLauncherDiagnostics` in `tests/launcherDiagnostics.mjs`. Written to
+the launcher's stderr (which cc discards on a clean exit — see above).
+
+```
+code-system launcher: channel carried <carried> of <admitted> admitted ops on <channels> channels | <phase> released=<n> waited=<n> expired=<n> withdrawn=<n> open_failed=<n> idle_closed=<n> live=<n> peak=<n> queued=<n> wait_p50_ms=<n> wait_p95_ms=<n> wait_max_ms=<n> op_p50_ms=<n> op_p95_ms=<n>
+```
+
+| Field | `stats()` key | Meaning |
+|---|---|---|
+| `<phase>` | — | `interim`: the periodic line, every `CHANNEL_CENSUS_INTERVAL_MS`, written only when the `stats()` snapshot differs from the last line's (an idle launcher writes nothing); `final`: once, in `shutdown()`. Only `final` lines are sessions |
+| `carried` | `carried` | ops dispatched to a channel (counted at dispatch) |
+| `admitted` | `admitted` | ops offered to the pool with a channel plan |
+| `channels` | `channels` | channels ever opened (handshake passed); 0 means every op took its own exec |
+| `released` | `released` | admitted ops that took their own exec — the overflow metric; only when the bucket had no live channel and could not open one |
+| `waited` | `waited` | ops that queued before dispatch |
+| `expired` | `expired` | waits that hit `CHANNEL_WAIT_MS` (`ETIMEDOUT`) |
+| `withdrawn` | `withdrawn` | queued ops whose signal aborted (cc's `close`/`signal`, a relay timeout, shutdown) |
+| `open_failed` | `openFailed` | failed opens |
+| `idle_closed` | `idleClosed` | channels closed by `CHANNEL_LINGER_MS` |
+| `live` | `live` | channels open now |
+| `peak` | `peak` | highest `live` seen |
+| `queued` | `queued` | waiters now |
+| `wait_p50_ms` / `wait_p95_ms` / `wait_max_ms` | `waitP50Ms` / `waitP95Ms` / `waitMaxMs` | over ops that waited; max is exact |
+| `op_p50_ms` / `op_p95_ms` | `opP50Ms` / `opP95Ms` | over carried ops, from the `tryRun` call to settle (wait included) |
+
+- **Percentiles** come from the fixed histogram `LATENCY_BUCKETS_MS`
+  (`src/launcher/channel.mjs`) and are reported as the **upper bound** of the
+  bucket holding the percentile; 0 with no samples; a value in the last
+  (`Infinity`) bucket prints `inf`.
+- **Identity:** `admitted = carried + released + expired + withdrawn + queued`,
+  at any instant **while the pool is open** (carried ops are counted at
+  dispatch). `ChannelPool.close()` rejects its remaining waiters `ETRANSPORT`
+  uncounted; the `final` line is written before `close()`, after `shutdown()`
+  has withdrawn every queued exec and file op, so it holds the identity.
+- `stats()` also reports `buckets` (bucket entries now), which the line omits.
+- **Not measured:** the latency of `released` ops — they run outside the pool;
+  only their count is recorded.
+- **Reading it on a live host:** the pool's share of host processes is
+  `live`/`peak`; the rest of `pgrep -fc 'docker exec'` is Bash, git, terminals
+  and released ops.
 
 ## Terminals
 
@@ -1729,9 +1842,9 @@ reached the shipped `docker` transport under the battery's own fixtures. The
 rows that pass without exercising any provider of ours are named in
 `.wiki/gotchas/bound-conformance.md`; the run's own summary line gives the split.
 
-**And what the channel carried while doing it**: each launcher prints one census
-line at shutdown (cc launches a provider per connection), and the runner sums
-them per arm, with no admission-drift alarm. The channel-off arm reports no
+**And what the channel carried while doing it**: each launcher prints one
+`final` census line at shutdown (cc launches a provider per connection), and the
+runner sums them per arm, with no admission-drift alarm. The channel-off arm reports no
 census and produces the same outcome table.
 
 **The rows that do not pass, in buckets** — each row is an `EXPECTED` entry in

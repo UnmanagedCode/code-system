@@ -21,7 +21,7 @@ import {
   EXPECTED, EXPECTED_TOTAL, MIN_CAUSE_CHARS, checkTotal, compareOutcomes, validateExpectations,
 } from './boundConformanceExpectations.mjs';
 import { readLauncherDiagnostics } from './launcherDiagnostics.mjs';
-import { ADMISSION_DRIFT_WARNING, CHANNEL_CENSUS_PREFIX } from '../src/launcher/session.mjs';
+import { ADMISSION_DRIFT_WARNING, CHANNEL_CENSUS_PREFIX, censusLine as composeCensus } from '../src/launcher/session.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE = path.join(HERE, 'fixtures', 'specReport.txt');
@@ -214,8 +214,13 @@ test('a row silently vanishing from the suite is caught by the total, and only b
 // to either template reds here rather than in a bound run nobody re-reads.
 const DRIFT_LINE = `code-system launcher: ${ADMISSION_DRIFT_WARNING} — the table in`
   + ' src/launcher/admission.mjs may no longer match this cc: ["env","LC_ALL=C","find","/p"]';
-const censusLine = (c, a, k) =>
-  `code-system launcher: ${CHANNEL_CENSUS_PREFIX} ${c} of ${a} admitted ops on ${k} channels`;
+const STATS = {
+  carried: 0, admitted: 0, channels: 0, released: 0, waited: 0, expired: 0, withdrawn: 0, openFailed: 0,
+  idleClosed: 0, live: 0, peak: 0, queued: 0, buckets: 0, waitP50Ms: 0, waitP95Ms: 0, waitMaxMs: 0,
+  opP50Ms: 0, opP95Ms: 0,
+};
+const censusLine = (c, a, k, phase = 'final', more = {}) =>
+  composeCensus({ ...STATS, carried: c, admitted: a, channels: k, ...more }, phase);
 
 // PINS: the drift warning is a PROBLEM, not a printed line. Admission fails
 // closed, so a de-admitted derivation still produces every correct outcome —
@@ -242,6 +247,42 @@ test('the census sums every session, including identical ones', () => {
     { sessions: d.sessions, carried: d.carried, admitted: d.admitted, channels: d.channels },
     { sessions: 3, carried: 6, admitted: 10, channels: 2 });
   assert.deepEqual(d.problems, []);
+});
+
+// PINS that only a FINAL line is a session: the periodic `interim` lines are the
+// same launcher reporting again, so summing them would multiply every figure.
+// The tail's `released` and `expired` are summed beside the head, and an
+// Infinity percentile (`inf`) still parses.
+test('interim census lines are parsed but not summed, and the tail is read', () => {
+  const d = readLauncherDiagnostics([
+    censusLine(1, 2, 1, 'interim', { released: 1 }),
+    censusLine(3, 4, 1, 'final', { released: 1, expired: 2, opP95Ms: Infinity }),
+    censusLine(2, 2, 1, 'final', { released: 0, expired: 1 }),
+  ].join('\n'));
+  assert.deepEqual(d.problems, []);
+  assert.deepEqual(d.other, [], 'an interim line is neither a session nor an other line');
+  assert.deepEqual(
+    { sessions: d.sessions, carried: d.carried, admitted: d.admitted, released: d.released, expired: d.expired },
+    { sessions: 2, carried: 5, admitted: 6, released: 1, expired: 3 });
+});
+
+// PINS that a tail field the reader SUMS cannot silently vanish: a final line
+// without `released=` or `expired=` would otherwise read as zero, exactly like a
+// run that released and expired nothing.
+test('a final census line missing a summed tail field is a problem', () => {
+  for (const key of ['released', 'expired']) {
+    const line = censusLine(3, 4, 1).replace(new RegExp(` ${key}=\\d+`), '');
+    assert.equal(line.includes(`${key}=`), false, 'the fixture really dropped the field');
+    const d = readLauncherDiagnostics(line);
+    assert.equal(d.problems.length, 1, `missing ${key} is reported`);
+    assert.match(d.problems[0], new RegExp(key));
+    assert.equal(d.sessions, 0, 'and the malformed line is not summed as a session');
+  }
+  // A count printed as `inf` matches the line's shape but is not a count.
+  const inf = readLauncherDiagnostics(censusLine(3, 4, 1, 'final', { released: Infinity }));
+  assert.equal(inf.problems.length, 1, 'a non-numeric summed field is reported');
+  assert.deepEqual({ sessions: inf.sessions, released: inf.released }, { sessions: 0, released: 0 },
+    'and nothing NaN reaches the totals');
 });
 
 // PINS: an ABSENT census is not a problem. The channel-off arm builds no pool

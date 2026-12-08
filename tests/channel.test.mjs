@@ -46,17 +46,17 @@ async function until(pred, ms = 10_000) {
   }
 }
 
-// Wait until the pool has an idle channel, so a test that is ABOUT the framing
-// is not also a test of the lazy open's timing, and DISPATCH one op — returning
-// the still-pending promise, which several tests below need unresolved.
+// Open a channel (the warm-up op waits for it), so a test that is ABOUT the
+// framing is not also a test of the open, and DISPATCH one op straight onto it —
+// returning the still-pending promise, which several tests below need unresolved.
 // Boxed, because `await` unwraps a promise returned from an async function —
 // and several tests below need the op still PENDING.
 async function dispatch(p, req) {
-  const warm = await until(() => p.tryRun({ ...REQ, script: ':' }));
-  assert.ok(warm, 'no channel became ready');
-  await warm;
+  const warm = await p.tryRun({ ...REQ, script: ':' });
+  assert.equal(warm?.code, 0, 'no channel became ready');
   const run = p.tryRun({ ...REQ, ...req });
-  assert.ok(run, 'the channel must be idle for this op');
+  assert.ok(run, 'the pool offers a channel');
+  assert.equal(p.stats().queued, 0, 'and the op went straight onto the idle channel');
   return { run };
 }
 
@@ -220,9 +220,8 @@ test('a real EEXIST refusal at 256 KiB leaves the pool able to serve the next op
   await fs.writeFile(target, 'already here\n');
 
   const p = pool(t, { idleMs: 3_000 });
-  const warm = await until(() => p.tryRun({ ...REQ, script: ':' }));
-  assert.ok(warm, 'no channel became ready');
-  await warm;
+  const warm = await p.tryRun({ ...REQ, script: ':' });
+  assert.equal(warm?.code, 0, 'no channel became ready');
 
   const run = makeRunner(shTransport, {}, 'r1', { channels: p });
   const before = p.stats().carried;
@@ -298,21 +297,6 @@ test('each op sees only its own CC_EXEC_TOKEN, and nothing leaks between ops', a
   assert.equal((await onChannel(p, { script: read, token: 'def456' })).stdout.toString(), 'def456');
 });
 
-// ── never queue ──────────────────────────────────────────────────────
-
-// PINS NEVER-QUEUE. A single `sh` is strictly sequential, so an op that waited
-// for a busy channel would serialise cc behind it — the exact hazard
-// `#readFileOpen`'s detached body exists to avoid. An op that finds nothing idle
-// is told so IMMEDIATELY and takes today's spawn instead.
-test('a second op while one is in flight is refused rather than queued', async (t) => {
-  const p = pool(t);
-  const { run: first } = await dispatch(p, { script: 'printf a' });
-  // Same tick: the first op has been dispatched and has not settled.
-  assert.equal(p.tryRun({ ...REQ, script: 'printf b' }), null,
-    'the pool must answer "unavailable", never a queued promise');
-  await first;
-});
-
 // ── failure asymmetry ────────────────────────────────────────────────
 
 // The far side kills the channel shell out from under its own op — exactly what
@@ -330,8 +314,7 @@ test('a channel that dies mid-op fails that op with ETRANSPORT and is dropped fr
     assert.equal(e.code, 'ETRANSPORT');
     return true;
   });
-  assert.equal(p.tryRun({ ...REQ, script: ':' }), null,
-    'the dead channel is not offered again');
+  assert.equal(p.stats().live, 0, 'the dead channel is not offered again');
   assert.equal(p.stats().channels, 1, 'exactly one channel had opened before the death');
 });
 
@@ -355,8 +338,8 @@ test('an op is never re-dispatched after a channel death', async (t) => {
   assert.equal(retried, null, 'and was never re-dispatched');
 });
 
-// PINS lazy relaunch with no second backoff layer: a dead channel is simply not
-// offered, and the next op that finds the pool short reopens one.
+// PINS relaunch after a death: a dead channel is simply not offered, a death
+// sets no open backoff, and the next op that finds the pool short reopens one.
 test('the pool reopens lazily after a death', async (t) => {
   const p = pool(t);
   await assert.rejects((await dispatch(p, { script: KILL_THE_CHANNEL })).run, (e) => e.code === 'ETRANSPORT');
@@ -382,7 +365,7 @@ test('an op that never answers is failed at the idle deadline and the channel is
     assert.match(e.message, /idle/);
     return true;
   });
-  assert.equal(p.tryRun({ ...REQ, script: ':' }), null, 'the wedged channel is gone, not left busy for ever');
+  assert.equal(p.stats().live, 0, 'the wedged channel is gone, not left busy for ever');
   // AND THE POOL RECOVERS: the next op is served on a fresh channel.
   assert.equal((await onChannel(p, { script: 'printf recovered' })).stdout.toString(), 'recovered');
 });
@@ -410,14 +393,14 @@ test('after a watchdog reclaim the pool CARRIES again, not merely answers null',
   assert.equal(p.stats().channels, 2, 'and the wedged channel was replaced, not resurrected');
 });
 
-// ── lazy growth, and the cap ─────────────────────────────────────────
+// ── growth, and the cap ──────────────────────────────────────────────
 
-// PINS LAZY GROWTH UNDER CONCURRENCY — the property the card was filed for, and
-// the one no other test models, because every other test's ops are sequential.
+// PINS GROWTH UNDER CONCURRENCY — the property the card was filed for, and the
+// one no other test models, because every other test's ops are sequential.
 //
 // Growth capped at one channel passes the whole docker-free suite while silently
-// putting every concurrent op back on the ~90 ms spawn path.
-test('an op arriving while the only channel is busy grows a second one in the background', async (t) => {
+// serialising every concurrent op behind the one channel.
+test('an op arriving while the only channel is busy grows a second one and rides it', async (t) => {
   const p = pool(t, { maxPerTarget: 2 });
   const { run: busy } = await dispatch(p, { script: 'sleep 1' });
   assert.equal(p.stats().channels, 1, 'exactly one channel so far');
@@ -427,15 +410,12 @@ test('an op arriving while the only channel is busy grows a second one in the ba
   let firstDone = false;
   const settled = busy.then(() => { firstDone = true; }, () => { firstDone = true; });
 
-  // Concurrent, not queued: this MISSES (and must), and the miss is what asks
-  // the pool to grow.
-  assert.equal(p.tryRun({ ...REQ, script: ':' }), null, 'a busy pool never queues');
-
+  // It queues, and its wait is what asks the pool to grow.
   const carriedBefore = p.stats().carried;
-  const second = await until(() => p.tryRun({ ...REQ, script: 'printf parallel' }), 3_000);
-  assert.ok(second, 'a second channel must open while the first is still busy');
-  assert.equal(firstDone, false, 'and it was served CONCURRENTLY, not after the first finished');
+  const second = p.tryRun({ ...REQ, script: 'printf parallel' });
+  assert.ok(second, 'the op is offered a channel');
   const res = await second;
+  assert.equal(firstDone, false, 'and it was served CONCURRENTLY, not after the first finished');
   assert.equal(res.stdout.toString(), 'parallel');
   assert.ok(p.stats().carried > carriedBefore, 'and the later op really rode it');
   assert.equal(p.stats().channels, 2, 'exactly one channel was added');
@@ -443,65 +423,43 @@ test('an op arriving while the only channel is busy grows a second one in the ba
   await settled;
 });
 
-// PINS THE CAP IN THE OTHER DIRECTION. With the ceiling deleted, a busy target
-// grows an unbounded number of held-open shells — one per miss — and no test in
-// this file notices.
-test('repeated misses against a busy pool never exceed the cap', async (t) => {
-  const p = pool(t, { maxPerTarget: 1 });
-  const { run: busy } = await dispatch(p, { script: 'sleep 1' });
-  assert.equal(p.stats().channels, 1);
+// Busy the pool's one channel, fire ten concurrent ops behind it — each asking
+// the pool to grow — and answer how many channels had opened once every op
+// settled. The busy op outlasts any open (~ms) many times over, so an uncapped
+// pool grows several. Every call carries `req`, so the cap under test is the one
+// each op sees.
+async function missHard(p, req) {
+  const warm = await p.tryRun({ ...REQ, ...req, script: ':' });
+  assert.equal(warm?.code, 0, 'no channel became ready');
+  const busy = p.tryRun({ ...REQ, ...req, script: 'sleep 0.5' });
+  assert.equal(p.stats().queued, 0, 'the warm channel carries the busy op');
+  const queued = Array.from({ length: 10 }, () => p.tryRun({ ...REQ, ...req, script: ':' }));
+  await Promise.all([busy, ...queued]);
+  return p.stats().channels;
+}
 
-  // Miss hard for half a second — far longer than the ~15 ms an open takes, so
-  // an uncapped pool would have grown several by now.
-  const until500 = Date.now() + 500;
-  let misses = 0;
-  while (Date.now() < until500) {
-    if (p.tryRun({ ...REQ, script: ':' }) === null) misses += 1;
-    await new Promise(r => setTimeout(r, 10));
-  }
-  assert.ok(misses > 10, `the pool really was busy throughout: ${misses} misses`);
-  assert.equal(p.stats().channels, 1, 'the cap held: no second channel was opened');
-  await busy;
+// PINS THE CAP IN THE OTHER DIRECTION. With the ceiling deleted, a busy target
+// grows one held-open shell per waiting op, and no test in this file notices.
+test('concurrent ops against a busy pool never open past the cap', async (t) => {
+  const p = pool(t, { maxPerTarget: 1 });
+  assert.equal(await missHard(p, {}), 1, 'the cap held: no second channel was opened');
 });
 
 // ── the per-remote cap (`maxChannels`) ───────────────────────────────
-
-// Busy the pool's one channel, then miss against it for half a second — far
-// longer than the ~15 ms an open takes — and answer how many channels opened.
-// Every call carries `req`, so the cap under test is the one each miss sees.
-async function missHard(p, req) {
-  const warm = await until(() => p.tryRun({ ...REQ, ...req, script: ':' }));
-  assert.ok(warm, 'no channel became ready');
-  await warm;
-  const busy = p.tryRun({ ...REQ, ...req, script: 'sleep 1' });
-  assert.ok(busy, 'the warm channel must carry the busy op');
-  const until500 = Date.now() + 500;
-  while (Date.now() < until500) {
-    p.tryRun({ ...REQ, ...req, script: ':' });
-    await new Promise(r => setTimeout(r, 10));
-  }
-  const channels = p.stats().channels;
-  await busy.catch(() => {});
-  return channels;
-}
 
 // PINS that the per-call cap is what growth obeys, ABOVE the constructor's
 // fallback. With `maxChannels` ignored, the pool stays at its fallback of one.
 test('a per-call maxChannels above the constructor fallback lets the pool grow past it', async (t) => {
   const p = pool(t, { maxPerTarget: 1 });
   const C = { maxChannels: 2 };
-  const warm = await until(() => p.tryRun({ ...REQ, ...C, script: ':' }));
-  assert.ok(warm, 'no channel became ready');
-  await warm;
+  const warm = await p.tryRun({ ...REQ, ...C, script: ':' });
+  assert.equal(warm?.code, 0, 'no channel became ready');
   const busy = p.tryRun({ ...REQ, ...C, script: 'sleep 1' });
-  assert.ok(busy, 'the channel must be idle for this op');
   let firstDone = false;
   const settled = busy.then(() => { firstDone = true; }, () => { firstDone = true; });
-  assert.equal(p.tryRun({ ...REQ, ...C, script: ':' }), null, 'a busy pool never queues');
-  const second = await until(() => p.tryRun({ ...REQ, ...C, script: 'printf parallel' }), 3_000);
-  assert.ok(second, 'a second channel must open under the per-call cap of 2');
-  assert.equal(firstDone, false, 'and it was carried concurrently with the busy op');
+  const second = p.tryRun({ ...REQ, ...C, script: 'printf parallel' });
   assert.equal((await second).stdout.toString(), 'parallel');
+  assert.equal(firstDone, false, 'a second channel opened under the per-call cap of 2 and carried it concurrently');
   assert.equal(p.stats().channels, 2);
   await busy;
   await settled;
@@ -515,12 +473,12 @@ test('a per-call maxChannels below the fallback caps growth', async (t) => {
   assert.equal(await missHard(p, { maxChannels: 1 }), 1, 'the per-call cap held at one channel');
 });
 
-// PINS `channelCapOf` on the growth path. Raw, `'lots'` and `NaN` never satisfy
-// `length >= cap`, so the pool grows one shell per miss without bound; `0`
-// opens none at all; `max + 1` grows past the fallback.
+// PINS `channelCapOf` on the growth path. Raw, `max + 1` and `2.5` grow past
+// the fallback of one; `'lots'`, `NaN` and `0` would open nothing at all and
+// strand every op until its wait expired (bounded here by `waitMs`).
 test('a maxChannels outside validateMaxChannels falls back, never grows unbounded', async (t) => {
   for (const bad of ['lots', 0, CHANNEL_CAP.max + 1, 2.5, NaN]) {
-    const p = pool(t, { maxPerTarget: 1 });
+    const p = pool(t, { maxPerTarget: 1, waitMs: 2_000 });
     assert.equal(await missHard(p, { maxChannels: bad }), 1,
       `${JSON.stringify(bad)} (${String(bad)}) falls back to the constructor's cap of one`);
     p.close();
@@ -532,21 +490,17 @@ test('a maxChannels outside validateMaxChannels falls back, never grows unbounde
 test('lowering the cap retires idle channels above it on the next op', async (t) => {
   const p = pool(t, { maxPerTarget: 1 });
   const TWO = { ...REQ, maxChannels: 2 };
-  const warm = await until(() => p.tryRun({ ...TWO, script: ':' }));
-  assert.ok(warm);
-  await warm;
+  assert.equal((await p.tryRun({ ...TWO, script: ':' }))?.code, 0);
   const a = p.tryRun({ ...TWO, script: 'sleep 0.3' });
-  assert.ok(a, 'the first channel carries');
-  const b = await until(() => p.tryRun({ ...TWO, script: ':' }), 3_000);
-  assert.ok(b, 'a second channel opened under the cap of 2');
+  const b = p.tryRun({ ...TWO, script: ':' });
   await Promise.all([a, b]);
-  assert.equal(p.stats().channels, 2, 'two channels, both idle now');
+  assert.equal(p.stats().channels, 2, 'a second channel opened under the cap of 2');
+  assert.equal(p.stats().live, 2, 'two channels, both idle now');
 
   const ONE = { ...REQ, maxChannels: 1 };
-  const held = p.tryRun({ ...ONE, script: 'sleep 1' });
-  assert.ok(held, 'one channel survives the trim and carries');
-  assert.equal(p.tryRun({ ...ONE, script: ':' }), null,
-    'the other idle channel was retired, so nothing is left to carry this');
+  const held = p.tryRun({ ...ONE, script: 'sleep 0.2' });
+  assert.equal(p.stats().queued, 0, 'one channel survives the trim and carries');
+  assert.equal(p.stats().live, 1, 'the other idle channel was retired');
   await held;
 });
 
@@ -557,42 +511,28 @@ test('lowering the cap retires idle channels above it on the next op', async (t)
 test('lowering the cap while an op is in flight retires only idle channels, never the busy one', async (t) => {
   const p = pool(t, { maxPerTarget: 1 });
   const THREE = { ...REQ, maxChannels: 3 };
-  const warm = await until(() => p.tryRun({ ...THREE, script: ':' }));
-  assert.ok(warm);
-  await warm;
-  const busy = p.tryRun({ ...THREE, script: 'sleep 2; printf done' });
-  assert.ok(busy, 'the first channel carries the busy op');
+  assert.equal((await p.tryRun({ ...THREE, script: ':' }))?.code, 0);
+  const busy = p.tryRun({ ...THREE, script: 'sleep 1; printf done' });
   let busyOutcome = null;
   const watched = busy.then(r => { busyOutcome = r; }, e => { busyOutcome = e; });
-  // BOXED, unlike `until`, which awaits what it polls: the second channel's op
-  // must still be PENDING when the third is asked for, or it would carry it.
-  const carried = async (req) => {
-    for (const deadline = Date.now() + 3_000; Date.now() < deadline;) {
-      const run = p.tryRun(req);
-      if (run) return { run };
-      await new Promise(r => setTimeout(r, 10));
-    }
-    return null;
-  };
-  const second = await carried({ ...THREE, script: 'sleep 0.3' });
-  assert.ok(second, 'a second channel opened under the cap of 3');
-  const third = await carried({ ...THREE, script: ':' });
-  assert.ok(third, 'a third channel opened while the second was still busy');
-  await Promise.all([second.run, third.run]);
+  // Two ops queued at once ask for two channels, and each rides its own.
+  const second = p.tryRun({ ...THREE, script: 'sleep 0.1' });
+  const third = p.tryRun({ ...THREE, script: ':' });
+  await Promise.all([second, third]);
   // Two idle channels now, beside the busy one.
   assert.equal(p.stats().channels, 3);
+  assert.equal(p.stats().live, 3);
   assert.equal(busyOutcome, null, 'the busy op is still in flight');
 
   const ONE = { ...REQ, maxChannels: 1 };
-  assert.equal(p.tryRun({ ...ONE, script: ':' }), null,
-    'both idle extras were retired, and the one left is busy, so nothing carries this');
+  const queued = p.tryRun({ ...ONE, script: 'printf queued' });
+  assert.equal(p.stats().live, 1, 'both idle extras were retired, and only the busy one is left');
+  assert.equal(p.stats().queued, 1, 'so the op waits for it');
   const res = await busy;
   await watched;
   assert.equal(res.code, 0, 'the busy op was never killed');
   assert.equal(res.stdout.toString(), 'done');
-  const after = p.tryRun({ ...ONE, script: 'printf again' });
-  assert.ok(after, 'the formerly busy channel survived and carries the next op');
-  assert.equal((await after).stdout.toString(), 'again');
+  assert.equal((await queued).stdout.toString(), 'queued', 'the formerly busy channel survived and carries the next op');
   assert.equal(p.stats().channels, 3, 'and nothing was reopened to get there');
 });
 
@@ -645,19 +585,22 @@ test('an aborted op rejects at once and the channel survives to serve the next o
 
 // ── the pool's own boundaries ────────────────────────────────────────
 
-// PINS the census counters the shutdown line reports: `admitted` is what was
-// OFFERED to the pool, `carried` is what actually rode a channel, and the two
-// differ exactly by the ops that found nothing idle.
+// PINS the census head's counters: `admitted` is what was OFFERED to the pool,
+// `carried` what actually rode a channel, and `channels` the opens that
+// succeeded. On a healthy pool the very first op waits for the open and rides it.
 test('the pool counts what it was offered and what it carried', async (t) => {
   const p = pool(t);
-  assert.equal(p.tryRun({ ...REQ, script: ':' }), null, 'the very first op finds no channel');
-  assert.deepEqual(p.stats(), { admitted: 1, carried: 0, channels: 0 });
-  await onChannel(p, { script: 'true' });
+  const first = p.tryRun({ ...REQ, script: ':' });
+  assert.ok(first instanceof Promise, 'the very first op waits for the open');
+  assert.equal(p.stats().admitted, 1);
+  assert.equal(p.stats().carried, 0, 'and is not carried until a channel is ready');
+  await first;
   const s = p.stats();
-  assert.ok(s.carried >= 1, `something was carried: ${JSON.stringify(s)}`);
-  assert.ok(s.admitted > s.carried, 'and the miss is still counted as admitted');
-  assert.equal(s.channels, 1, 'a channel that opened successfully is counted');
+  assert.deepEqual({ admitted: s.admitted, carried: s.carried, waited: s.waited, released: s.released, channels: s.channels },
+    { admitted: 1, carried: 1, waited: 1, released: 0, channels: 1 });
 });
+
+const head = (s) => ({ admitted: s.admitted, carried: s.carried, channels: s.channels });
 
 // PINS THE KILL SWITCH. `CODE_SYSTEM_CHANNEL=0` must remove the pool entirely,
 // not merely discourage it — it is the conformance suite's off arm and the
@@ -665,7 +608,7 @@ test('the pool counts what it was offered and what it carried', async (t) => {
 test('a disabled pool offers nothing at all, and does not even count', async (t) => {
   const p = pool(t, { enabled: false });
   assert.equal(p.tryRun({ ...REQ, script: ':' }), null);
-  assert.deepEqual(p.stats(), { admitted: 0, carried: 0, channels: 0 });
+  assert.deepEqual(head(p.stats()), { admitted: 0, carried: 0, channels: 0 });
 });
 
 // PINS that a kind which offers no `channelPlan` is untouched — `ssh` and `host`
@@ -675,5 +618,5 @@ test('a transport with no channelPlan is never given a channel', async (t) => {
   const p = new ChannelPool({ transport: { kind: 'ssh' } });
   t.after(() => p.close());
   assert.equal(p.tryRun({ ...REQ, script: ':' }), null);
-  assert.deepEqual(p.stats(), { admitted: 0, carried: 0, channels: 0 });
+  assert.deepEqual(head(p.stats()), { admitted: 0, carried: 0, channels: 0 });
 });

@@ -449,8 +449,14 @@ session root is the local image of.
 one remote — the shells that carry file reads and writes and code-conductor's own
 file lookups (`docs/architecture.md` → "The held-open channel").
 
-- **Beyond the cap, nothing waits.** An operation that finds every channel busy
-  runs as its own one-off command instead; it is never queued.
+- **Beyond the cap, operations wait briefly for a free channel**, first come
+  first served. One fails with a timeout (`ETIMEDOUT`, and it never ran) only if
+  no channel frees within `CHANNEL_WAIT_MS` (`src/launcher/channel.mjs`).
+- **An operation runs as its own one-off command only when the remote has no
+  open channel and cannot open one** (for example a stopped container), so it
+  still reports the target as down.
+- **Idle channels close themselves** after `CHANNEL_LINGER_MS` without work, so
+  a quiet remote holds no shells; the next operation reopens one.
 - **Empty means the default.** The field's placeholder shows it; the default and
   the accepted range are `CHANNEL_CAP` in `src/launcher/channel.mjs`, and the
   field's "?" states both. A value outside the range, a fraction or anything that

@@ -13,6 +13,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { FAKE_TRANSPORT, Launcher, record, tempStore, writeRecord } from './helpers.mjs';
+import { readLauncherDiagnostics } from './launcherDiagnostics.mjs';
 
 const E = ['env', 'LC_ALL=C'];
 
@@ -84,24 +85,25 @@ test('an ordinary user command emits no drift line', async (t) => {
   assert.equal(l.stderr.includes('matched no admission row'), false, `stderr was: ${l.stderr}`);
 });
 
-// PINS THE CENSUS LINE: the positive answer to "was the channel carrying ops",
-// emitted once at shutdown beside the reap warnings already there.
+// PINS THE FINAL CENSUS LINE: the positive answer to "was the channel carrying
+// ops", emitted once at shutdown beside the reap warnings already there, in the
+// format the bound runs' reader parses. On a healthy pool every sequential op
+// rides the channel — the first one waits for the open — so nothing is released.
 test('shutdown reports what the channel carried, of what it was offered, on how many channels', async (t) => {
   const l = await launcher(t);
-  // Enough admitted ops that the lazy open has served at least one of them.
   for (let i = 0; i < 12; i++) {
     l.send(derive(`c${i}`, [...E, 'realpath', '-e', '--', '/tmp']));
     await l.waitFor(f => f.type === 'exit' && f.id === `c${i}`);
   }
   l.closeStdin();
   await l.exited;
-  const m = /channel carried (\d+) of (\d+) admitted ops on (\d+) channels/.exec(l.stderr);
-  assert.ok(m, `no census line in stderr: ${l.stderr}`);
-  const [, carried, admitted, channels] = m.map(Number);
-  assert.equal(admitted, 12, 'every admitted frame was offered to the pool');
-  assert.ok(carried > 0, `the channel really carried ops: ${m[0]}`);
-  assert.ok(carried < admitted, 'and the ops that found nothing idle are still counted as offered');
-  assert.ok(channels >= 1, `a channel opened: ${m[0]}`);
+  const d = readLauncherDiagnostics(l.stderr, { expectCensus: true });
+  assert.deepEqual(d.problems, [], `the census parses: ${l.stderr}`);
+  assert.equal(d.sessions, 1, 'one final line');
+  assert.equal(d.admitted, 12, 'every admitted frame was offered to the pool');
+  assert.equal(d.carried, 12, 'and every one rode the channel');
+  assert.equal(d.released, 0, 'none took its own exec');
+  assert.equal(d.channels, 1, 'on the one channel sequential ops need');
 });
 
 // PINS THE KILL SWITCH end to end: with `CODE_SYSTEM_CHANNEL=0` there is no pool

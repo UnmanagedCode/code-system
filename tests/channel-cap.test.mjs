@@ -6,9 +6,11 @@
 //
 // HOLDING A CHANNEL BUSY, DETERMINISTICALLY: a `readFile` of one byte from a
 // fresh FIFO blocks in `tail` until the test writes the FIFO. On a channel that
-// holds the channel; on the per-op spawn it just waits, and its miss is what
-// asks the pool to grow. Every phase finishes well inside `CHANNEL_IDLE_MS`,
-// whose watchdog would otherwise reclaim a held channel and reopen it.
+// holds the channel; a read that finds every channel busy queues, and its wait
+// is what asks the pool to grow — past the cap it just waits. Every phase
+// releases every FIFO well inside `CHANNEL_IDLE_MS`, whose watchdog would
+// otherwise reclaim a held channel and reopen it, and inside `CHANNEL_WAIT_MS`,
+// past which a queued read would fail ETIMEDOUT.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -66,8 +68,8 @@ function hold(r) {
 }
 
 // Send blocked reads until the pool has opened `expected` channels in all,
-// then three more, and answer the open count after them: a cap that held
-// answers exactly `expected`.
+// then three more — which queue — and answer the open count after them: a cap
+// that held answers exactly `expected`.
 async function fillTo(r, expected) {
   for (let i = 0; i < 4 * CHANNEL_CAP.max && await countOpens(r) < expected; i++) {
     const before = await countOpens(r);

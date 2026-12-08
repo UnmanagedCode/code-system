@@ -497,8 +497,9 @@ processes by (`docs/architecture.md` → Shutdown and reaping).
 
 Instead of one `docker exec` per frame, the provider holds **one shell per
 (container, identity, remote)** open and writes framed commands into it. Measured
-84–95 ms → 2–7 ms per op; the numbers, the pool's rules and the idle watchdog are
-in `docs/architecture.md` → "The held-open channel". `docker` and `agent` do
+84–95 ms → 2–7 ms per op; the numbers, the pool's rules (the wait queue, demand
+growth, idle close, open backoff) and the idle watchdog are in
+`docs/architecture.md` → "The held-open channel". `docker` and `agent` do
 this; `ssh` and `host` are unchanged. `CODE_SYSTEM_CHANNEL=0` removes it entirely.
 How many shells one remote's pool may hold is the record's `maxChannels`, else
 `CHANNEL_CAP.default` (`src/launcher/channel.mjs`), read per request frame — see
@@ -600,7 +601,17 @@ never enter `session.mjs`'s `#execs` map, never emit an `exit` frame and never
 accept `detach`.
 
 **Routing is invisible on the wire**: an admitted frame and a refused one produce
-the same frame types, the same decoded streams and the same `exit`.
+the same frame types, the same decoded streams and the same `exit` — with one
+addition an admitted frame alone can see:
+
+| Frame | When | Meaning |
+|---|---|---|
+| `{type:'error', id, code:'ETIMEDOUT', message}` | an admitted `exec`, `readFile` or `writeFile` found every channel of its remote busy and none came free within `CHANNEL_WAIT_MS` (`src/launcher/channel.mjs`) | the operation **never started**. The message holds no FS errno token (`.wiki/gotchas/refusal-message-errno-tokens.md`) |
+| `{type:'exit', id, code:1, signal:<sig>, timedOut:false}` | a `signal` frame named an admitted `exec` still **queued** for a channel | withdrawn; it never ran, so no `descendantsMaySurvive` |
+| nothing | `close` or `detach` named an admitted `exec` still queued | withdrawn; it never ran |
+
+An admitted op whose remote has no live channel and cannot open one takes the
+per-op spawn, so a stopped container still answers `ENOREMOTE` as above.
 
 ### How a docker failure becomes a code
 
