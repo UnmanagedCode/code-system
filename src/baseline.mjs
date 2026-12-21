@@ -27,6 +27,7 @@
 // for every container — so a baseline failure on one Alpine container must not
 // mark the whole row broken. It is per-remote and belongs on the card.
 
+import { HOST_LINE, windowsHostFrom } from './launcher/hostos.mjs';
 import { makeRunner } from './launcher/run.mjs';
 
 // The capabilities the probe reports on. A run that does not answer for every
@@ -63,6 +64,7 @@ export const PROBE_SCRIPT = [
   'fi',
   `if command -v base64 >/dev/null 2>&1; then printf 'OK\\tbase64\\n'; else printf 'FAIL\\tbase64\\tcommand -v base64\\tbase64 is not on PATH\\n'; fi`,
   `if [ -x /bin/bash ]; then printf 'OK\\tshell\\n'; else printf 'FAIL\\tshell\\t[ -x /bin/bash ]\\t/bin/bash is not executable on this target\\n'; fi`,
+  HOST_LINE,
 ].join('\n');
 
 /**
@@ -126,11 +128,14 @@ export async function probeBaseline(transport, record, fingerprint, { run = null
   try { res = await runner({ script: PROBE_SCRIPT }); }
   catch { return null; }
   const parsed = parseProbeOutput(res);
+  // Not a capability: absent is the one spelling of "not determined".
+  const windowsHost = windowsHostFrom(res.stdout);
   return {
     state: parsed.state,
     fingerprint: fingerprint ?? null,
     missing: parsed.missing,
     checkedAt: new Date().toISOString(),
+    ...(windowsHost !== undefined ? { windowsHost } : {}),
   };
 }
 

@@ -11,7 +11,7 @@ import { spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import {
-  PROBE_SCRIPT, needsProbe, parseProbeOutput, refreshBaseline, unknownBaseline,
+  PROBE_SCRIPT, needsProbe, parseProbeOutput, probeBaseline, refreshBaseline, unknownBaseline,
 } from '../src/baseline.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import { createHostTransport } from '../src/launcher/kinds/host.mjs';
@@ -237,4 +237,36 @@ test('the probe script\'s own busybox arms execute and produce the right verdict
   assert.match(byCap.stat.detail, /sub-second/);
   assert.match(byCap.stat.detail, /1788194735/, 'and quotes what the target actually answered');
   assert.equal(byCap.stat.probe.includes('%.3Y'), true, 'the probe names the flag it checked');
+});
+
+// ── the host's OS ────────────────────────────────────────────────────
+
+const probeAnswering = (stdout) => probeBaseline(null, { config: {}, remoteId: 'a' }, 'fp',
+  { run: async () => ({ code: 0, stdout, stderr: '' }) });
+
+// Invariant: the probe records the host line's verdict either way, and records NO
+// key when the line never came, which is the one spelling of "not determined".
+test('the probe stores windowsHost, and no key without a HOST line', async () => {
+  assert.equal((await probeAnswering(`${GNU_OUT}HOST\tMINGW64_NT-10.0\n`)).windowsHost, true);
+  assert.equal((await probeAnswering(`${GNU_OUT}HOST\tLinux\n`)).windowsHost, false);
+  assert.equal(Object.hasOwn(await probeAnswering(GNU_OUT), 'windowsHost'), false);
+});
+
+// Invariant: the host line is not a capability, so it moves neither the verdict nor
+// `missing`, and it alone does not count as an answered probe.
+test('the HOST line leaves the tooling verdict unchanged', async () => {
+  for (const out of [GNU_OUT, BUSYBOX_OUT]) {
+    const withLine = await probeAnswering(`${out}HOST\tMINGW64_NT\n`);
+    const without = await probeAnswering(out);
+    assert.deepEqual([withLine.state, withLine.missing], [without.state, without.missing]);
+  }
+  const only = await probeAnswering('HOST\tLinux\n');
+  assert.equal(only.state, 'unsupported');
+  assert.deepEqual(only.missing.map(m => m.capability), ['shell']);
+});
+
+// Invariant: the real probe script asks the question, so a real run records it.
+test('the probe script, really run, records this host as not Windows', async () => {
+  const baseline = await probeBaseline(createHostTransport(), { config: {}, remoteId: 'a' }, 'fp');
+  assert.equal(baseline.windowsHost, false);
 });

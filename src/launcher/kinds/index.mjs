@@ -26,6 +26,10 @@ import { CHANNEL_CAP } from '../channel.mjs';
  * @property {boolean} remotes       Whether this kind advertises the `remotes`
  *                                   capability. CONSTANT PER KIND, never derived
  *                                   from store contents — see the note below.
+ * @property {boolean} [mayBeWindows] Whether a target of this kind may run Windows, so
+ *                                   that a stored mirror root `/` with no stored
+ *                                   verdict is checked on the host before it is
+ *                                   advertised (session.mjs). Absent means no check.
  * @property {(raw:unknown) => {ok:true,config:object}|{ok:false,error:string}} validateConfig
  * @property {(config:object, req:ExecRequest) => SpawnPlan} spawnPlan  PURE. No I/O,
  *                                   no spawning — the core spawns it, which is what

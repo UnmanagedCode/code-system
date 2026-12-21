@@ -1,0 +1,51 @@
+// PINS the one host-OS script and its one parser. The script runs through a real
+// /bin/sh; `uname` is replaced by a PATH shim, never by editing the script.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { HOST_LINE, windowsHostFrom } from '../src/launcher/hostos.mjs';
+
+const run = (PATH = process.env.PATH) => execFileSync('/bin/sh', ['-c', HOST_LINE],
+  { env: { PATH }, stdio: ['ignore', 'pipe', 'pipe'] });
+
+async function shimmedUname(t, answer) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-uname-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await fs.writeFile(path.join(dir, 'uname'), `#!/bin/sh\nprintf '%s\\n' '${answer}'\n`, { mode: 0o755 });
+  return dir;
+}
+
+// Invariant: on this Linux the script answers a HOST line that reads as not Windows.
+test('this host is not Windows', () => {
+  const out = run();
+  assert.match(out.toString('utf8'), /^HOST\tLinux\n$/);
+  assert.equal(windowsHostFrom(out), false);
+});
+
+// Invariant: Git Bash's two uname prefixes read as Windows, and nothing else does.
+test('MINGW and MSYS are Windows; any other value, an empty one included, is not', async (t) => {
+  for (const [answer, want] of [
+    ['MINGW64_NT-10.0-26200', true], ['MSYS_NT-10.0-19045', true],
+    ['CYGWIN_NT-10.0', false], ['Darwin', false], ['not-MINGW', false], ['', false],
+  ]) {
+    const dir = await shimmedUname(t, answer);
+    assert.equal(windowsHostFrom(run(`${dir}:${process.env.PATH}`)), want, JSON.stringify(answer));
+  }
+});
+
+// Invariant: a host with no `uname` answered, and its answer is "not Windows".
+test('no uname is a HOST line that reads as not Windows', () => {
+  assert.equal(windowsHostFrom(run('/nonexistent-xyz')), false);
+});
+
+// Invariant: with no HOST line at all nothing is determined, which is not `false`.
+test('output with no HOST line is undefined', () => {
+  for (const out of ['', 'OK\treadDir\n', 'HOSTNAME\tMINGW\n', Buffer.from('boom')]) {
+    assert.equal(windowsHostFrom(out), undefined, JSON.stringify(String(out)));
+  }
+  assert.equal(windowsHostFrom('OK\tshell\nHOST\tMINGW64_NT\n'), true, 'found among other lines');
+});

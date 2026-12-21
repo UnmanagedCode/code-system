@@ -560,3 +560,29 @@ describe('Max parallel channels', () => {
     expect(screen.queryByRole('region', { name: 'Notices' })).toBeNull();
   });
 });
+
+describe('a Windows host', () => {
+  const box = (baseline: WorkingRemote['baseline']): WorkingRemote =>
+    ({ ...SSH_PLAIN, mirror: { root: '/', exclude: [] }, baseline });
+  const noteOf = (form: HTMLElement) => within(form).queryByText(/This host runs Windows\. \/ cannot work here/);
+
+  // Invariant: a known Windows host gets the note under Mirror root while the box is ticked, and the
+  // input names it as its description alongside the tip.
+  it('shows the note while the box is ticked, linked to the input', async () => {
+    const { user, form } = await openEdit('ssh-plain', { remotes: [box({ state: 'ok', windowsHost: true })] });
+    const note = noteOf(form)!;
+    expect(note).toBeTruthy();
+    expect(byId(form, 'f-mirror-root')!.getAttribute('aria-describedby')!.split(' ')).toEqual(['f-mirror-root-tip', note.id]);
+    await user.click(byId(form, 'f-mirror-on')!);
+    const after = cardEl('ssh-plain').querySelector('form')!;
+    expect(noteOf(after)).toBeNull();
+    expect(byId(after, 'f-mirror-root')!.getAttribute('aria-describedby')).toBe('f-mirror-root-tip');
+  });
+
+  // Invariant: a host not known to be Windows gets no note.
+  it.each([{ state: 'ok', windowsHost: false }, { state: 'unknown' }])('shows no note for %o', async (baseline) => {
+    const { form } = await openEdit('ssh-plain', { remotes: [box(baseline)] });
+    expect(noteOf(form)).toBeNull();
+    expect(byId(form, 'f-mirror-root')!.getAttribute('aria-describedby')).toBe('f-mirror-root-tip');
+  });
+});

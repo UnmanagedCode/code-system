@@ -1336,3 +1336,53 @@ test('GET /api/kinds serves channelCap for pool kinds only', async (t) => {
   assert.deepEqual(kinds.agent.channelCap, CHANNEL_CAP);
   assert.equal(kinds.ssh.channelCap, null);
 });
+
+// ── a stored `/` on a Windows host, backend side ─────────────────────
+
+// An ssh remote whose probe answers `uname` as the host line, connected.
+async function connected(t, uname) {
+  const stub = await stubSshCli(t, { master: true, execStdout: `${GNU_OUT}HOST\t${uname}\n` });
+  const api = await withApi(t, {}, { CODE_SYSTEM_SSH: JSON.stringify(stub.cli) });
+  await api.call('POST', '/remotes', { remoteId: 'box', kind: 'ssh', config: { host: 'box' } });
+  const res = await api.call('POST', '/remotes/box/connect');
+  return { ...api, card: res.body.remote };
+}
+const DEFAULT_STORED = { root: DEFAULT_MIRROR.root, exclude: [...DEFAULT_MIRROR.exclude] };
+
+// Invariant: `mirrorWithheld` is said exactly of a Windows host with a stored `/`,
+// on every card answer, and the stored mirror is never rewritten by saying it.
+test('mirrorWithheld appears only for a stored / on a Windows host', async (t) => {
+  const { call, store, card } = await connected(t, 'MINGW64_NT-10.0');
+  assert.equal(card.baseline.windowsHost, true);
+  assert.equal(card.mirrorWithheld, true, 'on the connect answer');
+  assert.equal((await call('GET', '/remotes')).body.remotes[0].mirrorWithheld, true);
+  assert.deepEqual((await stored(store, 'box')).mirror, DEFAULT_STORED);
+  assert.equal(Object.hasOwn(await stored(store, 'box'), 'mirrorWithheld'), false, 'derived, never stored');
+
+  for (const mirror of [{ root: '/c', exclude: [] }, null]) {
+    const patched = await call('PATCH', '/remotes/box', { mirror });
+    assert.equal(Object.hasOwn(patched.body.remote, 'mirrorWithheld'), false, JSON.stringify(mirror));
+    assert.deepEqual((await stored(store, 'box')).mirror, mirror);
+  }
+  const back = await call('PATCH', '/remotes/box', { mirror: DEFAULT_STORED });
+  assert.equal(back.body.remote.mirrorWithheld, true);
+});
+
+// Invariant: a Linux host is never marked, whatever it mirrors.
+test('a Linux host with a stored / carries no mirrorWithheld', async (t) => {
+  const { card } = await connected(t, 'Linux');
+  assert.equal(card.baseline.windowsHost, false);
+  assert.equal(Object.hasOwn(card, 'mirrorWithheld'), false);
+});
+
+// Invariant: the verdict lives and dies with the baseline: a label edit keeps it,
+// a different host drops it.
+test('a label edit keeps windowsHost and a changed host drops it', async (t) => {
+  const { call } = await connected(t, 'MINGW64_NT-10.0');
+  const relabelled = await call('PATCH', '/remotes/box', { label: 'Renamed' });
+  assert.equal(relabelled.body.remote.baseline.windowsHost, true);
+  assert.equal(relabelled.body.remote.mirrorWithheld, true);
+  const moved = await call('PATCH', '/remotes/box', { config: { host: 'elsewhere' } });
+  assert.equal(Object.hasOwn(moved.body.remote.baseline, 'windowsHost'), false);
+  assert.equal(Object.hasOwn(moved.body.remote, 'mirrorWithheld'), false);
+});

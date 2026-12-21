@@ -170,8 +170,13 @@ quotes. It does not need GNU `env --chdir`.
 host when:
 
 - sshd's `DefaultShell` (registry `HKLM\SOFTWARE\OpenSSH\DefaultShell`) is Git's `bash.exe`;
-- project paths are given in POSIX form (`/c/Users/...`);
-- the card's mirror is left **off** (`null`).
+- project paths are given in POSIX form (`/c/Users/...`).
+
+The card's mirror may stay at its default. There `/` does not list the drives, so
+code-system advertises **no mirror** instead and a worker sees its project only.
+Set the mirror root to a drive such as `/c` to widen it. Where the host is
+recorded as Windows, the card says so (`no mirror (Windows)`, with a note) and so
+does the edit form.
 
 Known limits, found live:
 
@@ -409,6 +414,14 @@ is the whole geometry. What a new remote advertises depends on its kind:
   operator ticks the box, and a `PATCH` keeps what is stored.
 - **Untick the box on the create form** to register a remote without a
   mirror — the form sends an explicit `mirror: null`.
+- **On a Windows ssh host a root of `/` is not advertised**, whether it is the
+  default or was typed: Git Bash lists `/` without the drives, so a worker would
+  not find its project. The stored value is kept, and any other root (`/c`,
+  `/d`, `/c/Users/x`) is sent as typed. The card learns the host is Windows from
+  the first Connect that opens a new ssh master; until then it shows `mirror /`,
+  and workers start regardless. If the host has not been identified yet and
+  cannot be asked when a session starts, the start is refused with the reason;
+  retry when the host answers.
 
 Each card's **Advanced** group sets the mirror per remote. With *"Advertise a
 mirror root to code-conductor"* ticked, cc is told how much of the target the
@@ -416,7 +429,7 @@ session root is the local image of.
 
 | Field | Means |
 |---|---|
-| **Mirror root** | the path cc's session root becomes the image of, so a worker can read and edit anywhere under it. Defaults to `/` — the whole target |
+| **Mirror root** | the path cc's session root becomes the image of, so a worker can read and edit anywhere under it. Defaults to `/` — the whole target; not advertised on a Windows host |
 | **Excluded paths** | prefixes cc never carries across, one absolute path per line. Defaults to the target's pseudo-filesystems (`/proc`, `/dev`, `/sys`) — the exact list is `DEFAULT_MIRROR` in `src/mirror.mjs`, served to the form over `GET /api/remotes` |
 
 - **The group's open state is the operator's.** It starts collapsed on create for

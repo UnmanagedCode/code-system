@@ -41,6 +41,7 @@ an absolute path — which is what forces the store location below.
 | `src/launcher/ptyhost.mjs` | the host pty: the python3 probe and a driver for the vendored `ptyHelper.py` (a byte-for-byte copy of cc's) |
 | `src/launcher/fileops.mjs` | `readFile`/`writeFile`, derived over `exec`, once for every kind |
 | `src/launcher/run.mjs` | run one script on a target — shared by fileops and the probe |
+| `src/launcher/hostos.mjs` | whether a target is Git Bash on Windows: the one script (`HOST_LINE`) and parser (`windowsHostFrom`), shared by the probe and the launcher's `describeRemote` check |
 | `src/launcher/remotes.mjs` | `RemoteSource`: store-backed (production) and flag-backed (conformance) — `lookup` resolves a named target, `list` answers its configured set (`listRemotes`), both from one configuration predicate |
 | `src/launcher/kinds/` | one file per kind, plus the registry, the kill-relay script (`reapscript.mjs`) shared by `docker`, `ssh` and `agent`, and the terminal trampoline (`ptyscript.mjs`) shared by every kind |
 | `agent/agent.py` | the dial-in agent, one stdlib-only Python file; its `PROTOCOL` block is the agent wire's single source of truth |
@@ -71,6 +72,9 @@ Two properties earn their keep:
   baseline cache keys on. Its second argument, `{remoteId}`, is passed at its one
   call site (`src/cards.mjs`): `agent` needs it, because its config names
   nothing about its target; `docker` and `ssh` ignore it.
+
+`mayBeWindows` (ssh only) lets `describeRemote` ask the host its OS before
+advertising a mirror rooted at `/`; absent means no check.
 
 **Adding a kind is one file under `kinds/` plus one line in `kinds/index.mjs`.**
 Nothing in `registration.mjs` or `store.mjs` changes.
@@ -527,6 +531,10 @@ it is **kind-agnostic operator policy**, not connection details the kind owns.
 it out of `sameConfig` (`src/api.mjs`), so editing a mirror — which names the
 same target — does not reset the gate and the baseline the way a config change
 does. Validated once, at the API's front door, by `src/mirror.mjs`.
+
+**`baseline.windowsHost`** is the probe's answer to the host question. Absent is
+the one spelling of "not determined", so no record needs migrating. It is reset
+with the rest of the baseline by a config change.
 
 **`maxChannels` sits beside `mirror`**, for the same reasons: the remote's
 channel cap (see "The held-open channel") is kind-agnostic operator policy, and

@@ -11,6 +11,7 @@
 // advertises as a mirror.
 
 import path from 'node:path';
+import { rootHidesDrives } from '../mirror.mjs';
 import { listRemoteIds, readRemote } from '../store.mjs';
 
 /**
@@ -191,6 +192,10 @@ export class StoreRemoteSource {
   // hand-edited store file gets cc's own MIRROR_ADVERTISEMENT_INVALID (502)
   // quoting the offending value, which is the authority that owns the rule.
   //
+  // ONE EXCEPTION: a root that hides the drives (`rootHidesDrives`) is withheld
+  // on a host the baseline records as Windows. With no verdict recorded the
+  // answer carries `hostUnknown`, and session.mjs decides whether to ask.
+  //
   // A SECOND READ, not a field on `lookup()`'s ResolvedRemote: the fence and the
   // advertisement are different claims (see the typedef above), and cc asks for
   // this once per connection generation.
@@ -217,7 +222,11 @@ export class StoreRemoteSource {
     // MIRROR_ADVERTISEMENT_INVALID. Same posture as `config` — the store's front
     // door validates, this passes through. An EMPTY object is not laundering:
     // cc's own validateAdvertisement reads `{}` as "advertise nothing" too.
-    return { mirrorRoot: m.root, exclude: m.exclude };
+    const stored = { mirrorRoot: m.root, exclude: m.exclude };
+    if (!rootHidesDrives(m)) return stored;
+    const windowsHost = r.record.baseline?.windowsHost;
+    if (windowsHost === true) return { mirrorRoot: null, exclude: [] };
+    return windowsHost === false ? stored : { ...stored, hostUnknown: true };
   }
 }
 

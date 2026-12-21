@@ -697,6 +697,8 @@ export function createSshTransport({ cli, env = process.env } = {}) {
     // docker's, and lives once at kinds/docker.mjs → remoteDescriptors.
     remoteDescriptors: true,
 
+    mayBeWindows: true,
+
     validateConfig(raw) {
       const o = asObject(raw);
       // Both become ARGV OPERANDS (`ssh <user>@<host>`), so a leading `-` would

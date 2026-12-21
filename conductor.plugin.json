@@ -135,10 +135,10 @@
                         "description": "Names of stored config keys not in config: secret or credential fields and keys the kind does not declare."
                       },
                       "mirror": {
-                        "description": "As stored: null (advertises nothing) or {root, exclude}."
+                        "description": "As stored: null (advertises nothing) or {root, exclude}. A root of / is not advertised when baseline.windowsHost is true."
                       },
                       "baseline": {
-                        "description": "The stored tooling verdict {state, fingerprint, missing, checkedAt}, not refreshed by this listing; null when absent."
+                        "description": "The stored tooling verdict {state, fingerprint, missing, checkedAt, windowsHost?}, not refreshed by this listing; null when absent."
                       },
                       "createdAt": {
                         "description": "As stored (ISO-8601 when written by the REST API); null when absent."

@@ -14,6 +14,7 @@ import {
 } from './protocol.mjs';
 import { admits } from './admission.mjs';
 import { readFileOp, shellQuote, writeFileOp } from './fileops.mjs';
+import { HOST_LINE, windowsHostFrom } from './hostos.mjs';
 import { makeRunner } from './run.mjs';
 import { Terminals } from './terminal.mjs';
 import { withinRoot } from './remotes.mjs';
@@ -826,9 +827,7 @@ export class Session {
 
   // `async` because the store-backed source reads the record; `handle` returns
   // this promise into the serialised frame chain, whose existing catch reports a
-  // throw. THE SINGLE PLACE A DESCRIPTOR IS SHAPED: a source that advertises
-  // nothing yields a frame with NEITHER field, which §2.1 calls a valid
-  // "I advertise nothing".
+  // throw.
   async #describeRemote(f, remote) {
     const id = String(f.id);
     if (!this.#caps.remoteDescriptors) {
@@ -837,6 +836,45 @@ export class Session {
       return;
     }
     const m = await this.#source.mirrorFor(remote?.remoteId ?? null);
+    if (m.hostUnknown && this.#transport.mayBeWindows === true) {
+      // Detached, like a file operation: the round trip must not serialise every
+      // other id behind it.
+      const { op, runner } = this.#openFileOp(id, remote);
+      void this.#describeAfterCheck(id, remote.remoteId, m, runner, op.ac.signal);
+      return;
+    }
+    this.#writeDescriptor(id, m);
+  }
+
+  // Asks the host its OS before advertising a root that hides a Windows host's
+  // drives. A check that determined nothing is an ERROR, never a descriptor: cc
+  // memoises a descriptor for the whole connection, and asks again after an
+  // error. No timer of our own: cc's backstop sends `close`.
+  async #describeAfterCheck(id, remoteId, m, runner, signal) {
+    let windowsHost;
+    let failure = null;
+    try {
+      const res = await runner({ script: HOST_LINE, signal });
+      windowsHost = windowsHostFrom(res.stdout);
+      if (windowsHost === undefined) {
+        failure = { message: res.stderr.trim() || `the check exited ${res.code} with no answer` };
+      }
+    } catch (e) { failure = e; }
+    if (!this.#fileOps.has(id)) return; // cc closed it while we were away
+    this.#fileOps.delete(id);
+    if (failure) {
+      this.#fail(id, failure.code ?? 'EUNKNOWN', `remote '${remoteId}': could not check whether this host`
+        + " runs Windows, which decides whether mirror root '/' can be advertised:"
+        + ` ${errMsg(failure.message)}. Retry when the host answers, or set the mirror on the remote's card.`);
+      return;
+    }
+    this.#writeDescriptor(id, windowsHost ? { mirrorRoot: null, exclude: [] } : m);
+  }
+
+  // THE SINGLE PLACE A DESCRIPTOR IS SHAPED: a source that advertises nothing
+  // yields a frame with NEITHER field, which §2.1 calls a valid "I advertise
+  // nothing".
+  #writeDescriptor(id, m) {
     const frame = { type: 'remoteDescriptor', id };
     // ABSENT vs FALSY, and the distinction is load-bearing. A stored root of
     // `""` or `0` is an INVALID claim, not an absent one, and swallowing it here

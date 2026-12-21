@@ -820,6 +820,25 @@ live('the fixture image PASSES the tooling baseline, so the suite above is not v
   assert.deepEqual(parsed.missing, []);
 });
 
+// PINS: a real Linux sshd with no stored verdict is asked, and still answers the
+// stored `/` and its excludes.
+live('a Linux host with no verdict still advertises its stored /', async (t, g) => {
+  const target = await withSshTarget(t, g);
+  const store = await tempStore();
+  t.after(() => store.cleanup());
+  const mirror = { root: '/', exclude: ['/proc', '/dev', '/sys'] };
+  await writeRecord(store.dir, sshRecord('alpha', target.alias, { mirror }));
+  const l = launcherFor(t, store, target.sshEnv);
+  await l.hello();
+  const before = await authCount(g.cli, target.name);
+  l.send({ type: 'describeRemote', id: 'd1', remoteId: 'alpha' });
+  const d = await l.waitFor(f => f.id === 'd1');
+  assert.deepEqual(d, { type: 'remoteDescriptor', id: 'd1', mirrorRoot: '/', exclude: mirror.exclude },
+    `stderr=${l.stderr}`);
+  assert.equal(await settle(async () => (await authCount(g.cli, target.name)) === before + 1), true,
+    'the answer came from asking the host');
+});
+
 // ── transports whose `env` lacks `--chdir`, and the failure rows ──────
 
 // Runs ONE exec through the shipped launcher and returns its terminal frame.
