@@ -1283,7 +1283,8 @@ admitted, or excluded by name. It also reds when:
 - V8 block coverage over `providerSystem.ts` shows a derived command, or a branch
   that builds one, undriven;
 - the parameters of a deriving function, or of a driven member, differ from
-  `REVIEWED_INPUTS` (a new input can reshape an argv with no branch);
+  `REVIEWED_INPUTS`, or the members of a named input type from
+  `REVIEWED_TYPES` (a new input can reshape an argv with no branch);
 - `#derive` or `#deriveOk` is used other than by calling it, or a command is sent
   around `#derive`.
 

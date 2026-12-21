@@ -88,6 +88,20 @@ const REVIEWED_INPUTS = {
   chmod: 'p: string, mode: number',
 };
 
+// The named types in those parameters, whose fields are inputs too: the members
+// of each as reviewed, from cc's src/systems/system.ts.
+const REVIEWED_TYPES = { ReadDirsRequest: 'path: string; statOnly?: boolean;' };
+
+function typeFailures(source, reviewed) {
+  return Object.entries(reviewed).flatMap(([name, members]) => {
+    const body = new RegExp(`interface ${name} \\{([^}]*)\\}`).exec(source)?.[1];
+    const found = body?.replace(/\/\/.*$/gm, '').replace(/\s+/g, ' ').trim();
+    return found === members ? [] : [`the members of ${name} changed: reviewed ${JSON.stringify(members)}, cc has`
+      + ` ${JSON.stringify(found)}. Drive the new field in DRIVE, admit or exclude what it sends, then update`
+      + ' REVIEWED_TYPES in tests/cc-derivations.test.mjs.'];
+  });
+}
+
 // The text between the parentheses of the function starting at `start`.
 function parameters(source, start) {
   const open = source.indexOf('(', start);
@@ -238,7 +252,10 @@ test('every derived command cc sends is admitted or excluded by name, and none g
     assert.ok(sites > 0, 'no `this.#derive(` call site was found in cc\'s ProviderSystem');
     assert.ok(functions.some(f => f.ranges[0].count === 0),
       'coverage reports no uncalled function at all, so it cannot show what went undriven');
-    const failures = sourceFailures(source, functions, REVIEWED_INPUTS);
+    const failures = [
+      ...sourceFailures(source, functions, REVIEWED_INPUTS),
+      ...typeFailures(await fs.readFile(path.join(checkout, 'src', 'systems', 'system.ts'), 'utf8'), REVIEWED_TYPES),
+    ];
     assert.equal(failures.length, 0, failures.join('\n'));
     assert.equal(misses.length, 0, misses.map(m => 'cc\'s ProviderSystem has a derived command this test'
       + ` does not drive: ${m}. Add a call to DRIVE in tests/cc-derivations.test.mjs, then admit or`
@@ -324,6 +341,13 @@ test('the source checks red on a new input, an indirect `#derive`, and a reforma
   const reformatted = check(good, 'async #derive(argv) { return this.#exec({\n argv }); }');
   assert.equal(reformatted.length, 1);
   assert.match(reformatted[0], /inside `#derive`/);
+});
+
+// PINS that a new field on a named input type reds, and a comment does not.
+test('the type check reds on a new field of a named input type', () => {
+  const check = (body) => typeFailures(`export interface R {${body}}`, { R: 'path: string;' });
+  assert.deepEqual(check('\n  // why\n  path: string;\n'), []);
+  assert.match(check(' path: string; depth?: number; ')[0], /REVIEWED_TYPES/);
 });
 
 // PINS that a Node unable to load cc's TypeScript is told which Node it needs.
