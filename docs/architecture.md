@@ -868,6 +868,7 @@ surfaces.
 | `CODE_SYSTEM_FAKE_PTY` | `tests/fakeTransport.mjs` | `=1` gives `--kind fake` a `ptyPlan`, so terminals are drivable with no docker. Tests only |
 | `CODE_SYSTEM_FAKE_PTY_GATE` / `CODE_SYSTEM_FAKE_PTY_RELAY` / `CODE_SYSTEM_FAKE_RELAY_GATE` | `tests/fakeTransport.mjs` | the fake terminal's seams: hold the trampoline until a file exists; turn on the resize relay; hold the relay's `stty` until a file exists. Tests only |
 | `CODE_SYSTEM_FAKE_CHANNEL` | `tests/fakeTransport.mjs` | `=1` gives `--kind fake` a `channelPlan` over the local `/bin/sh`, so the channel's wiring is drivable with no docker. Tests only; without it every existing fake-kind test is byte-identical |
+| `CODE_SYSTEM_FAKE_STDIN_CUT` | `tests/fakeTransport.mjs` | `=<n>` ends every piped payload after `n` bytes (`tests/cutTransport.mjs`), so a transfer cut mid-way is drivable through the launcher. Tests only |
 | `CODE_SYSTEM_FAKE_CHANNEL_OPENS` | `tests/fakeTransport.mjs` | with `CODE_SYSTEM_FAKE_CHANNEL=1`: a directory each fake channel drops one file in as it starts, so `tests/channel-cap.test.mjs` counts opens live; also makes the bucket key per remote. Tests only |
 | `CC_CHECKOUT` | `tests/ccCheckout.mjs` | gates every conformance run; the checkout the derivation drift guard reads |
 | `REPO_DIR` | `tests/ccCheckout.mjs` → `derivationsCheckout` | set by cc's container to its live checkout; the drift guard's fallback when `CC_CHECKOUT` is unset. Never used to run cc's suite |
@@ -1130,10 +1131,10 @@ from the remote's next op, with no reconnect, re-registration or relaunch.
 
 **A channel whose payload op FAILED is retired, not returned to the pool.** The
 ready marker guarantees the payload is *in* the pipe; nothing guarantees the op
-*consumes* it. Every refusal `buildWriteScript` can produce — the
-documented-common `EEXIST` pre-check, the `set -C` noclobber failure,
-`ENOTDIR`/`ENOENT`/`EISDIR`/`EACCES`, and `ENOSPC` mid-decode — happens before or
-inside `base64 -d`, and `head` then dies of EPIPE with the remainder still
+*consumes* it. A `buildWriteScript` refusal that happens before or inside
+`base64 -d` — the documented-common `EEXIST` pre-check, the `set -C` noclobber
+failure, `ENOTDIR`/`ENOENT`/`EISDIR`/`EACCES`, and `ENOSPC` mid-decode — leaves
+`head` to die of EPIPE with the remainder still
 unread. Those bytes sit in the **channel's** stdin, where the shell reads them as
 script text and fuses them with the next op's command: the op that caused it
 reports correctly, and an unrelated op dies later. A *successful* payload op
@@ -1187,11 +1188,11 @@ and **each chunk's write callback re-arms the timer** — the callback, not
 end.
 
 **What a kill mid-transfer would leave behind**, since that is what sets the
-severity: an **atomic** write decodes into `<path>.<pid>.<n>.tmp` and renames, so
-a kill leaves a stray temp file and the target **intact**; a **plain or
-exclusive** write decodes straight into the target through a truncating
-redirect, so a kill leaves it **truncated**. The `rm -f` cleanups in
-`buildWriteScript` run on a non-zero exit, not on a SIGKILL.
+severity: an **atomic** or **plain** write receives into a temp file, so the
+target is **intact** and the temp file stray; an **exclusive** write decodes
+straight into the new file, so a **partial** one may remain. The cleanups in
+`buildWriteScript` run on a failed step, not on a SIGKILL. The whole table is in
+`docs/protocol.md` → "What an abandoned write leaves behind".
 
 **The residual silent window is bounded and does not grow with the payload.**
 After the host writes its last byte there is genuinely no signal left but the

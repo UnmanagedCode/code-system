@@ -13,6 +13,7 @@ import { appendFileSync } from 'node:fs';
 
 import { execEnv } from '../src/launcher/kinds/config.mjs';
 import { TOKEN_VAR } from '../src/launcher/kinds/reapscript.mjs';
+import { cutPlan } from './cutTransport.mjs';
 
 // Waits for a file, then becomes the rest of its argv: how a test holds a
 // command back until it has arranged what the command must find.
@@ -102,7 +103,10 @@ export function createTransport(opts = {}) {
         ? ['bash', ['-lc', req.shell]]
         : [String(argv?.[0]), (argv ?? []).slice(1)];
       // Same composer the real kinds use: the frame's env, CC_REMOTE last.
-      return { file, args, cwd: req.cwd, env: execEnv(req.env, req.remoteId), detached: processGroupSignal };
+      const plan = { file, args, cwd: req.cwd, env: execEnv(req.env, req.remoteId), detached: processGroupSignal };
+      // CODE_SYSTEM_FAKE_STDIN_CUT=<n> ends every piped payload after n bytes.
+      const cut = process.env.CODE_SYSTEM_FAKE_STDIN_CUT;
+      return cut !== undefined && req.stdinMode === 'pipe' ? cutPlan(plan, Number(cut)) : plan;
     },
 
     async reachability() {

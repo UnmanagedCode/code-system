@@ -193,11 +193,10 @@ That is structural rather than a gap: `data` and `end` carry **no `remoteId`**,
 so there is no second routing point at which a gate could be consulted. And
 nothing is left half-written either way — `session.mjs` buffers every chunk
 **host-side** and hands the far side the whole payload in **one** script
-invocation at `end` (`src/launcher/fileops.mjs`), so the target is either
-untouched or written whole, and refusing mid-stream would simply leave it
-untouched. That property is this launcher's buffering, **not** a protocol
-atomicity promise: a non-`atomic` write truncates the target directly
-(`base64 -d > "$p"`), and `systems-protocol.md` §6 reserves "a reader never sees
+invocation at `end` (`src/launcher/fileops.mjs`), so refusing mid-stream would
+simply leave the target untouched. That property is this launcher's buffering,
+**not** a protocol atomicity promise: a non-`atomic` write ends by copying over
+the target in place, and `systems-protocol.md` §6 reserves "a reader never sees
 a torn write" for `atomic: true`.
 
 | Situation | Answer |
@@ -562,13 +561,15 @@ back-to-back lets the shell swallow the payload into its own buffer, where it is
 parsed as script text while `head` gets nothing
 (`.wiki/gotchas/docker-channel.md`).
 
-**What the marker does NOT guarantee is that the op CONSUMES the payload.** Every
-refusal `buildWriteScript` can produce happens before or inside `base64 -d`, and
-`head` then dies of EPIPE with the remainder still unread — in the *channel's*
+**What the marker does NOT guarantee is that the op CONSUMES the payload**, and
+`head -c <n>` limits how much is read without failing on less. A
+`buildWriteScript` refusal that happens before or inside `base64 -d` leaves
+`head` to die of EPIPE with the remainder still unread — in the *channel's*
 stdin, where the shell reads it as script text. So **a channel whose payload op
 exits non-zero is retired** rather than returned to the pool. A successful
 payload op provably drained, so exit 0 is the whole condition; no byte threshold
-is involved.
+is involved. A payload that arrives short is caught by the write script's own
+size check ("`readFile` / `writeFile`" below).
 
 **A `readDirs` that exits non-zero retires its channel too**: a `find` it forked
 may still be writing into the shell's output, and only exit 0 proves none is.
@@ -983,10 +984,31 @@ with the base64 riding on the command's **stdin** (never argv):
 
 | Mode | Script |
 |---|---|
-| `atomic` | `mkdir -p` the parent, decode to `<path>.<pid>.<seq>.tmp`, `chmod`, `mv -f` over — the rename is what makes `mode` **preserving** |
-| `exclusive` | `set -C` (noclobber) around the redirect, so the create is atomic; a pre-check gives the common case a clean `EEXIST` first |
-| plain | a direct truncating redirect, matching `fs.writeFile`, which **preserves** an existing file's mode |
+| `atomic` | `mkdir -p` the parent if missing, decode to `<path>.<pid>.<seq>.tmp`, check the size, `chmod`, `mv -f` over — the rename is what makes `mode` **preserving** |
+| `exclusive` | `set -C` (noclobber) around the redirect, so the create is atomic (a pre-check gives the common case a clean `EEXIST` first); check the size; delete the file it created if the decode or the check fails |
+| plain | decode to `/tmp/cc-write-<random>` (mode 0600), check the size, `cat` over the target, delete the temp file. Writing over the target keeps its mode, inode and symlink, as `fs.writeFile` does |
 | `atomic` + `exclusive` | **refused** — an atomic write ends in a rename, which overwrites by definition |
+
+**Every mode checks that the whole payload arrived** before it publishes
+(`stat -c %s` against the decoded size the host put in the script). A transfer
+cut mid-way is an ordinary end of input on the far side, and `base64 -d` exits 0
+when the cut falls on a 4-character boundary, so its exit status proves nothing.
+The check fails closed: a `stat` that cannot answer refuses the write.
+
+| Incomplete payload | Target afterwards |
+|---|---|
+| `atomic` | unchanged |
+| `exclusive` | absent, as before the write |
+| plain | unchanged |
+
+**The last step of a plain write is not atomic.** `cat` over the target is a
+local copy that truncates first: a full disk or a kill during it can still
+damage the target. The size check protects against an incomplete transfer, not
+against that.
+
+**A plain write needs a writable `/tmp` with room for the payload**, and fails
+with the target untouched otherwise. It stages there and not beside the target,
+whose directory may be unwritable.
 
 ### How a failure becomes a code
 
@@ -998,6 +1020,12 @@ Two sources, and they are read differently:
 |---|---|
 | **Our own script's refusals** | a **per-call nonce tag**, `CCERR-<nonce> <CODE>`, on stderr |
 | Anything else the far side's tools printed | `classifyStderr`, matching the POSIX `strerror` tail |
+
+**An incomplete payload is `ETRANSPORT`** (tagged), when the cut left nothing
+for the decoder to object to. A cut inside a 4-character group is usually
+`base64`'s own error first, which classifies as `EUNKNOWN`. When the connection
+itself is gone the script's answer cannot arrive, and the transport's own
+failure is what is reported.
 
 **The tag exists because matching the tail is spoofable by a path.** The scripts
 interpolate the requested path into their own failure text, so a file named
@@ -1021,15 +1049,8 @@ nonexistent" on dash and "No such file or directory" on bash).
 ### What `exclusive` does and does not guarantee
 
 `set -C` is the shell's `O_EXCL`, and it was measured honoured by both dash and
-bash on this host. Two gaps are **stated rather than claimed away**:
+bash on this host. One gap is **stated rather than claimed away**:
 
-- **The noclobber failure path is never executed by our suite.** The test that
-  drives an existing target creates it first, so the `[ -e ]` pre-check fires
-  and the `set -C` trap is not reached. A bug in that tagged-refuse trap would
-  surface as `EUNKNOWN` on a bash target with nothing in the suite failing.
-  What *is* covered: the generated script is structurally guarded (`set -C`
-  precedes the redirect it protects, and is absent from the plain branch), and a
-  canary asserts the real shell refuses the redirect and leaves the file intact.
 - **The residual exposure is a RACE, not a routine truncation — now scoped, and
   accepted rather than hardened.** The script's `[ -e "$p" ]` pre-check is a
   plain `test` that **no shell can ignore**, so a file that already exists when
@@ -1052,20 +1073,23 @@ bash on this host. Two gaps are **stated rather than claimed away**:
 ### What an abandoned write leaves behind
 
 `close` is a hard kill by contract, so a write cancelled mid-flight can leave
-residue. All three cases are accepted, not defects:
+residue. These are accepted, not defects. The rows differ by whether the
+far-side script outlives the transfer: if it does, its size check cleans up; if
+it is SIGKILLed (the `reap` relay winning the race, usual on the channel; a
+`host` group kill; an agent ending its session; the container or host dying), it
+cannot.
 
-- **An aborted `atomic` write leaves its temp file** beside the target. §6 scopes
-  the no-torn-write guarantee to the target, and that holds — the rename never
-  ran. The temp name is unique per call, so it cannot interfere with anything,
-  and cc's own reference provider leaves the same residue. Adding a SIGTERM
-  grace so a trap could clean up would weaken `close` from a hard kill to tidy a
-  file. **Far-side cleanup belongs in a kind's `reap`**, which for `docker` is a
-  token scan that SIGKILLs the container-side subtree — it does not remove a temp
-  file the killed script had already created.
-- **An aborted plain or `exclusive` write leaves a truncated target.** Inherent
-  to a truncating redirect, matches the reference provider, and §6 promises
-  nothing here.
-- **An abort landing after the far-side `mv` completed** reports the write as
+| Mode | Script outlives the transfer | Script SIGKILLed |
+|---|---|---|
+| `atomic` | target unchanged, no temp file | target unchanged; `<path>.<pid>.<seq>.tmp` left beside it |
+| `exclusive` | target absent | a **partial new file** may remain. It is never reported as success |
+| plain | target unchanged, no temp file | target unchanged if the kill precedes the copy; the staging file is left in `/tmp`. A kill during the copy can damage the target |
+
+- Temp names are unique per call, so a leftover cannot interfere with anything.
+  Adding a SIGTERM grace so a trap could clean up would weaken `close` from a
+  hard kill to tidy a file, and a kind's `reap` SIGKILLs processes without
+  removing files.
+- **An abort landing after the far-side publish completed** reports the write as
   failed although the target was fully written. cc treats `close` as *abandon*,
   so no caller reads that answer.
 

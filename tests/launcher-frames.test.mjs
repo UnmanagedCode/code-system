@@ -635,3 +635,24 @@ test("an admitted exec hands the channel pool the remote's maxChannels", async (
   assert.equal(seen[0].remoteId, 'alpha');
   await session.shutdown();
 });
+
+// PINS that an incomplete payload reaches the wire as an id-addressed error
+// with `ETRANSPORT`, never as a result, and leaves the file alone.
+test('a writeFile whose payload is cut answers ETRANSPORT and no writeFileResult', async (t) => {
+  const store = await tempStore();
+  t.after(() => store.cleanup());
+  await writeRecord(store.dir, record('alpha'));
+  const target = path.join(store.dir, 'target');
+  await fs.writeFile(target, 'original\n');
+  const l = new Launcher(['--kind', 'fake'], fakeEnv(store.dir, { CODE_SYSTEM_FAKE_STDIN_CUT: '8' }));
+  t.after(() => l.kill());
+  await l.hello();
+
+  l.send({ type: 'writeFile', id: 'w1', remoteId: 'alpha', path: target, atomic: true });
+  l.send({ type: 'data', id: 'w1', seq: 0, dataB64: Buffer.from('a longer replacement\n').toString('base64') });
+  l.send({ type: 'end', id: 'w1' });
+  const answer = await l.waitFor(f => f.id === 'w1' && (f.type === 'error' || f.type === 'writeFileResult'));
+  assert.deepEqual([answer.type, answer.code], ['error', 'ETRANSPORT'], JSON.stringify(answer));
+  assert.equal(l.frames.some(f => f.type === 'writeFileResult'), false);
+  assert.equal(await fs.readFile(target, 'utf8'), 'original\n');
+});

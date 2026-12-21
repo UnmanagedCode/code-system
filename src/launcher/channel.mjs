@@ -700,8 +700,8 @@ export class ChannelPool {
    * stream by construction — the whole transfer is on stdin — so an output-only
    * timer measures the far side's *silence* while it is in fact reading as fast
    * as it can. On a slower daemon than the one `CHANNEL_IDLE_MS` was measured
-   * against, a large write would then be killed mid-`base64 -d`, and for a
-   * non-atomic write that leaves a TRUNCATED TARGET: worse than a spurious
+   * against, a large write would then be killed mid-`base64 -d`, and for an
+   * `exclusive` write that can leave a PARTIAL NEW FILE: worse than a spurious
    * failure. Backpressure from the far side is the progress signal, so it is the
    * one this reads.
    */
@@ -795,9 +795,9 @@ export class ChannelPool {
     // The ready marker guarantees the payload is IN the pipe; nothing guarantees
     // the op CONSUMES it. Every refusal `buildWriteScript` can produce — the
     // documented-common `EEXIST` pre-check, the `set -C` noclobber failure,
-    // `ENOTDIR`/`ENOENT`/`EISDIR`/`EACCES`, and `ENOSPC` mid-decode — happens
-    // before or inside `base64 -d`, and `head` then dies of EPIPE with the
-    // remainder still unread. Those bytes sit in the CHANNEL's stdin, where the
+    // `ENOTDIR`/`ENOENT`/`EISDIR`/`EACCES`, and `ENOSPC` mid-decode — that
+    // happens before or inside `base64 -d` leaves `head` to die of EPIPE with
+    // the remainder still unread. Those bytes sit in the CHANNEL's stdin, where the
     // shell reads them as script text and fuses them with the next op's command:
     // the op that caused it reports correctly and an unrelated op later dies.
     //
