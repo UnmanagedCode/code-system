@@ -59,10 +59,9 @@ test('no two rows match the same frame', () => {
   }
 });
 
-// PINS `removeTree`'s exclusion BY NAME. No derivation is output- or
-// time-fenced (cc's `#derive` passes no `maxBufferBytes`), and `rm -rf` is the
-// one row whose runtime scales with its target rather than being a single
-// bounded syscall — so it must never reach a shared sequential shell.
+// PINS `removeTree`'s exclusion BY NAME. `rm -rf` recurses, so nothing in the
+// frame bounds its runtime, and cc fences it with neither `maxBufferBytes` nor a
+// `timeoutMs` — so it must never reach a shared sequential shell.
 test('`rm -rf` is refused, and refused as a deliberate exclusion rather than as drift', () => {
   const v = admits(derivation([...E, 'rm', '-rf', '--', '/a/b']));
   assert.equal(v.ok, false);
@@ -237,4 +236,11 @@ test('the largest admitted `readDirs` of quote characters composes under the ker
   const v = admits(derivation(readDirsArgv(...operands)));
   assert.equal(v.ok, true, JSON.stringify(v.reason));
   assert.ok(Buffer.byteLength(v.argv.map(shellQuote).join(' ')) < 131072);
+});
+
+// PINS where the byte bound falls.
+test('`readDirs` operands of exactly the byte bound are admitted, and one byte more is `oversize`', () => {
+  const operands = (bytes) => ['L/a', `L/${'a'.repeat(bytes - 5)}`];
+  assert.equal(admits(derivation(readDirsArgv(...operands(16 * 1024)))).ok, true);
+  assert.equal(admits(derivation(readDirsArgv(...operands(16 * 1024 + 1)))).reason, 'oversize');
 });

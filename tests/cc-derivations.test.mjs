@@ -2,9 +2,11 @@
 //
 // The table fails closed, so a command cc changes or adds costs a spawn per op
 // and nothing goes red. This drives cc's REAL `ProviderSystem` against a
-// recording provider and puts every frame it sends through `admits`. V8 block
-// coverage catches what driving alone would miss: a derived command, or a branch
-// that builds one, that no call here reaches.
+// recording provider and puts every frame it sends through `admits`. Two checks
+// catch what driving alone would miss: V8 block coverage, for a derived command
+// or a branch that no call here reaches, and a reviewed copy of each deriving
+// function's parameters, for a new input that shapes the argv without a branch
+// (`??`, a spread, `?.`).
 //
 // It needs a code-conductor checkout (see `derivationsCheckout`), imports from it
 // only, and needs a Node that strips types. The ungated half runs anywhere.
@@ -12,7 +14,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { promises as fs } from 'node:fs';
+import { promises as fs, realpathSync } from 'node:fs';
 import { Session } from 'node:inspector/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -64,6 +66,85 @@ function driftFailure({ checkout, member, frame }) {
 
 const DERIVE_CALL = /this\.#derive(?:Ok)?\(/g;
 
+// The functions whose inputs shape a derived command, and the parameter text of
+// each as reviewed. Update an entry only after DRIVE covers what it now takes.
+const REVIEWED_INPUTS = {
+  assertRemoteKnown: '',
+  '#derive': "what: string, argv: string[], cwd = '/', maxBufferBytes?: number",
+  '#deriveOk': 'what: string, argv: string[]',
+  stat: 'p: string',
+  lstat: 'p: string',
+  readDir: 'p: string',
+  readDirs: 'reqs: readonly ReadDirsRequest[]',
+  readlink: 'p: string',
+  symlink: 'target: string, p: string',
+  '#symlink': 'target: string, p: string',
+  removeEntry: 'p: string',
+  '#removeEntry': 'p: string',
+  realpath: 'p: string',
+  mkdir: 'p: string, { recursive = false }: { recursive?: boolean } = {}',
+  removeTree: 'p: string',
+  unlink: 'p: string',
+  chmod: 'p: string, mode: number',
+};
+
+// The text between the parentheses of the function starting at `start`.
+function parameters(source, start) {
+  const open = source.indexOf('(', start);
+  let depth = 0;
+  for (let i = open; i < source.length; i++) {
+    if (source[i] === '(') depth++;
+    else if (source[i] === ')' && --depth === 0) return source.slice(open + 1, i).replace(/\s+/g, ' ').trim();
+  }
+  return null;
+}
+
+// name → parameter text, of `#derive`, of every function that calls it, and of
+// every member DRIVE calls (a public wrapper of a private deriving function).
+function derivingInputs(source, functions) {
+  const inputs = {};
+  for (const f of functions) {
+    const { startOffset, endOffset } = f.ranges[0];
+    const name = f.functionName;
+    if (!name || name === 'ProviderSystem') continue;
+    const derives = name === '#derive' || source.slice(startOffset, endOffset).match(DERIVE_CALL);
+    if (!derives && !Object.hasOwn(DRIVE, name)) continue;
+    inputs[name] = [inputs[name], parameters(source, startOffset)].filter(v => v !== undefined).join(' | ');
+  }
+  return inputs;
+}
+
+/** What the source shows that driving and coverage cannot; empty when nothing. */
+function sourceFailures(source, functions, reviewed) {
+  const failures = [];
+  const inputs = derivingInputs(source, functions);
+  for (const name of new Set([...Object.keys(reviewed), ...Object.keys(inputs)])) {
+    if (inputs[name] === reviewed[name]) continue;
+    failures.push(`the inputs of ProviderSystem.${name} changed: reviewed ${JSON.stringify(reviewed[name])},`
+      + ` cc has ${JSON.stringify(inputs[name])}. Drive the new option in DRIVE, admit or exclude what it`
+      + ' sends, then update REVIEWED_INPUTS in tests/cc-derivations.test.mjs.');
+  }
+  // Passed as a value or bound, `#derive` would build commands no check sees.
+  for (const m of source.matchAll(/\.\s*#derive(?:Ok)?\b/g)) {
+    if (source.slice(m.index - 4, m.index) === 'this' && /^\.#derive(?:Ok)?\(/.test(source.slice(m.index))) continue;
+    failures.push(`\`${enclosing(functions, m.index)}\` uses \`#derive\` other than by calling it on \`this\`:`
+      + ' teach this test to see it');
+  }
+  const senders = [...source.matchAll(/this\.#exec\(\{ argv/g)].map(m => enclosing(functions, m.index));
+  if (!senders.includes('#derive')) failures.push('no `this.#exec({ argv` was found inside `#derive`: teach this test its new form');
+  for (const name of senders.filter(n => n !== '#derive' && n !== 'assertRemoteKnown')) {
+    failures.push(`\`${name}\` sends a command without going through \`#derive\`: teach this test to see it`);
+  }
+  return failures;
+}
+
+function loadFailure(checkout, e) {
+  const why = e?.code === 'ERR_UNKNOWN_FILE_EXTENSION'
+    ? `this Node (${process.version}) cannot strip TypeScript types; run the test with Node 22.18 or later`
+    : e?.stack ?? e;
+  return `could not load cc's ProviderSystem from ${checkout}: ${why}`;
+}
+
 /**
  * Every derived command in `source` that `functions` (V8 coverage) says the
  * calls did not reach: a zero-count range starting between a deriving function's
@@ -102,7 +183,8 @@ function enclosing(functions, offset) {
 test('every derived command cc sends is admitted or excluded by name, and none goes undriven',
   { skip: found.skip }, async (t) => {
     const { checkout } = found;
-    const file = path.join(checkout, PROVIDER_SYSTEM_REL);
+    // Coverage names a script by its real path.
+    const file = realpathSync(path.join(checkout, PROVIDER_SYSTEM_REL));
     const url = pathToFileURL(file).href;
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-derivations-'));
     t.after(() => fs.rm(dir, { recursive: true, force: true }));
@@ -116,7 +198,7 @@ test('every derived command cc sends is admitted or excluded by name, and none g
 
     let ProviderSystem;
     try { ({ ProviderSystem } = await import(url)); }
-    catch (e) { assert.fail(`could not load cc's ProviderSystem from ${checkout}: ${e?.stack ?? e}`); }
+    catch (e) { assert.fail(loadFailure(checkout, e)); }
 
     const log = path.join(dir, 'frames');
     await fs.writeFile(log, '');
@@ -156,11 +238,8 @@ test('every derived command cc sends is admitted or excluded by name, and none g
     assert.ok(sites > 0, 'no `this.#derive(` call site was found in cc\'s ProviderSystem');
     assert.ok(functions.some(f => f.ranges[0].count === 0),
       'coverage reports no uncalled function at all, so it cannot show what went undriven');
-    for (const m of source.matchAll(/this\.#exec\(\{ argv/g)) {
-      const name = enclosing(functions, m.index);
-      assert.ok(name === '#derive' || name === 'assertRemoteKnown',
-        `\`${name}\` sends a command without going through \`#derive\`: teach this test to see it`);
-    }
+    const failures = sourceFailures(source, functions, REVIEWED_INPUTS);
+    assert.equal(failures.length, 0, failures.join('\n'));
     assert.equal(misses.length, 0, misses.map(m => 'cc\'s ProviderSystem has a derived command this test'
       + ` does not drive: ${m}. Add a call to DRIVE in tests/cc-derivations.test.mjs, then admit or`
       + ' exclude what it sends.').join('\n'));
@@ -169,7 +248,7 @@ test('every derived command cc sends is admitted or excluded by name, and none g
 // PINS the lookup: which checkout is read, and that only the absence of one is a
 // skip.
 test('the guard reads CC_CHECKOUT, else REPO_DIR, else skips; a wrong CC_CHECKOUT throws', async (t) => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-lookup-'));
+  const root = realpathSync(await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-lookup-')));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const cc = path.join(root, 'cc');
   const empty = path.join(root, 'empty');
@@ -177,6 +256,10 @@ test('the guard reads CC_CHECKOUT, else REPO_DIR, else skips; a wrong CC_CHECKOU
   await fs.writeFile(path.join(cc, PROVIDER_SYSTEM_REL), '');
   await fs.mkdir(empty);
 
+  await fs.symlink(cc, path.join(root, 'link'));
+
+  assert.deepEqual(derivationsCheckout({ CC_CHECKOUT: path.join(root, 'link') }), { checkout: cc });
+  assert.deepEqual(derivationsCheckout({ REPO_DIR: path.join(root, 'link') }), { checkout: cc });
   assert.deepEqual(derivationsCheckout({ CC_CHECKOUT: cc }), { checkout: cc });
   assert.deepEqual(derivationsCheckout({ CC_CHECKOUT: cc, REPO_DIR: empty }), { checkout: cc });
   assert.deepEqual(derivationsCheckout({ REPO_DIR: cc }), { checkout: cc });
@@ -186,14 +269,68 @@ test('the guard reads CC_CHECKOUT, else REPO_DIR, else skips; a wrong CC_CHECKOU
     (e) => e.message.includes(empty));
 });
 
-// PINS that a skipped guard cannot be silent.
-test('the notice prints the skip reason when there is no checkout', () => {
+function runNotice(over) {
   const env = { ...process.env };
   delete env.CC_CHECKOUT;
   delete env.REPO_DIR;
-  const res = spawnSync(process.execPath, [NOTICE], { env, encoding: 'utf8' });
+  const res = spawnSync(process.execPath, [NOTICE], { env: { ...env, ...over }, encoding: 'utf8' });
   assert.equal(res.status, 0, res.stderr);
-  assert.ok(res.stdout.includes(DERIVATIONS_SKIP), res.stdout);
+  return res.stdout;
+}
+
+// PINS that a skipped guard cannot be silent, and a run that checked says
+// nothing.
+test('the notice prints the skip reason when there is no checkout, and nothing when there is one', async (t) => {
+  assert.ok(runNotice({}).includes(DERIVATIONS_SKIP));
+  const cc = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-notice-'));
+  t.after(() => fs.rm(cc, { recursive: true, force: true }));
+  await fs.mkdir(path.dirname(path.join(cc, PROVIDER_SYSTEM_REL)), { recursive: true });
+  await fs.writeFile(path.join(cc, PROVIDER_SYSTEM_REL), '');
+  assert.equal(runNotice({ CC_CHECKOUT: cc }), '');
+  assert.equal(runNotice({ REPO_DIR: cc }), '');
+});
+
+// PINS that the notice is the last thing a green `npm test` runs.
+test('package.json\'s `test` script ends by running the notice', async () => {
+  const pkg = JSON.parse(await fs.readFile(path.join(HERE, '..', 'package.json'), 'utf8'));
+  assert.ok(pkg.scripts.test.endsWith('&& node tests/derivationsNotice.mjs'), pkg.scripts.test);
+});
+
+// A coverage entry for the function written as `text` in `source`.
+const covered = (source, functionName, text) => ({
+  functionName,
+  ranges: [{ startOffset: source.indexOf(text), endOffset: source.indexOf(text) + text.length, count: 1 }],
+});
+
+// PINS what the source checks catch: a new input, `#derive` used as a value, and
+// an `#exec` site the pattern no longer finds.
+test('the source checks red on a new input, an indirect `#derive`, and a reformatted send', () => {
+  const derive = 'async #derive(argv) { return this.#exec({ argv }); }';
+  const check = (mkdir, send = derive) => {
+    const source = `class P { ${send} ${mkdir} }`;
+    return sourceFailures(source, [covered(source, '#derive', send), covered(source, 'mkdir', mkdir)],
+      { '#derive': 'argv', mkdir: 'p, { recursive = false } = {}' });
+  };
+  const good = 'async mkdir(p,\n    { recursive = false } = {}) { this.#derive([p]); }';
+  assert.deepEqual(check(good), []);
+  const wider = check('async mkdir(p, { recursive = false, extra } = {}) { this.#derive([p, ...(extra ?? [])]); }');
+  assert.equal(wider.length, 1);
+  assert.match(wider[0], /ProviderSystem\.mkdir .*REVIEWED_INPUTS/);
+  for (const use of ['this.#derive.bind(this)', 'run(this.#derive)', 'self.#derive(p)']) {
+    const got = check(`async mkdir(p, { recursive = false } = {}) { this.#derive([p]); ${use}; }`);
+    assert.equal(got.length, 1, use);
+    assert.match(got[0], /`mkdir` uses `#derive`/);
+  }
+  const reformatted = check(good, 'async #derive(argv) { return this.#exec({\n argv }); }');
+  assert.equal(reformatted.length, 1);
+  assert.match(reformatted[0], /inside `#derive`/);
+});
+
+// PINS that a Node unable to load cc's TypeScript is told which Node it needs.
+test('a load failure for want of type stripping names the Node version needed', () => {
+  const e = Object.assign(new TypeError('Unknown file extension ".ts"'), { code: 'ERR_UNKNOWN_FILE_EXTENSION' });
+  assert.match(loadFailure('/cc', e), /22\.18 or later/);
+  assert.doesNotMatch(loadFailure('/cc', new SyntaxError('broken')), /22\.18/);
 });
 
 // PINS that the guard can go red, and that its failure says where to go.

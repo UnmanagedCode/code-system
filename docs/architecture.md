@@ -1217,7 +1217,7 @@ alone would leave the channel unusable rather than reclaimed.
 ### What the channel's coverage reaches, and what it does not
 
 The bound run exercises the channel against cc's **current** battery, so every
-derivation in the admission table — `lstat`, `readDir`, `readlink`, `symlink`
+derivation that suite sends — `lstat`, `readDir`, `readlink`, `symlink`
 (`ln -sfnT`) and `removeEntry` (`rm -d`) included — runs over a real
 `docker exec` channel and is compared arm-to-arm against the per-op spawn path.
 The channel-invariance claim is a measurement on cc's own fixtures, not an
@@ -1278,10 +1278,17 @@ addresses are unchanged) and reads it back with
 
 `tests/cc-derivations.test.mjs` drives cc's real `ProviderSystem` against
 `tests/fixtures/recordingProvider.mjs` and requires every frame it sends to be
-admitted, or excluded by name. V8 block coverage over `providerSystem.ts` reds it
-when a derived command, or a branch that builds one, is not driven. It covers
-commands built inside `ProviderSystem`, not frames cc sends through the public
-`exec`.
+admitted, or excluded by name. It also reds when:
+
+- V8 block coverage over `providerSystem.ts` shows a derived command, or a branch
+  that builds one, undriven;
+- the parameters of a deriving function, or of a driven member, differ from
+  `REVIEWED_INPUTS` (a new input can reshape an argv with no branch);
+- `#derive` or `#deriveOk` is used other than by calling it, or a command is sent
+  around `#derive`.
+
+It covers commands built inside `ProviderSystem`, not frames cc sends through the
+public `exec`, and not an argv shaped by the handle's own state.
 
 | Checkout (`derivationsCheckout`, `tests/ccCheckout.mjs`) | Result |
 |---|---|

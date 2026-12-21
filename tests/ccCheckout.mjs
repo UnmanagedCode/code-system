@@ -16,7 +16,7 @@
 // edited. Editing it is how a provider fakes conformance.
 
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -81,10 +81,10 @@ export function derivationsCheckout(env = process.env) {
   const named = env.CC_CHECKOUT?.trim();
   if (named) {
     if (!has(named)) throw new Error(`CC_CHECKOUT=${named} has no ${PROVIDER_SYSTEM_REL}`);
-    return { checkout: path.resolve(named) };
+    return { checkout: realpathSync(named) };
   }
   const repo = env.REPO_DIR?.trim();
-  return repo && has(repo) ? { checkout: path.resolve(repo) } : { skip: DERIVATIONS_SKIP };
+  return repo && has(repo) ? { checkout: realpathSync(repo) } : { skip: DERIVATIONS_SKIP };
 }
 
 /**

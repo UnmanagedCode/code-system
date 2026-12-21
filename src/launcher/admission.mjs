@@ -64,8 +64,8 @@ const DIR_REQUEST = (v) => /^[LS]\/[^\0]*$/.test(v);
 /**
  * THE VECTOR TABLE. One row per cc derivation, each a positional matcher: a
  * string element must be equal byte-for-byte, a function element is a free
- * operand. Nothing is optional and nothing is variadic — a row matches only a
- * frame of exactly its length.
+ * operand. Nothing is optional: a row matches only a frame of exactly its
+ * length, or, with `rest`, that fixed head followed by one or more operands.
  */
 const ROWS = [
   { op: 'stat', argv: [...DERIVATION_PREFIX, 'stat', '-L', '-c', '%f %s %.3Y', '--', ANY] },
