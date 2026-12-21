@@ -8,6 +8,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { admits } from '../src/launcher/admission.mjs';
+import { shellQuote } from '../src/launcher/fileops.mjs';
+import { readDirsArgv } from './ccReadDirs.mjs';
 
 // The envelope every cc derivation carries on the wire (code-conductor
 // src/systems/providerSystem.ts → `execFrame`): `cwd` always present, `stdin`
@@ -33,6 +35,9 @@ const ROWS = [
   ['removeEntry', [...E, 'rm', '-d', '--', '/a/b']],
   ['symlink', [...E, 'ln', '-sfnT', '--', '../t', '/a/b']],
   ['liveness probe', ['true']],
+  ['readDirs, one operand', readDirsArgv('L/a/b')],
+  ['readDirs, two operands', readDirsArgv('L/', 'S/a/f')],
+  ['readDirs, 64 operands', readDirsArgv(...Array(64).fill('L/a'))],
 ];
 
 // PINS that every row of the vector table is reachable, and that the admitted
@@ -171,4 +176,65 @@ test('free operands accept anything, including shell metacharacters and newlines
     assert.equal(admits(derivation([...E, 'realpath', '-e', '--', p])).ok, true, p);
     assert.equal(admits(derivation([...E, 'ln', '-sfnT', '--', p, p])).ok, true, p);
   }
+});
+
+// PINS that only `readDirs` asks for its channel to be retired when it fails:
+// every other row's ordinary non-zero exit must cost no reopen.
+test('only `readDirs` is marked to retire its channel on failure', () => {
+  for (const [what, argv] of ROWS) {
+    assert.equal(admits(derivation(argv)).retireOnFailure === true, what.startsWith('readDirs'), what);
+  }
+});
+
+// PINS that the variadic row is still an exact match: fixed head byte for byte,
+// at least one operand, every operand a mode letter and an absolute path.
+test('a `readDirs` that differs from cc\'s in head or operand shape is refused as drift', () => {
+  const good = readDirsArgv('L/a');
+  const at = (i, v) => good.map((x, j) => (j === i ? v : x));
+  const mutations = [
+    ['one script byte', at(4, good[4].replace('wc -c', 'wc -l'))],
+    ['the format', at(6, good[6].replace('%s', '%S'))],
+    ['the entry fence', at(7, '1001')],
+    ['the script\'s $0', at(5, 'bash')],
+    ['an extra fixed argument', [...good.slice(0, 8), '1000', ...good.slice(8)]],
+    ['an unknown mode letter', readDirsArgv('X/a')],
+    ['a mode letter alone', readDirsArgv('L')],
+    ['a relative path', readDirsArgv('Lrel')],
+    ['an empty operand', readDirsArgv('')],
+    ['a NUL in a path', readDirsArgv('L/a\0b')],
+    ['one bad operand among good ones', readDirsArgv('L/a', 'a', 'S/b')],
+    ['no operand at all', readDirsArgv()],
+  ];
+  for (const [what, argv] of mutations) {
+    const v = admits(derivation(argv));
+    assert.equal(v.ok, false, `${what} must be refused`);
+    assert.equal(v.drift, true, `${what} is drift`);
+  }
+  assert.equal(admits(derivation(readDirsArgv('L/a\nb', "S/c'd"))).ok, true, 'a path is data');
+});
+
+// PINS the two bounds, and that exceeding one is a quiet fallback rather than
+// drift. The byte bound counts bytes, not characters.
+test('a `readDirs` over the operand or byte bound is `oversize`, not drift', () => {
+  const cases = [
+    ['65 operands', Array(65).fill('L/a')],
+    ['over 16 KiB', [`L/${'a'.repeat(16 * 1024)}`]],
+    ['over 16 KiB in multi-byte characters', Array(3).fill(`L/${'é'.repeat(3000)}`)],
+  ];
+  for (const [what, operands] of cases) {
+    assert.deepEqual(admits(derivation(readDirsArgv(...operands))),
+      { ok: false, reason: 'oversize', drift: false }, what);
+  }
+});
+
+// PINS what the byte bound is for: the channel passes the composed script as ONE
+// argument, which Linux refuses at 131072 bytes, and `'` is the byte quoting
+// expands most.
+test('the largest admitted `readDirs` of quote characters composes under the kernel\'s argument limit', () => {
+  const room = 16 * 1024;
+  const each = Math.floor(room / 64);
+  const operands = Array(64).fill(`L/${"'".repeat(each - 2)}`);
+  const v = admits(derivation(readDirsArgv(...operands)));
+  assert.equal(v.ok, true, JSON.stringify(v.reason));
+  assert.ok(Buffer.byteLength(v.argv.map(shellQuote).join(' ')) < 131072);
 });

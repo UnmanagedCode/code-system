@@ -25,6 +25,7 @@ import { createDockerTransport } from '../src/launcher/kinds/docker.mjs';
 import { buildReapScript } from '../src/launcher/kinds/reapscript.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import { SCHEMA } from '../src/store.mjs';
+import { readDirsArgv } from './ccReadDirs.mjs';
 import { Launcher, tempStore, writeRecord } from './helpers.mjs';
 import { PTY_LIVE_ROWS, framesOf, openTerminal } from './ptyLiveRows.mjs';
 import {
@@ -876,6 +877,52 @@ live('an op on a shared channel is reaped by its own token, and the channel surv
   assert.equal(exit.code, 0, 'the channel still serves ops after a reap');
   assert.equal(await shim.calls().then(c => c.length), before,
     'and it cost nothing: the same channel served it');
+});
+
+// PINS cc's real overflow path for `readDirs`: cc signals the op past its 4 MiB
+// fence, the reap kills a script that is still forking `find`s, and the ops
+// queued behind it on the one channel answer their own questions.
+live('a signalled `readDirs` leaves nothing of its output in the ops queued behind it', async (t, d) => {
+  const box = await withContainer(t, d.cli);
+  const made = await inContainer(d.cli, box, [
+    'set -e', 'mkdir /tmp/big',
+    "t=$(head -c 4000 /dev/zero | tr '\\0' x)",
+    'i=0; while [ $i -lt 900 ]; do ln -s "$t" /tmp/big/l$i; i=$((i+1)); done',
+  ].join('\n'));
+  assert.equal(made.code, 0, made.stderr);
+  const store = await tempStore();
+  t.after(() => store.cleanup());
+  await writeRecord(store.dir, dockerRecord('alpha', box, { maxChannels: 1 }));
+  const dir = await tempDir(t);
+  const shim = await countingShim(dir, d.cli);
+
+  const l = launcherFor(t, store, shim.argv);
+  await l.hello();
+  await warmChannel(l, shim);
+
+  l.send({
+    type: 'exec', id: 'big', remoteId: 'alpha', cwd: '/', stdin: 'ignore',
+    argv: readDirsArgv(...Array(16).fill('L/tmp/big')),
+  });
+  for (const id of ['q1', 'q2', 'q3']) l.send(LSTAT(id, '/tmp'));
+  const counted = new Set();
+  let bytes = 0;
+  await l.waitFor((f) => {
+    if (f.id === 'big' && f.type === 'stdout' && !counted.has(f)) {
+      counted.add(f);
+      bytes += Buffer.from(f.dataB64, 'base64').length;
+    }
+    return bytes >= 4 * 1024 * 1024;
+  }, { timeoutMs: 60_000 });
+  l.send({ type: 'signal', id: 'big', signal: 'SIGKILL' });
+
+  const exit = await l.waitFor(f => f.type === 'exit' && f.id === 'big', { timeoutMs: 60_000 });
+  assert.equal(exit.descendantsMaySurvive, true);
+  for (const id of ['q1', 'q2', 'q3']) {
+    const done = await l.waitFor(f => (f.type === 'exit' || f.type === 'error') && f.id === id, { timeoutMs: 30_000 });
+    assert.equal(done.code, 0, JSON.stringify(done));
+    assert.match(textOf(l.frames, id), /^d\t\d+\t\d+\t[\d.]+\t\n$/, `${id} answers exactly its own question`);
+  }
 });
 
 // PINS "0 PROVIDERS LEFT IN BOX" for the channel itself. A `docker exec` child

@@ -21,6 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { CHANNEL_ENV } from '../src/launcher/channel.mjs';
 import { SCHEMA } from '../src/store.mjs';
+import { readDirsArgv } from './ccReadDirs.mjs';
 import { Launcher } from './helpers.mjs';
 import { SKIP_REASON, resolveDockerCli, withContainer } from './dockerFixture.mjs';
 
@@ -39,6 +40,11 @@ const lifecycle = { after: (fn) => cleanups.push(fn) };
 const E = ['env', 'LC_ALL=C'];
 const FIND_FIELDS = '%y\\t%m\\t%s\\t%T@\\t%l';
 
+// The chain cc revalidates before a file tool: every directory from the root
+// down to the file's parent, each listed.
+const CHAIN = ['/', '/usr', '/usr/local', '/usr/local/lib', '/usr/local/lib/node_modules',
+  '/usr/local/lib/node_modules/npm'];
+
 // EXACTLY the argv cc's `#derive` catalogue sends, so what is measured is what
 // a worker actually pays. Each entry answers about `/usr/lib` — a real
 // directory in the fixture image, with enough entries that `readDir` is not
@@ -48,6 +54,7 @@ const OPS = [
   { name: 'lstat', frame: (id) => derive(id, [...E, 'find', '/usr/lib', '-maxdepth', '0', '-printf', `${FIND_FIELDS}\\n`]) },
   { name: 'readDir', frame: (id) => derive(id, [...E, 'find', '/usr/lib/.', '-mindepth', '1', '-maxdepth', '1', '-printf', `${FIND_FIELDS}\\t%f\\n`]) },
   { name: 'realpath', frame: (id) => derive(id, [...E, 'realpath', '-e', '--', '/usr/lib']) },
+  { name: 'readDirs', frame: (id) => derive(id, readDirsArgv(...CHAIN.map(p => `L${p}`))) },
   { name: 'liveness', frame: (id) => derive(id, ['true']) },
   { name: 'readFile', frame: (id) => ({ type: 'readFile', id, remoteId: REMOTE, path: '/etc/hostname' }), settle: 'end' },
 ];

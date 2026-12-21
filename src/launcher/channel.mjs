@@ -366,7 +366,7 @@ export class ChannelPool {
   tryRun({
     config, remoteId = null, script, stdinData = null, token,
     signal = null, collect = true, onStdout = null, onStderr = null, maxChannels = undefined,
-    onDispatch = null,
+    onDispatch = null, retireOnFailure = false,
   }) {
     if (!this.#enabled || this.#closed) return null;
     let plan;
@@ -375,7 +375,7 @@ export class ChannelPool {
     if (!plan) return null;
     this.#n.admitted += 1;
     const startedAt = this.#now();
-    const opts = { script, stdinData, token, signal, collect, onStdout, onStderr, onDispatch };
+    const opts = { script, stdinData, token, signal, collect, onStdout, onStderr, onDispatch, retireOnFailure };
 
     const cap = channelCapOf(maxChannels, this.#maxPerTarget);
     const bucket = this.#bucketFor(plan);
@@ -614,7 +614,10 @@ export class ChannelPool {
     return ch;
   }
 
-  #dispatch(ch, { script, stdinData = null, token, signal = null, collect = true, onStdout = null, onStderr = null }) {
+  #dispatch(ch, {
+    script, stdinData = null, token, signal = null, collect = true, onStdout = null, onStderr = null,
+    retireOnFailure = false,
+  }) {
     const nonce = makeNonce();
     return new Promise((resolve, reject) => {
       const op = {
@@ -626,6 +629,7 @@ export class ChannelPool {
         err: new Scan(`\n${END}-${nonce}\n`),
         rdy: stdinData ? new Scan(`\n${RDY}-${nonce}\n`) : null,
         stdinData,
+        retireOnFailure,
         outChunks: [],
         errChunks: [],
         rcBuf: Buffer.alloc(0),
@@ -800,8 +804,16 @@ export class ChannelPool {
     // `head` had pumped before the EPIPE is not something this side can know.
     // Retiring costs one lazy reopen, which is already the status quo for a
     // channel death.
-    if (op.stdinData && op.code !== 0) {
-      this.#kill(ch, `a stdin payload op exited ${op.code} and may not have drained its payload`);
+    //
+    // A `retireOnFailure` OP THAT FAILED MAY HAVE LEFT A WRITER BEHIND. The reap
+    // kills from one snapshot of `/proc`, so a process the op forks afterwards
+    // outlives its shell and writes into the NEXT op's stdout. Exit 0 proves
+    // every writer is gone (the row's script waits on each one); anything else
+    // may leave one.
+    if (op.code !== 0 && (op.stdinData || op.retireOnFailure)) {
+      this.#kill(ch, op.stdinData
+        ? `a stdin payload op exited ${op.code} and may not have drained its payload`
+        : `an op that forks as it runs exited ${op.code} and may have left a writer behind`);
       return;
     }
     // HANDOFF AFTER THE RETIREMENT DECISION, so a retired channel is never
