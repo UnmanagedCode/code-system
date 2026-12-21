@@ -317,6 +317,8 @@ export class Session {
       // The SIGTERM→SIGKILL backstop #terminate schedules. Held so the close
       // handler can cancel it: without that it outlives the exec it belonged to.
       killTimer: null,
+      // The bound on waiting for `close` once #terminate has killed the command.
+      settleTimer: null,
       timedOut: false,
       orphaned: false,
       closed: false,
@@ -347,16 +349,17 @@ export class Session {
     child.on('error', (e) => {
       if (state.closed) return;
       state.closed = true;
-      if (state.timer) clearTimeout(state.timer);
-      if (state.killTimer) clearTimeout(state.killTimer);
+      this.#disarm(state);
       this.#execs.delete(id);
       this.#fail(id, classifySpawnError(e), errMsg(e));
     });
-    child.on('close', (code, signal) => {
+    // The exec's answer. A command that exited ON ITS OWN is not reaped: it has
+    // already ended on the far side, and a round trip per command buys nothing.
+    // One WE TERMINATED was reaped by #terminate, with the kill.
+    const settle = (code, signal) => {
       if (state.closed) return;
       state.closed = true;
-      if (state.timer) clearTimeout(state.timer);
-      if (state.killTimer) clearTimeout(state.killTimer);
+      this.#disarm(state);
       this.#execs.delete(id);
       // THE TRANSPORT'S OWN FAILURE, not the command's: a stopped or missing
       // container is a non-zero exit of the docker CLI and nothing else, so
@@ -388,16 +391,10 @@ export class Session {
           ...(state.orphaned ? { descendantsMaySurvive: true } : {}),
         });
       }
-      // A command that exited ON ITS OWN is NOT reaped: it has already ended on
-      // the far side, and a round trip into the container per command buys
-      // nothing. But one WE TERMINATED is exactly the case reap exists for —
-      // a `timeoutMs` expiry and a `signal` frame kill the host-side docker
-      // client while the container process keeps running, so without this the
-      // launcher would report code 124 ("the provider killed it") for a command
-      // still running in the container. `close` and shutdown reap on their own
-      // paths, which is why they set no `terminated`.
-      if (state.terminated) void this.#reap(state);
-    });
+    };
+    child.on('close', settle);
+    // The bound: something we cannot reach still holds the child's output.
+    state.abandon = () => { state.orphaned = true; settle(child.exitCode, child.signalCode); };
 
     if (typeof f.timeoutMs === 'number') {
       state.timer = setTimeout(() => {
@@ -599,6 +596,26 @@ export class Session {
       state.killTimer = setTimeout(() => send('SIGKILL'), state.killGraceMs);
       state.killTimer.unref?.();
     }
+    // THE REAP GOES OUT WITH THE KILL, never from the `close` handler. Killing
+    // the host-side client leaves the far-side command running, and `close` may
+    // not fire until that command ends: an ssh master holds a copy of its
+    // client's stderr.
+    void this.#reap(state);
+    // And a target that never lets go is answered anyway. Only these signals are
+    // certain to end a command; one that handles another stays open. The delay
+    // includes the grace because settling cancels the SIGKILL still pending.
+    if (signal === 'SIGTERM' || signal === 'SIGKILL') {
+      if (state.settleTimer) clearTimeout(state.settleTimer);
+      state.settleTimer = setTimeout(state.abandon, state.killGraceMs + this.#reapDeadlineMs);
+      state.settleTimer.unref?.();
+    }
+  }
+
+  // Every deadline armed for a spawned exec.
+  #disarm(state) {
+    if (state.timer) clearTimeout(state.timer);
+    if (state.killTimer) clearTimeout(state.killTimer);
+    if (state.settleTimer) clearTimeout(state.settleTimer);
   }
 
   #signal(f) {
@@ -615,15 +632,11 @@ export class Session {
     const id = String(f.id);
     const state = this.#execs.get(id);
     if (state) {
-      state.closed = true;
-      if (state.timer) clearTimeout(state.timer);
-      if (state.killTimer) clearTimeout(state.killTimer);
       this.#execs.delete(id);
-      this.#terminate({ ...state, closed: false }, 'SIGKILL', true);
-      // `#terminate` already reaped a dispatched CHANNEL op — that relay IS its
-      // kill, not a follow-up to one — and withdrew a queued one, which never
-      // ran; a second call here would only cost another round trip.
-      if (!state.channel) void this.#reap(state);
+      // Kills and reaps; a queued channel op, which never ran, is withdrawn.
+      this.#terminate(state, 'SIGKILL', true);
+      state.closed = true;
+      this.#disarm(state);
     }
     this.#writes.delete(id);
     // `close` means cc has stopped listening: kill the command HARD, then let
@@ -661,13 +674,13 @@ export class Session {
     // running: withdraw it, or it would run later with nobody listening.
     if (state.channel && !state.dispatched) state.ac.abort();
     // HYGIENE, AND CURRENTLY UNOBSERVABLE: `state.closed` above already neuters
-    // both timers — `#terminate`'s `send` and the SIGKILL backstop behind it
-    // each early-return on it — so deleting these two lines changes nothing you
-    // can measure today. They stay because that masking is incidental: a change
-    // that stops setting `closed` first, or that moves the flag, would
-    // resurrect an armed deadline on an operation cc has already ended.
-    if (state.timer) clearTimeout(state.timer);
-    if (state.killTimer) clearTimeout(state.killTimer);
+    // every deadline — `#terminate`'s `send`, the SIGKILL backstop behind it and
+    // the settle bound each early-return on it — so deleting this line changes
+    // nothing you can measure today. It stays because that masking is
+    // incidental: a change that stops setting `closed` first, or that moves the
+    // flag, would resurrect an armed deadline on an operation cc has already
+    // ended.
+    this.#disarm(state);
     this.#execs.delete(id);
   }
 
@@ -932,8 +945,7 @@ export class Session {
     const pending = [...this.#terminals.shutdown()];
     for (const [, state] of this.#execs) {
       state.closed = true;
-      if (state.timer) clearTimeout(state.timer);
-      if (state.killTimer) clearTimeout(state.killTimer);
+      this.#disarm(state);
       // The host-side child (its group where the kind detached it) goes first,
       // then the kind reaps whatever it left on the far side. A CHANNEL op has
       // no host-side child; the reap is the whole of its kill — and a QUEUED one

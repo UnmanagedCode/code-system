@@ -21,7 +21,7 @@ import {
   sshCliArgv,
 } from '../src/launcher/kinds/ssh.mjs';
 import { shellQuote } from '../src/launcher/fileops.mjs';
-import { stubSshCli as stubSsh } from './helpers.mjs';
+import { safeKill, stubSshCli as stubSsh } from './helpers.mjs';
 import { PROBE_SCRIPT, probeBaseline } from '../src/baseline.mjs';
 import { readFileOp, writeFileOp } from '../src/launcher/fileops.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
@@ -1245,6 +1245,33 @@ test('reap proves it ran, stays quiet when the host is gone, and carries no toke
   });
   await assert.rejects(() => createSshTransport({ cli: denied.cli }).reap(CONFIG, handle),
     /may have survived/);
+});
+
+// PINS: the relay's own bound holds when something else keeps the client's
+// stderr open (an ssh master does), so `close` never fires: the failure is
+// reported at the bound, not when the holder lets go.
+test('reap reports a stuck relay while its stderr is still held', async (t) => {
+  const tmp = await withTmpdir(t);
+  const dir = await fs.mkdtemp(path.join(tmp, 'stuck-'));
+  const pidFile = path.join(dir, 'pid');
+  const stub = path.join(dir, 'ssh');
+  await fs.writeFile(stub, `#!/bin/sh
+setsid sh -c 'echo $$ > "$1"; exec sleep 20' sh ${shellQuote(pidFile)} >/dev/null &
+exec sleep 20
+`, { mode: 0o755 });
+  const holder = async () => Number(await fs.readFile(pidFile, 'utf8').catch(() => 0));
+  t.after(async () => { safeKill(await holder()); });
+
+  let failure = null;
+  createSshTransport({ cli: [stub] }).reap(CONFIG, { pid: null, token: 'tok', remoteId: 'r1' })
+    .catch((e) => { failure = e; });
+  // Past the relay's own bound, well inside the holder's sleep.
+  const deadline = Date.now() + 5_000;
+  while (!failure && Date.now() < deadline) await new Promise(r => setTimeout(r, 20));
+  assert.match(failure?.message ?? '', /could not be proved/);
+  const pid = await holder();
+  assert.ok(pid > 1);
+  assert.doesNotThrow(() => process.kill(pid, 0), 'the holder was still alive');
 });
 
 // ── U18: where the control directory is created, and where it is NOT ──

@@ -353,8 +353,15 @@ live('`close` reaps that id alone and leaves the other execs running', async (t,
 // command keeps running (the negative control), so without a reap here the
 // launcher reports `{code:124, timedOut:true}` — cc's own "the provider killed
 // it" — for a command still running on the target.
-live('a timed-out exec and a signalled exec are BOTH reaped on the target', async (t, g) => {
+//
+// BOTH ARMS, because a live master keeps a killed client's stderr open until the
+// remote command ends. The master arm also pins that every command and reap rode
+// the master (no further authentication) and that the kill took the command,
+// not the master.
+async function timeoutAndSignalReaped(t, g, { master }) {
   const target = await withSshTarget(t, g);
+  if (master) await target.transport().connect(target.config);
+  const authBefore = master ? await authCount(g.cli, target.name) : null;
   const store = await storeFor(t, target);
   const l = launcherFor(t, store, target.sshEnv);
   await l.hello();
@@ -385,7 +392,18 @@ live('a timed-out exec and a signalled exec are BOTH reaped on the target', asyn
   assert.equal(sgExit.descendantsMaySurvive, true);
   assert.equal(await settle(async () => (await markerCount(g.cli, target.name, sgMarker)) === 0), true,
     'a signalled exec leaves nothing running on the target');
-});
+
+  if (master) {
+    assert.equal(await authCount(g.cli, target.name), authBefore, 'everything rode the master');
+    assert.equal((await target.transport().reachability(target.config)).connected, true,
+      'the master survived');
+  }
+}
+
+for (const [arm, master] of [['direct', false], ['over a live master', true]]) {
+  live(`a timed-out exec and a signalled exec are BOTH reaped on the target (${arm})`,
+    (t, g) => timeoutAndSignalReaped(t, g, { master }));
+}
 
 // PINS the one thing a pure spawnPlan test cannot reach: that `env -i` really
 // clears the TARGET's environment, and that an absent frame `env` really leaves

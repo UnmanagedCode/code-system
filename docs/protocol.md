@@ -231,7 +231,9 @@ a torn write" for `atomic: true`.
   `:437-456`). **The `exit` may arrive later, or never** — which is why we report
   `exit` on the child's `'close'`, and why moving that to process-exit would be a
   regression, not a promptness win (§5 measured up to 64 KB of stdout lost that
-  way).
+  way). The one exception is an exec **we terminated**: if `'close'` does not
+  come, it is answered at a bound (`docs/architecture.md` → "Shutdown and
+  reaping").
 - **The MUST 3 carve-out, and its mechanism.** MUST 3's exit reap covers
   operations still **open**; a detached exec is closed and is deliberately
   outside it (§1 `:40-57`, §11 `:859-866`). Our implementation of that carve-out
