@@ -861,7 +861,8 @@ surfaces.
 | `CODE_SYSTEM_FAKE_PTY_GATE` / `CODE_SYSTEM_FAKE_PTY_RELAY` / `CODE_SYSTEM_FAKE_RELAY_GATE` | `tests/fakeTransport.mjs` | the fake terminal's seams: hold the trampoline until a file exists; turn on the resize relay; hold the relay's `stty` until a file exists. Tests only |
 | `CODE_SYSTEM_FAKE_CHANNEL` | `tests/fakeTransport.mjs` | `=1` gives `--kind fake` a `channelPlan` over the local `/bin/sh`, so the channel's wiring is drivable with no docker. Tests only; without it every existing fake-kind test is byte-identical |
 | `CODE_SYSTEM_FAKE_CHANNEL_OPENS` | `tests/fakeTransport.mjs` | with `CODE_SYSTEM_FAKE_CHANNEL=1`: a directory each fake channel drops one file in as it starts, so `tests/channel-cap.test.mjs` counts opens live; also makes the bucket key per remote. Tests only |
-| `CC_CHECKOUT` | `tests/ccCheckout.mjs` | gates every conformance run |
+| `CC_CHECKOUT` | `tests/ccCheckout.mjs` | gates every conformance run; the checkout the derivation drift guard reads |
+| `REPO_DIR` | `tests/ccCheckout.mjs` → `derivationsCheckout` | set by cc's container to its live checkout; the drift guard's fallback when `CC_CHECKOUT` is unset. Never used to run cc's suite |
 | `CODE_SYSTEM_PYTHON` | `launcher/ptyhost.mjs` → `pythonName`; `tests/agentFixture.mjs`, `tests/conformance-agent.mjs` | the python3 that runs the pty helper; in tests, also the one that runs `agent.py` (the agent suites skip loudly, naming it, without a Python ≥ 3.9) |
 | `CODE_SYSTEM_ALLOW_UNSHARED_PID` | `tests/conformance-docker.mjs` | `=1` permits the bound run when the daemon refuses `--pid=container:`. **Refused by default**: cc's suite SIGKILLs a far-side pid in this namespace, and an unoccupied low pid range is luck, not a guard |
 | `TMPDIR` | `kinds/ssh.mjs` → `controlDir`, via `os.tmpdir()` | the ControlPath's parent directory; `controlPathFor` refuses rather than truncates past the ceiling. Also **set** by `tests/conformance-docker.mjs`, to redirect cc's own fixture roots |
@@ -997,6 +998,7 @@ launcher against a live container with `node tests/bench-channel.mjs`
 | `realpath` | 86.1 ms (min 67.5, p90 102.6) | 4.2 ms (min 2.7, p90 4.8) | 20.4x |
 | liveness probe | 84.3 ms (min 66.6, p90 97.7) | 2.0 ms (min 1.4, p90 3.2) | 43.0x |
 | `readFile` | 89.0 ms (min 73.0, p90 101.1) | 6.8 ms (min 5.4, p90 8.1) | 13.0x |
+| `readDirs`, six directories (Docker Engine 29.10.2) | 77.7 ms (min 72.3, p90 81.2) | 16.1 ms (min 14.4, p90 18.2) | 4.8x |
 
 **The cost removed is the SPAWN, not the command** — `docker exec … true` costs
 the same as `docker exec … stat`. Nothing is deployed into the target: the
@@ -1132,6 +1134,15 @@ provably drained (`base64 -d` reads to EOF), so **exit 0 is the whole condition*
 no threshold is involved. Retiring costs one lazy reopen, which is already the
 status quo for a channel death. See `.wiki/gotchas/docker-channel.md`.
 
+**A channel whose `readDirs` FAILED is retired too** (`retireOnFailure`, set by
+its admission row). The reap kills from one snapshot of `/proc`, and `readDirs`
+keeps forking, so a `find` forked after the snapshot outlives its shell and
+writes into the next op's stdout. **Exit 0 is enough to keep the channel**: every
+`find` that writes to the channel runs inside `$(…)` with that substitution as
+its stderr, so the script cannot get past it while the `find` lives — even a
+`find` killed by the reap under a surviving shell. The retirement happens before
+the handoff to a queued op, so no waiter is given the channel.
+
 **Failure asymmetry.** A channel that is dead or absent *before* an op starts is
 simply not offered, and the op takes the unchanged spawn path — including all of
 `classifyFailure`. A channel that dies *with an op in flight* fails that op with
@@ -1154,8 +1165,8 @@ two cases: a framing desync is silent for ever, while a legitimately slow op is
 making progress the whole time. A total-elapsed deadline would have to clear the
 worst pathological `readDir`.
 
-**Progress is not the same as output, and `writeFile` is the one op where they
-come apart.** Most admitted ops are either fast and silent (`mkdir`, `chmod`,
+**Progress is not the same as output, and `writeFile` is where they come apart
+for as long as a transfer takes.** Most admitted ops are either fast and silent (`mkdir`, `chmod`,
 `rm -d`, `unlink`, `ln`) or slow and progressively noisy (`find` over a very
 large directory, a large `readFile`'s base64). A `writeFile` is neither: between
 the ready marker and the sentinel it emits **zero bytes on either stream by
@@ -1190,6 +1201,12 @@ a wedged channel long before cc gives up and can never be the first to fail an o
 that is merely slow. It is constructor-injectable, so `tests/channel.test.mjs`
 sets it to milliseconds rather than sleeping.
 
+**`readDirs` has a silent step**: counting a directory's entries against cc's
+entry fence prints nothing. Each request prints its own record before the count,
+so the silence is bounded by one directory's count (about 120 ms for 200,000
+entries). A directory slow enough to exceed `CHANNEL_IDLE_MS` holds its channel
+until then; cc has stopped waiting long before.
+
 **Why cc's own bound is not enough.** cc does reach an in-flight channel op on
 both paths at `DEFAULT_OP_TIMEOUT_MS` — `ProviderSystem.#exec`'s abandon timer
 and `#request`'s `done()` each send `{type:'close', id}` — but that is a minute
@@ -1200,7 +1217,7 @@ alone would leave the channel unusable rather than reclaimed.
 ### What the channel's coverage reaches, and what it does not
 
 The bound run exercises the channel against cc's **current** battery, so every
-derivation in the admission table — `lstat`, `readDir`, `readlink`, `symlink`
+derivation that suite sends — `lstat`, `readDir`, `readlink`, `symlink`
 (`ln -sfnT`) and `removeEntry` (`rm -d`) included — runs over a real
 `docker exec` channel and is compared arm-to-arm against the per-op spawn path.
 The channel-invariance claim is a measurement on cc's own fixtures, not an
@@ -1208,6 +1225,10 @@ inference from the seam.
 
 What it still does not reach:
 
+- **cc's suite never sends `readDirs`.** Its row is covered by
+  `tests/admission.test.mjs`, `tests/channel-pool.test.mjs`,
+  `tests/channel-observability.test.mjs`, `tests/docker-live.test.mjs` and the
+  drift guard, not by the arm-to-arm comparison.
 - **Both conformance arms need `CC_CHECKOUT`.** Without it they skip cleanly, so
   a plain `npm test` proves the framing and the routing but not that cc's own
   battery is outcome-identical on the two arms.
@@ -1218,8 +1239,10 @@ What it still does not reach:
 ### Two diagnostic lines, and why they exist
 
 Admission failing closed is safe and **silent**, and this is a performance
-change: if cc changes one flag in a derivation, that row de-admits, every op
-quietly returns to ~90 ms, and every test in this repo still passes.
+change: if cc changes one flag in a derivation, that row de-admits and every op
+quietly returns to ~90 ms. `tests/cc-derivations.test.mjs` catches that ahead of
+a run (see "The derivation drift guard"); the two lines below are what a running
+launcher says.
 
 **BOTH LINES GO TO THE LAUNCHER'S STDERR, WHICH cc DISCARDS ON A CLEAN EXIT.**
 `ProviderConnection` spawns the provider with piped stdio and drains stderr into
@@ -1250,6 +1273,35 @@ addresses are unchanged) and reads it back with
    and prints the totals, `released` and `expired` included; it is a
    measurement, not a gate, and the channel-off arm correctly reports none at
    all.
+
+### The derivation drift guard
+
+`tests/cc-derivations.test.mjs` drives cc's real `ProviderSystem` against
+`tests/fixtures/recordingProvider.mjs` and requires every frame it sends to be
+admitted, or excluded by name. It also reds when:
+
+- V8 block coverage over `providerSystem.ts` shows a derived command, or a branch
+  that builds one, undriven;
+- the parameters of a deriving function, or of a driven member, differ from
+  `REVIEWED_INPUTS`, or the members of a named input type from
+  `REVIEWED_TYPES` (a new input can reshape an argv with no branch), or those
+  parameters name a type `REVIEWED_TYPES` does not list;
+- `#derive` or `#deriveOk` is used other than by calling it, or a command is sent
+  around `#derive`.
+
+It covers commands built inside `ProviderSystem`, not frames cc sends through the
+public `exec`, and not an argv shaped by the handle's own state.
+
+| Checkout (`derivationsCheckout`, `tests/ccCheckout.mjs`) | Result |
+|---|---|
+| `CC_CHECKOUT` set | that checkout; an error if it has no `src/systems/providerSystem.ts` |
+| else `REPO_DIR` (set by cc's container) is a checkout | that one; the guard only imports from it |
+| else | skipped, and `tests/derivationsNotice.mjs` prints the reason as the last output of a green `npm test` |
+
+It needs no npm packages from the checkout, and a Node that strips types (22.18
+or later). Its text checks parse cc's source with `vite`'s `parseSync`, from this
+repo's dev dependencies. It also runs first in all three conformance runners. It cannot fire
+when cc changes, only at this repo's next run.
 
 ### The channel census line
 
@@ -1804,8 +1856,9 @@ Runs cc's own `tests/systems-protocol-conformance.test.mjs` against
 fakes conformance. It skips cleanly when `CC_CHECKOUT` is unset, so `npm test`
 needs nothing but Node.
 
-**It runs `tests/protocol-constants.test.mjs` first**, with `CC_CHECKOUT` in its
-environment, and aborts before launching the battery if that fails. That test's
+**It runs `tests/protocol-constants.test.mjs` and the derivation drift guard
+(`tests/cc-derivations.test.mjs`) first**, with `CC_CHECKOUT` in their
+environment, and aborts before launching the battery if either fails. That test's
 gated half parses cc's `src/systems/protocol.ts` and catches constant drift; it
 had been skipping silently since it was written, because nothing in `npm test`
 sets the variable — which is how a stale `EBUSY` outlived cc removing it. The

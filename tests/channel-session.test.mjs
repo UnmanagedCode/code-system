@@ -18,6 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { ChannelPool } from '../src/launcher/channel.mjs';
 import { Session } from '../src/launcher/session.mjs';
+import { readDirsArgv } from './ccReadDirs.mjs';
 import { readLauncherDiagnostics } from './launcherDiagnostics.mjs';
 
 // The channel fails its open (exit 3) while `<dir>/down` or `<dir>/nochannel`
@@ -291,4 +292,45 @@ test('a queued channel exec that cc detaches is withdrawn and never runs', async
   assert.equal(await until(() => existsSync(w), 300), null, 'it never ran');
   assert.deepEqual(r.of('e'), []);
   assert.equal(r.pool.stats().withdrawn, 1);
+});
+
+// ── the admission verdict reaches the pool ───────────────────────────
+
+const derivationFrame = (id, argv) => ({ type: 'exec', id, remoteId: 'alpha', cwd: '/', stdin: 'ignore', argv });
+const lstatFrame = (id, p) => derivationFrame(id,
+  ['env', 'LC_ALL=C', 'find', p, '-maxdepth', '0', '-printf', '%y\\t%m\\t%s\\t%T@\\t%l\\n']);
+const stdoutOf = (r, id) => r.of(id).filter(f => f.type === 'stdout')
+  .map(f => Buffer.from(f.dataB64, 'base64').toString('utf8')).join('');
+
+// PINS that the Session hands a `readDirs` row's `retireOnFailure` to the pool.
+// The `sh` shim kills the script's shell (only `readDirs` resolves `sh` through
+// PATH) and leaves a writer on the channel, which speaks once the next op runs.
+test('a failed `readDirs` retires its channel, and the exec queued behind it answers cleanly', async (t) => {
+  const r = await rig(t);
+  const q = (name) => JSON.stringify(r.at(name));
+  const waitFor = (name) => `i=0; while [ ! -e ${q(name)} ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done`;
+  await fs.writeFile(path.join(r.dir, 'bin', 'sh'),
+    `#!/bin/sh\n: > ${q('armed')}\n( trap '' PIPE; ${waitFor('go')}; printf STRAY; : > ${q('done')} ) &\nkill -9 $$\n`,
+    { mode: 0o755 });
+  await fs.writeFile(path.join(r.dir, 'bin', 'env'),
+    `#!/bin/sh\nif [ -e ${q('armed')} ]; then : > ${q('go')}; ${waitFor('done')}; fi\nexec /usr/bin/env "$@"\n`,
+    { mode: 0o755 });
+
+  await r.send(derivationFrame('dirs', readDirsArgv('L/usr')));
+  await r.send(lstatFrame('next', r.dir));
+  assert.equal((await terminal(r, 'dirs'))?.code, 137);
+  assert.equal((await terminal(r, 'next'))?.code, 0);
+  assert.match(stdoutOf(r, 'next'), /^d\t\d+\t\d+\t[\d.]+\t\n$/, 'only its own answer');
+  assert.equal(r.pool.stats().channels, 2, 'on a replacement');
+});
+
+// PINS that no other row is marked: an ordinary failure costs no reopen.
+test('a failed `lstat` keeps its channel', async (t) => {
+  const r = await rig(t);
+  await r.send(lstatFrame('gone', r.at('absent')));
+  assert.equal((await terminal(r, 'gone'))?.code, 1);
+  await r.send(lstatFrame('next', r.dir));
+  assert.equal((await terminal(r, 'next'))?.code, 0);
+  assert.equal(r.pool.stats().carried, 2, 'both rode the channel');
+  assert.equal(r.pool.stats().channels, 1, 'the same one');
 });

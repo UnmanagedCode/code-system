@@ -464,6 +464,7 @@ export class Session {
       maxChannels: remote?.maxChannels,
       script,
       token: req.token,
+      retireOnFailure: verdict.retireOnFailure === true,
       // STREAMED, not collected: the frames go out as the bytes arrive, exactly
       // as the spawn path's stream handlers do, so a large `readDir` is not
       // materialised here.

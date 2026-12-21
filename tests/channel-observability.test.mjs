@@ -12,6 +12,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readDirsArgv } from './ccReadDirs.mjs';
 import { FAKE_TRANSPORT, Launcher, record, tempStore, writeRecord } from './helpers.mjs';
 import { readLauncherDiagnostics } from './launcherDiagnostics.mjs';
 
@@ -253,6 +254,11 @@ test('every admission-table row, as cc sends it, is admitted and carried by the 
     ['removeEntry', [...E, 'rm', '-d', '--', p('emptydir')], /^$/],
     ['symlink', [...E, 'ln', '-sfnT', '--', './file', p('link2')], /^$/],
     ['liveness probe', ['true'], /^$/],
+    ['readDirs', readDirsArgv(`L${dir}`),
+      (out) => {
+        assert.ok(out.startsWith('#r\0'), JSON.stringify(out));
+        assert.ok(out.endsWith('#l0\0\0'), JSON.stringify(out));
+      }],
   ];
 
   const l = await launcher(t);
@@ -287,4 +293,49 @@ test('every admission-table row, as cc sends it, is admitted and carried by the 
     'EVERY row was admitted and offered to the pool — a row that stopped matching'
     + ' would never reach tryRun, and this count would drop by exactly one');
   assert.ok(Number(m[1]) >= rows.length, `and the rows really rode a channel: ${m[0]}`);
+});
+
+// The decoded stdout of one `readDirs` run through the launcher.
+async function runReadDirs(l, id, argv, over = {}) {
+  l.send({ ...derive(id, argv), ...over });
+  const exit = await l.waitFor(f => (f.type === 'exit' || f.type === 'error') && f.id === id);
+  assert.equal(exit.type, 'exit', JSON.stringify(exit));
+  assert.equal(exit.code, 0, textOf(l.frames, id, 'stderr'));
+  assert.equal(textOf(l.frames, id, 'stderr'), '');
+  return textOf(l.frames, id);
+}
+
+// PINS that the channel changes nothing about what `readDirs` answers. The
+// second frame's `cwd` fails the envelope, so the same argv takes the spawn
+// path.
+test('`readDirs` answers the same bytes on the channel and on its own exec', async (t) => {
+  const { promises: fs } = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-readdirs-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  await fs.writeFile(path.join(dir, 'a\tb'), 'x');
+  await fs.writeFile(path.join(dir, 'c\nd'), 'y');
+  await fs.symlink('./a\tb', path.join(dir, 'link'));
+  const argv = readDirsArgv(`L${dir}`, `L${dir}/absent`, `S${dir}/link`);
+
+  const l = await launcher(t);
+  const onChannel = await runReadDirs(l, 'channel', argv);
+  const spawned = await runReadDirs(l, 'spawn', argv, { cwd: '/tmp' });
+  assert.equal(onChannel, spawned);
+  assert.ok(onChannel.includes('a\tb') && onChannel.includes('c\nd'), 'the awkward names are carried');
+  l.closeStdin();
+  await l.exited;
+  assert.match(l.stderr, /channel carried 1 of 1 admitted ops/, 'exactly one of the two rode the channel');
+});
+
+// PINS that a `readDirs` over the bounds still works, on its own exec, without
+// being reported as drift.
+test('an oversize `readDirs` succeeds and emits no drift line', async (t) => {
+  const l = await launcher(t);
+  const out = await runReadDirs(l, 'big', readDirsArgv(...Array(65).fill('S/tmp')));
+  assert.equal(out.split('#r\0').length - 1, 65);
+  l.closeStdin();
+  await l.exited;
+  assert.equal(l.stderr.includes('matched no admission row'), false, l.stderr);
 });

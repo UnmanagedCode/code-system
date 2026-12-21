@@ -13,8 +13,10 @@ import { existsSync, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ChannelPool } from '../src/launcher/channel.mjs';
+import { shellQuote } from '../src/launcher/fileops.mjs';
 import { FS_ERROR_CODES } from '../src/launcher/protocol.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
+import { readDirsArgv } from './ccReadDirs.mjs';
 
 // A channel whose every open is COUNTED as a file in `<dir>/opens` (written
 // before anything else, so a failed or held open counts too), which FAILS with
@@ -560,4 +562,59 @@ test('a pool wait expiry passes through as ETIMEDOUT', async (t) => {
   const run = makeRunner(r.transport, {}, 'r1', { channels: p });
   await assert.rejects(run({ script: ':' }), (e) => e.code === 'ETIMEDOUT');
   await busy;
+});
+
+// ── retirement after a failed op ─────────────────────────────────────
+
+// PINS that a queued op is never handed the channel of a failed op flagged
+// `retireOnFailure`: something that op forked may still write into it. The
+// stray writer here outlives its killed shell and writes once the next op is
+// running.
+test('a queued op never receives a killed op\'s bytes: it runs on a replacement channel', async (t) => {
+  const r = await rig(t);
+  const p = pool(t, r, { maxPerTarget: 1 });
+  await warm(p);
+  const g = shellQuote(r.at('go'));
+  const d = shellQuote(r.at('done'));
+  const first = p.tryRun({
+    ...REQ,
+    retireOnFailure: true,
+    script: `( trap '' PIPE; while [ ! -e ${g} ]; do sleep 0.01; done; printf STRAY; : > ${d} ) & kill -9 $$`,
+  });
+  const second = p.tryRun({ ...REQ, script: `: > ${g}; while [ ! -e ${d} ]; do sleep 0.01; done; printf clean` });
+  assert.equal((await first).code, 137);
+  assert.equal((await second).stdout.toString(), 'clean');
+  assert.equal(p.stats().channels, 2, 'on a second channel');
+});
+
+// PINS the other half of the rule: a `readDirs` that exits 0 has no writer left
+// even when one of its `find`s was killed, so its channel is kept, and is clean.
+test('a `readDirs` whose inner `find` is killed exits 0 and leaves a clean channel', async (t) => {
+  const r = await rig(t);
+  const bin = r.at('bin');
+  await fs.mkdir(bin);
+  await fs.writeFile(path.join(bin, 'find'), '#!/bin/sh\nprintf partial\nkill -9 $$\n', { mode: 0o755 });
+  r.transport.channelPlan = () => ({
+    file: '/bin/sh', args: [], env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+  });
+  const p = pool(t, r, { maxPerTarget: 1 });
+  await warm(p);
+  const res = await p.tryRun({
+    ...REQ, retireOnFailure: true, script: readDirsArgv('L/usr').map(shellQuote).join(' '),
+  });
+  assert.equal(res.code, 0);
+  assert.ok(res.stdout.includes('#s137'), JSON.stringify(res.stdout.toString()));
+  assert.equal((await p.tryRun({ ...REQ, script: 'printf clean' })).stdout.toString(), 'clean');
+  assert.equal(p.stats().channels, 1, 'the channel was kept');
+});
+
+// PINS that an ordinary failure (an `ENOENT`, say) on an unflagged op costs no
+// reopen.
+test('an unflagged op that exits non-zero keeps its channel', async (t) => {
+  const r = await rig(t);
+  const p = pool(t, r, { maxPerTarget: 1 });
+  await warm(p);
+  assert.equal((await p.tryRun({ ...REQ, script: 'exit 1' })).code, 1);
+  assert.equal((await p.tryRun({ ...REQ, script: ':' })).code, 0);
+  assert.equal(p.stats().channels, 1);
 });

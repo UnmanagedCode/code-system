@@ -36,11 +36,36 @@ const OCTAL4 = (v) => /^[0-7]{4}$/.test(v);
 // interpret. Comparing it to a real tab would de-admit every lstat and readDir.
 const FIND_FIELDS = '%y\\t%m\\t%s\\t%T@\\t%l';
 
+// `readDirs`: cc's `READ_DIRS_FIELDS` and `READ_DIRS_SCRIPT`
+// (providerSystem.ts). The format is two-character escapes, as in `FIND_FIELDS`.
+// Every `find` that writes to fd 3 runs inside `$(…)` with that substitution as
+// its stderr, so the script cannot pass it while the `find` lives — which is why
+// this script exiting 0 proves nothing is left writing (see `retireOnFailure`).
+const READ_DIRS_FIELDS = '%y\\t%m\\t%s\\t%T@\\0%l\\0%f\\0';
+const READ_DIRS_SCRIPT = [
+  'F=$1; M=$2; shift 2; exec 3>&1',
+  'for a do',
+  '  p=${a#?}',
+  "  printf '#r\\0'",
+  '  e=$(find "$p" -maxdepth 0 -printf "$F" 2>&1 >&3); r=$?',
+  "  printf '#s%s\\0%s\\0' \"$r\" \"$e\"",
+  '  case $a in L*) ;; *) continue ;; esac',
+  '  [ "$r" = 0 ] && [ -d "$p" ] && [ ! -L "$p" ] || continue',
+  '  n=$(find "$p/." -mindepth 1 -maxdepth 1 -printf . 2>/dev/null | wc -c)',
+  "  if [ \"$n\" -gt \"$M\" ]; then printf '#o\\0'; continue; fi",
+  '  e=$(find "$p/." -mindepth 1 -maxdepth 1 -printf "$F" 2>&1 >&3); r=$?',
+  "  printf '#l%s\\0%s\\0' \"$r\" \"$e\"",
+  'done',
+].join('\n');
+
+// One `readDirs` request: `L` (list) or `S` (stat only), then an absolute path.
+const DIR_REQUEST = (v) => /^[LS]\/[^\0]*$/.test(v);
+
 /**
  * THE VECTOR TABLE. One row per cc derivation, each a positional matcher: a
  * string element must be equal byte-for-byte, a function element is a free
- * operand. Nothing is optional and nothing is variadic — a row matches only a
- * frame of exactly its length.
+ * operand. Nothing is optional: a row matches only a frame of exactly its
+ * length, or, with `rest`, that fixed head followed by one or more operands.
  */
 const ROWS = [
   { op: 'stat', argv: [...DERIVATION_PREFIX, 'stat', '-L', '-c', '%f %s %.3Y', '--', ANY] },
@@ -59,26 +84,46 @@ const ROWS = [
   // resolves to the shell's BUILTIN `true`, so unlike the per-op spawn path it
   // cannot report a missing binary at all.
   { op: 'probe', argv: ['true'] },
+  // THE ONE VARIADIC ROW: a fixed head, then one or more operands. `maxCount`
+  // bounds how long one op holds a channel; `maxBytes` keeps the composed script
+  // under the kernel's 131072-byte limit on a single argument, since quoting
+  // turns one `'` into four bytes. `retireOnFailure`: the script forks as it
+  // goes, so a killed run can leave a `find` writing into the channel.
+  {
+    op: 'readDirs',
+    argv: [...DERIVATION_PREFIX, 'sh', '-c', READ_DIRS_SCRIPT, 'sh', READ_DIRS_FIELDS, '1000'],
+    rest: { each: DIR_REQUEST, maxCount: 64, maxBytes: 16 * 1024 },
+    retireOnFailure: true,
+  },
 ];
 
 // REFUSED BY NAME, and listed rather than merely absent so the refusal is a
-// decision a reader can find. `removeTree` is the one derivation whose runtime
-// scales with its target instead of being a single bounded syscall-shaped
-// command, and cc fences no derivation with `maxBufferBytes` or a `timeoutMs` —
-// so "short and bounded" has to be enforced here, never assumed.
+// decision a reader can find. `removeTree` recurses, so its runtime is unbounded
+// by anything in the frame, and cc fences it with neither `maxBufferBytes` nor a
+// `timeoutMs` — so "short and bounded" has to be enforced here, never assumed.
 const EXCLUDED = [
   { op: 'removeTree', argv: [...DERIVATION_PREFIX, 'rm', '-rf', '--', ANY] },
 ];
 
-function matches(spec, argv) {
-  if (!Array.isArray(argv) || argv.length !== spec.length) return false;
-  for (let i = 0; i < spec.length; i++) {
-    const want = spec[i];
+// A row's `argv` matched element for element; with `rest`, one or more trailing
+// operands each passing `rest.each`. The bounds are `withinBounds`'s question.
+function matches({ argv: spec, rest }, argv) {
+  if (!Array.isArray(argv)) return false;
+  if (rest ? argv.length <= spec.length : argv.length !== spec.length) return false;
+  for (let i = 0; i < argv.length; i++) {
+    const want = i < spec.length ? spec[i] : rest.each;
     const got = argv[i];
     if (typeof got !== 'string') return false;
     if (typeof want === 'string' ? got !== want : !want(got)) return false;
   }
   return true;
+}
+
+function withinBounds({ argv: spec, rest }, argv) {
+  if (!rest) return true;
+  const operands = argv.slice(spec.length);
+  return operands.length <= rest.maxCount
+    && operands.reduce((n, v) => n + Buffer.byteLength(v), 0) <= rest.maxBytes;
 }
 
 /**
@@ -123,21 +168,23 @@ function derivationShaped(argv) {
  * @param {{all?:boolean}} [opts] `all: true` answers the LIST of row names that
  *   matched, so a test can prove no row shadows another. Never used in
  *   production.
- * @returns {{ok:true, op:string, argv:string[]}
- *          |{ok:false, reason:'envelope'|'excluded'|'no-row', drift:boolean}}
+ * @returns {{ok:true, op:string, argv:string[], retireOnFailure?:true}
+ *          |{ok:false, reason:'envelope'|'excluded'|'oversize'|'no-row', drift:boolean}}
  */
 export function admits(f, { all = false } = {}) {
   if (all) {
     if (!envelopeOk(f)) return [];
-    return ROWS.filter(r => matches(r.argv, f.argv)).map(r => r.op);
+    return ROWS.filter(r => matches(r, f.argv)).map(r => r.op);
   }
   if (!envelopeOk(f)) return { ok: false, reason: 'envelope', drift: false };
   const argv = f.argv;
   for (const row of ROWS) {
-    if (matches(row.argv, argv)) return { ok: true, op: row.op, argv };
+    if (!matches(row, argv)) continue;
+    if (!withinBounds(row, argv)) return { ok: false, reason: 'oversize', drift: false };
+    return { ok: true, op: row.op, argv, ...(row.retireOnFailure ? { retireOnFailure: true } : {}) };
   }
   for (const row of EXCLUDED) {
-    if (matches(row.argv, argv)) return { ok: false, reason: 'excluded', drift: false };
+    if (matches(row, argv)) return { ok: false, reason: 'excluded', drift: false };
   }
   return { ok: false, reason: 'no-row', drift: derivationShaped(argv) };
 }
