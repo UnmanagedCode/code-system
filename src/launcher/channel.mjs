@@ -38,8 +38,9 @@ export const CHANNEL_ENV = 'CODE_SYSTEM_CHANNEL';
 // progress the whole time. A total-elapsed deadline would have to clear the
 // worst pathological `readDir`; an idle one needs no such margin.
 //
-// PROGRESS IS NOT THE SAME AS OUTPUT, and there is exactly one op where they
-// come apart. Most admitted ops are either fast and silent (`mkdir`, `chmod`,
+// PROGRESS IS NOT THE SAME AS OUTPUT. They come apart for `readDirs` while it
+// counts one directory's entries, a silence bounded by that directory, and for
+// `writeFile` for as long as its transfer takes. Most admitted ops are either fast and silent (`mkdir`, `chmod`,
 // `rm -d`, `unlink`, `ln`) or slow and progressively NOISY (`find` over a very
 // large directory, a large `readFile`'s base64). A `writeFile` is neither:
 // between the ready marker and the sentinel it emits ZERO bytes on either

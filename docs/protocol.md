@@ -556,7 +556,11 @@ refusal `buildWriteScript` can produce happens before or inside `base64 -d`, and
 stdin, where the shell reads it as script text. So **a channel whose payload op
 exits non-zero is retired** rather than returned to the pool. A successful
 payload op provably drained, so exit 0 is the whole condition; no byte threshold
-is involved. `docs/architecture.md` → "The held-open channel" has the reasoning.
+is involved.
+
+**A `readDirs` that exits non-zero retires its channel too**: a `find` it forked
+may still be writing into the shell's output, and only exit 0 proves none is.
+`docs/architecture.md` → "The held-open channel" has both reasonings.
 
 #### Which frames ride it
 
@@ -585,14 +589,15 @@ derivation; only the marked operands are free):
 | `unlink` | `env LC_ALL=C unlink -- <p>` | `<p>` |
 | `removeEntry` | `env LC_ALL=C rm -d -- <p>` | `<p>` |
 | `symlink` | `env LC_ALL=C ln -sfnT -- <target> <p>` | `<target>`, `<p>` |
+| `readDirs` | `env LC_ALL=C sh -c <READ_DIRS_SCRIPT> sh '%y\t%m\t%s\t%T@\0%l\0%f\0' 1000 <request>…` | one or more `<request>`: `L<abs path>` or `S<abs path>`. Over the operand-count or byte bound in `admission.mjs` the frame takes its own exec, with no drift line |
 | liveness probe | `true` (no prefix, no operands) | — |
 | `removeTree` | `env LC_ALL=C rm -rf -- <p>` | **REFUSED — excluded by name** |
 
 The `-printf` formats are **two-character escape sequences** (`find` interprets
-them), compared byte-for-byte. `removeTree` is excluded because no derivation is
-output- or time-fenced — cc's `#derive` passes no `maxBufferBytes` and no
-`timeoutMs` — and `rm -rf` is the one row whose runtime scales with its target
-rather than being a single bounded syscall-shaped command.
+them), compared byte-for-byte, as is the `readDirs` script. `removeTree` is
+excluded because `rm -rf` recurses, so nothing in the frame bounds its runtime,
+and cc fences it with neither `maxBufferBytes` nor `timeoutMs`. `readDirs` output
+is fenced by cc (`maxBufferBytes`): past it cc sends `signal`.
 
 `readFile` and `writeFile` ride the channel too, admitted by **provenance**: they
 reach it through `makeRunner`, whose only callers are `fileops.mjs` and the
