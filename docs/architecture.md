@@ -1284,7 +1284,8 @@ admitted, or excluded by name. It also reds when:
   that builds one, undriven;
 - the parameters of a deriving function, or of a driven member, differ from
   `REVIEWED_INPUTS`, or the members of a named input type from
-  `REVIEWED_TYPES` (a new input can reshape an argv with no branch);
+  `REVIEWED_TYPES` (a new input can reshape an argv with no branch), or those
+  parameters name a type `REVIEWED_TYPES` does not list;
 - `#derive` or `#deriveOk` is used other than by calling it, or a command is sent
   around `#derive`.
 
@@ -1298,7 +1299,8 @@ public `exec`, and not an argv shaped by the handle's own state.
 | else | skipped, and `tests/derivationsNotice.mjs` prints the reason as the last output of a green `npm test` |
 
 It needs no npm packages from the checkout, and a Node that strips types (22.18
-or later). It also runs first in all three conformance runners. It cannot fire
+or later). Its text checks parse cc's source with `vite`'s `parseSync`, from this
+repo's dev dependencies. It also runs first in all three conformance runners. It cannot fire
 when cc changes, only at this repo's next run.
 
 ### The channel census line

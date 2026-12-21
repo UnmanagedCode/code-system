@@ -9,7 +9,7 @@
 // (`??`, a spread, `?.`).
 //
 // It needs a code-conductor checkout (see `derivationsCheckout`), imports from it
-// only, and needs a Node that strips types. The ungated half runs anywhere.
+// only, and needs a Node that strips types. The ungated half needs no checkout.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -19,6 +19,7 @@ import { Session } from 'node:inspector/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parseSync } from 'vite';
 import { admits } from '../src/launcher/admission.mjs';
 import { DERIVATIONS_SKIP, PROVIDER_SYSTEM_REL, derivationsCheckout } from './ccCheckout.mjs';
 import { readDirsArgv } from './ccReadDirs.mjs';
@@ -88,18 +89,43 @@ const REVIEWED_INPUTS = {
   chmod: 'p: string, mode: number',
 };
 
+// `source` as the text checks read it: every comment blanked, newlines kept, so
+// offsets still match the file coverage was taken on. A real parser finds the
+// comments, so strings and regex literals are left alone.
+function uncommented(source) {
+  const { comments, errors } = parseSync('cc.ts', source);
+  assert.equal(errors.length, 0, `could not parse: ${errors[0]?.message}`);
+  let out = '';
+  let at = 0;
+  for (const { start, end } of comments) {
+    out += source.slice(at, start) + source.slice(start, end).replace(/[^\r\n]/g, ' ');
+    at = end;
+  }
+  return out + source.slice(at);
+}
+
+// Whitespace and trailing commas are formatting, not inputs.
+const tidy = (text) => text.replace(/\s+/g, ' ').replace(/,(?= ?(?:[)\]}]|$))/g, '').trim();
+
 // The named types in those parameters, whose fields are inputs too: the members
 // of each as reviewed, from cc's src/systems/system.ts.
 const REVIEWED_TYPES = { ReadDirsRequest: 'path: string; statOnly?: boolean;' };
 
-function typeFailures(source, reviewed) {
-  return Object.entries(reviewed).flatMap(([name, members]) => {
-    const body = new RegExp(`interface ${name} \\{([^}]*)\\}`).exec(source)?.[1];
-    const found = body?.replace(/\/\/.*$/gm, '').replace(/\s+/g, ' ').trim();
+function typeFailures(declarations, inputs, reviewed) {
+  // A named type that is not listed could grow fields unseen.
+  const used = [...Object.values(inputs), ...Object.values(reviewed)]
+    .flatMap(text => text.replace(/'[^']*'|"[^"]*"/g, '').match(/\b[A-Z]\w*\b/g) ?? []);
+  const unlisted = [...new Set(used)].filter(n => !Object.hasOwn(reviewed, n) && !(n in globalThis))
+    .map(name => `the type ${name} is used by a deriving function's inputs and is not listed: add its members`
+      + ' to REVIEWED_TYPES in tests/cc-derivations.test.mjs.');
+  const changed = Object.entries(reviewed).flatMap(([name, members]) => {
+    const body = new RegExp(`(?:interface ${name}|type ${name} =) \\{([^}]*)\\}`).exec(declarations)?.[1];
+    const found = body === undefined ? undefined : tidy(body);
     return found === members ? [] : [`the members of ${name} changed: reviewed ${JSON.stringify(members)}, cc has`
       + ` ${JSON.stringify(found)}. Drive the new field in DRIVE, admit or exclude what it sends, then update`
       + ' REVIEWED_TYPES in tests/cc-derivations.test.mjs.'];
   });
+  return [...unlisted, ...changed];
 }
 
 // The text between the parentheses of the function starting at `start`.
@@ -108,7 +134,7 @@ function parameters(source, start) {
   let depth = 0;
   for (let i = open; i < source.length; i++) {
     if (source[i] === '(') depth++;
-    else if (source[i] === ')' && --depth === 0) return source.slice(open + 1, i).replace(/\s+/g, ' ').trim();
+    else if (source[i] === ')' && --depth === 0) return tidy(source.slice(open + 1, i));
   }
   return null;
 }
@@ -150,6 +176,20 @@ function sourceFailures(source, functions, reviewed) {
     failures.push(`\`${name}\` sends a command without going through \`#derive\`: teach this test to see it`);
   }
   return failures;
+}
+
+// Every check over cc's text, on one uncommented reading of it. `system` is
+// cc's src/systems/system.ts.
+function readChecks({ source, system, functions, inputs, types }) {
+  const code = uncommented(source);
+  const declarations = `${uncommented(system)}\n${code}`;
+  return {
+    ...undriven(code, functions),
+    failures: [
+      ...sourceFailures(code, functions, inputs),
+      ...typeFailures(declarations, derivingInputs(code, functions), types),
+    ],
+  };
 }
 
 function loadFailure(checkout, e) {
@@ -246,16 +286,17 @@ test('every derived command cc sends is admitted or excluded by name, and none g
     const { result } = await inspector.post('Profiler.takePreciseCoverage');
     const functions = result.find(s => s.url === url)?.functions;
     assert.ok(functions, `no coverage was taken for ${url}`);
-    const source = await fs.readFile(file, 'utf8');
-    const { sites, misses } = undriven(source, functions);
+    const { sites, misses, failures } = readChecks({
+      source: await fs.readFile(file, 'utf8'),
+      system: await fs.readFile(path.join(checkout, 'src', 'systems', 'system.ts'), 'utf8'),
+      functions,
+      inputs: REVIEWED_INPUTS,
+      types: REVIEWED_TYPES,
+    });
     // Neither check may pass vacuously after a refactor of cc's.
     assert.ok(sites > 0, 'no `this.#derive(` call site was found in cc\'s ProviderSystem');
     assert.ok(functions.some(f => f.ranges[0].count === 0),
       'coverage reports no uncalled function at all, so it cannot show what went undriven');
-    const failures = [
-      ...sourceFailures(source, functions, REVIEWED_INPUTS),
-      ...typeFailures(await fs.readFile(path.join(checkout, 'src', 'systems', 'system.ts'), 'utf8'), REVIEWED_TYPES),
-    ];
     assert.equal(failures.length, 0, failures.join('\n'));
     assert.equal(misses.length, 0, misses.map(m => 'cc\'s ProviderSystem has a derived command this test'
       + ` does not drive: ${m}. Add a call to DRIVE in tests/cc-derivations.test.mjs, then admit or`
@@ -319,35 +360,76 @@ const covered = (source, functionName, text) => ({
   ranges: [{ startOffset: source.indexOf(text), endOffset: source.indexOf(text) + text.length, count: 1 }],
 });
 
-// PINS what the source checks catch: a new input, `#derive` used as a value, and
-// an `#exec` site the pattern no longer finds.
-test('the source checks red on a new input, an indirect `#derive`, and a reformatted send', () => {
-  const derive = 'async #derive(argv) { return this.#exec({ argv }); }';
-  const check = (mkdir, send = derive) => {
-    const source = `class P { ${send} ${mkdir} }`;
-    return sourceFailures(source, [covered(source, '#derive', send), covered(source, 'mkdir', mkdir)],
-      { '#derive': 'argv', mkdir: 'p, { recursive = false } = {}' });
-  };
-  const good = 'async mkdir(p,\n    { recursive = false } = {}) { this.#derive([p]); }';
-  assert.deepEqual(check(good), []);
-  const wider = check('async mkdir(p, { recursive = false, extra } = {}) { this.#derive([p, ...(extra ?? [])]); }');
-  assert.equal(wider.length, 1);
-  assert.match(wider[0], /ProviderSystem\.mkdir .*REVIEWED_INPUTS/);
+const DERIVE = 'async #derive(argv) { return this.#exec({ argv }); }';
+const MKDIR = 'async mkdir(p,\n    { recursive = false } = {}) { this.#derive([p]); }';
+const MADE_UP_INPUTS = { '#derive': 'argv', mkdir: 'p, { recursive = false } = {}' };
+
+// The failures for a made-up `ProviderSystem` of `#derive`, `mkdir` and `peek`.
+function madeUp({ derive = DERIVE, mkdir = MKDIR, peek = 'async peek() {}', system = '', types = {} } = {}) {
+  const source = `class P { ${derive}\n ${mkdir}\n ${peek} }`;
+  const functions = [['#derive', derive], ['mkdir', mkdir], ['peek', peek]]
+    .map(([name, text]) => covered(source, name, text));
+  return readChecks({ source, system, functions, inputs: MADE_UP_INPUTS, types }).failures;
+}
+
+// The one failure a made-up edit must produce.
+function oneFailure(edit) {
+  const failures = madeUp(edit);
+  assert.equal(failures.length, 1, JSON.stringify(failures));
+  return failures[0];
+}
+
+// PINS what the source checks catch: a new input, `#derive` used as a value, an
+// `#exec` site the pattern no longer finds, and a second sender.
+test('the source checks red on a new input, an indirect `#derive`, and a send they do not know', () => {
+  assert.deepEqual(madeUp(), []);
+  assert.match(oneFailure({ mkdir: 'async mkdir(p, { recursive = false, extra } = {}) { this.#derive([p, ...(extra ?? [])]); }' }),
+    /ProviderSystem\.mkdir .*REVIEWED_INPUTS/);
   for (const use of ['this.#derive.bind(this)', 'run(this.#derive)', 'self.#derive(p)']) {
-    const got = check(`async mkdir(p, { recursive = false } = {}) { this.#derive([p]); ${use}; }`);
-    assert.equal(got.length, 1, use);
-    assert.match(got[0], /`mkdir` uses `#derive`/);
+    assert.match(oneFailure({ mkdir: `async mkdir(p, { recursive = false } = {}) { this.#derive([p]); ${use}; }` }),
+      /`mkdir` uses `#derive`/, use);
   }
-  const reformatted = check(good, 'async #derive(argv) { return this.#exec({\n argv }); }');
-  assert.equal(reformatted.length, 1);
-  assert.match(reformatted[0], /inside `#derive`/);
+  assert.match(oneFailure({ derive: 'async #derive(argv) { return this.#exec({\n argv }); }' }), /inside `#derive`/);
+  assert.match(oneFailure({ peek: 'async peek() { return this.#exec({ argv: [] }); }' }),
+    /`peek` sends a command without going through `#derive`/);
 });
 
-// PINS that a new field on a named input type reds, and a comment does not.
+// PINS that comments and formatting are not read as code.
+test('a comment or a trailing comma reds nothing', () => {
+  const harmless = {
+    'a comment naming a send': { peek: 'async peek() { /* this.#exec({ argv }) */ }' },
+    'a comment naming a derive call': { peek: 'async peek() {\n // this.#derive(x);\n }' },
+    'a comment naming another receiver': { peek: 'async peek() { // another.#derive\n }' },
+    'a comment in a parameter list': {
+      mkdir: 'async mkdir(p, // the path (absolute\n { recursive = false /* ) */ } = {}) { this.#derive([p]); }',
+    },
+    'trailing commas in a parameter list': {
+      mkdir: 'async mkdir(\n p,\n { recursive = false, } = {},\n) { this.#derive([p]); }',
+    },
+  };
+  for (const [what, edit] of Object.entries(harmless)) assert.deepEqual(madeUp(edit), [], what);
+  assert.deepEqual(madeUp({
+    system: 'export interface R {\n /* a } brace, and depth?: number */\n path: string; // why\n}',
+    types: { R: 'path: string;' },
+  }), []);
+});
+
+// PINS that a new field on a named input type reds.
 test('the type check reds on a new field of a named input type', () => {
-  const check = (body) => typeFailures(`export interface R {${body}}`, { R: 'path: string;' });
-  assert.deepEqual(check('\n  // why\n  path: string;\n'), []);
-  assert.match(check(' path: string; depth?: number; ')[0], /REVIEWED_TYPES/);
+  const failure = oneFailure({
+    system: 'export interface R { path: string; depth?: number; }', types: { R: 'path: string;' },
+  });
+  assert.match(failure, /members of R .*REVIEWED_TYPES/);
+});
+
+// PINS that an input's named type cannot go unreviewed, so extracting one does
+// not hide its later fields.
+test('the type check reds on a named type that is used and not listed', () => {
+  const mkdir = 'async mkdir(p, o: MkdirOptions = {}) { this.#derive([p]); }';
+  const source = `class P { ${mkdir} }`;
+  const failures = typeFailures('', derivingInputs(source, [covered(source, 'mkdir', mkdir)]), {});
+  assert.equal(failures.length, 1, JSON.stringify(failures));
+  assert.match(failures[0], /MkdirOptions .*not listed/);
 });
 
 // PINS that a Node unable to load cc's TypeScript is told which Node it needs.
