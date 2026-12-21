@@ -6,7 +6,7 @@
   "description": "code-conductor plugin: Docker and SSH System providers, run entirely from cc's host",
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test \"tests/*.test.mjs\" && npm run typecheck && npm run test:web",
+    "test": "node --test \"tests/*.test.mjs\" && npm run typecheck && npm run test:web && node tests/derivationsNotice.mjs",
     "conformance": "node tests/conformance.mjs",
     "conformance:docker": "node tests/conformance-docker.mjs",
     "conformance:agent": "node tests/conformance-agent.mjs",

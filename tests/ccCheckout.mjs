@@ -1,5 +1,6 @@
-// THE `CC_CHECKOUT` PLUMBING, shared by both conformance runners. No tests of
-// its own.
+// WHERE A CODE-CONDUCTOR CHECKOUT COMES FROM: the `CC_CHECKOUT` plumbing the
+// conformance runners share, and the lookup of the derivation drift guard. No
+// tests of its own.
 //
 // Extracted from tests/conformance.mjs when tests/conformance-docker.mjs
 // arrived, so the two cannot disagree about what a checkout is, when the drift
@@ -60,21 +61,47 @@ export function checkoutOrSkip(script) {
   return checkout;
 }
 
+// The file tests/cc-derivations.test.mjs imports from a checkout.
+export const PROVIDER_SYSTEM_REL = path.join('src', 'systems', 'providerSystem.ts');
+
+export const DERIVATIONS_SKIP = 'NOT CHECKED: cc\'s derived commands were not compared with'
+  + ' src/launcher/admission.mjs, because no code-conductor checkout was found (CC_CHECKOUT is'
+  + ' unset and REPO_DIR is not one). A drift here is a silent slowdown on docker and agent remotes.'
+  + ' To check: CC_CHECKOUT=/path/to/code-conductor node --test tests/cc-derivations.test.mjs';
+
 /**
- * THE DRIFT CHECK RUNS FIRST, and aborts the battery. It is the one test that
- * needs a checkout, these are the commands that already demand one, and running
- * it here is what stops it skipping silently for the rest of its life.
+ * The checkout the derivation drift guard reads: `CC_CHECKOUT`, else `REPO_DIR`
+ * (cc's container sets it to its live checkout) if it is one. A live checkout is
+ * fine HERE because the guard only imports from it; nothing runs inside it.
+ * A `CC_CHECKOUT` that is not a checkout is an operator error and throws.
+ * @returns {{checkout:string}|{skip:string}}
+ */
+export function derivationsCheckout(env = process.env) {
+  const has = (dir) => existsSync(path.join(dir, PROVIDER_SYSTEM_REL));
+  const named = env.CC_CHECKOUT?.trim();
+  if (named) {
+    if (!has(named)) throw new Error(`CC_CHECKOUT=${named} has no ${PROVIDER_SYSTEM_REL}`);
+    return { checkout: path.resolve(named) };
+  }
+  const repo = env.REPO_DIR?.trim();
+  return repo && has(repo) ? { checkout: path.resolve(repo) } : { skip: DERIVATIONS_SKIP };
+}
+
+/**
+ * THE DRIFT CHECKS RUN FIRST, and abort the battery: these are the commands
+ * that always have a checkout.
  *
  * Exits the process on drift; returns on agreement.
  */
 export function assertNoDrift(script, checkout) {
   const drift = spawnSync(
     process.execPath,
-    ['--test', path.join(HERE, 'protocol-constants.test.mjs')],
+    ['--test', path.join(HERE, 'protocol-constants.test.mjs'), path.join(HERE, 'cc-derivations.test.mjs')],
     { cwd: REPO_ROOT, env: { ...process.env, CC_CHECKOUT: checkout }, stdio: 'inherit' },
   );
   if (drift.status !== 0) {
-    console.error(`\n${script}: ABORTED — our protocol constants have drifted from cc's at this checkout`);
+    console.error(`\n${script}: ABORTED — our protocol constants or admission table have drifted`
+      + ' from cc\'s at this checkout (see the failure above)');
     process.exit(drift.status ?? 1);
   }
 }
