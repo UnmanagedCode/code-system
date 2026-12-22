@@ -1,6 +1,6 @@
 // PINS that a read which failed or was cut short is refused, never answered: the
-// bytes themselves prove that the whole range arrived. Real shells on a temp
-// dir, with failures injected by `PATH` shims and by cutting the output.
+// host checks the marks and the byte count of the payload. Real shells on a temp
+// dir, with failures injected by `PATH` shims and by rewriting the output.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -220,19 +220,38 @@ for (const [what, data, length, rewrite] of FOREIGN) {
   });
 }
 
+// ── canned payloads ──────────────────────────────────────────────────
+
+/** A far side answering a 10-byte request with `decodedOf(nonce)`, encoded. */
+const canned = (decodedOf) => async ({ script }) => {
+  const payload = Buffer.from(decodedOf(/CCDONE-([0-9a-f]+)/.exec(script)[1])).toString('base64');
+  return { code: 0, stdout: Buffer.from(`CCSTAT 81a4 3 10\n${payload}\n`), stderr: '' };
+};
+const TEN = { path: '/x', length: 10 };
+
 // INVARIANT: only marks carrying this call's nonce prove anything.
 test('a payload is accepted only with marks carrying the nonce of the call', async () => {
-  const canned = (markOf) => async ({ script }) => {
-    const mark = markOf(/CCDONE-([0-9a-f]+)/.exec(script)[1]);
-    const payload = Buffer.from(`${mark}abc${mark}`).toString('base64');
-    return { code: 0, stdout: Buffer.from(`CCSTAT 81a4 3 10\n${payload}\n`), stderr: '' };
-  };
-  const req = { path: '/x', length: 10 };
-  const res = await readFileOp(canned((nonce) => `CCDONE-${nonce}`), req);
+  const marked = (markOf) => canned((nonce) => `${markOf(nonce)}abc${markOf(nonce)}`);
+  const res = await readFileOp(marked((nonce) => `CCDONE-${nonce}`), TEN);
   assert.equal(res.data.toString(), 'abc', 'the control: the right marks are accepted');
   for (const markOf of [() => 'CCDONE', () => 'CCDONE-', () => 'CCDONE-000000000000']) {
-    await refusal(canned(markOf), req);
+    await refusal(marked(markOf), TEN);
   }
+});
+
+// INVARIANT: an answer never holds more than the requested range, even between
+// valid marks.
+test('more than the requested bytes between valid marks are refused', async () => {
+  await refusal(canned((n) => `CCDONE-${n}${'x'.repeat(11)}CCDONE-${n}`), TEN);
+});
+
+// INVARIANT: without a closing mark the count must match exactly.
+test('without a closing mark only the exact count is accepted', async () => {
+  const unclosed = (length) => canned((n) => `CCDONE-${n}${'x'.repeat(length)}`);
+  const exact = TEN.length + MARK_LENGTH;
+  const res = await readFileOp(unclosed(exact), TEN);
+  assert.equal(res.data.toString(), 'x'.repeat(10), 'the control: the exact count is accepted');
+  await refusal(unclosed(exact + 1), TEN);
 });
 
 // INVARIANT: a `length` next to the file's size, in either direction and across

@@ -980,7 +980,7 @@ script's own, and the reads parse the first line.
    `{ printf <mark>; tail -c +<off+1> && printf <mark>; } | head -c <want + 2 × mark length> | base64`,
    where `<mark>` is `CCDONE-<nonce>`
 
-**A read succeeds only when the payload proves that the range arrived**, whatever
+**A read succeeds only when the payload passes the check below**, whatever
 the exit status says (some ssh servers report 0 for a script killed by SIGKILL).
 The mark sits in the byte stream ahead of `base64`, before the file's bytes and
 again behind them. The nonce is per call, so file content cannot forge it. The
@@ -989,22 +989,24 @@ decoded payload must start with the mark; the **body** is what follows.
 | Body | Meaning | Answer |
 |---|---|---|
 | holds the mark, at its very end, with at most `want` bytes before it | `tail` reached the end of the file without an error | the bytes before the mark |
-| holds no mark, and is exactly `want` + mark length long | `head` filled its limit | the first `want` bytes |
+| holds no mark, and is exactly `want` + mark length long | only the count is proven (`head` filling its limit gives this) | the first `want` bytes |
 | anything else, or no opening mark | `tail` failed, something was killed or cut, or something else wrote to stdout | **refused** |
 
 A non-zero exit status refuses the read even when the payload passes. A read is
 also refused when the file becomes unreadable within the mark's length past the
 requested range.
 
-**What this does not prove** is that nothing else wrote into the payload:
+**What this does not prove** is that nothing else wrote into the payload.
+**Without a closing mark only the count is proven:**
 
 | Accepted although wrong | Needs |
 |---|---|
 | foreign bytes inside a short answer | a write by another process partway through a payload, leaving both marks intact and at most `want` bytes between them |
-| a body with no closing mark whose content is not the file's | losses and foreign writes that leave exactly `want` + mark length bytes, since only the count is checked there |
+| a body with no closing mark whose content is not the file's | whatever leaves exactly `want` + mark length bytes. One foreign write can be enough: a single character inside the text of a complete payload regroups everything behind it, closing mark included, and the count can still match |
 
-Foreign output that the base64 decoder drops (characters outside its alphabet,
-or anything behind its padding) changes no byte of the answer.
+Foreign output that the base64 decoder drops (characters outside both the
+standard and the URL-safe alphabet, `-` and `_` being data, or anything behind
+its padding) changes no byte of the answer.
 
 | Short read that succeeds | Answer |
 |---|---|

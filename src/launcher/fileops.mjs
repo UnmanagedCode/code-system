@@ -81,7 +81,7 @@ function refuseLine(nonce, code, fmt, arg) {
 // it for one killed by SIGKILL. A write prints the mark as its last line. A read
 // puts it in the payload's byte stream, ahead of the encoder, before the file's
 // bytes and again behind them: the second arrives only if `tail` and every later
-// stage succeeded, and the first shows that nothing was written ahead of them.
+// stage succeeded, and the first shows that nothing decodable is ahead of them.
 const DONE_TAG = 'CCDONE';
 const doneMark = (nonce) => `${DONE_TAG}-${nonce}`;
 
@@ -288,10 +288,10 @@ function refuse(stderr, exitCode, nonce, fallbackMessage) {
   return new ProtocolError(code, detail, { exitCode, stderr: text });
 }
 
-// The file's bytes out of the encoded payload, or `null` when the whole range is
-// not proven to have arrived. Behind the opening mark there is either the closing
-// mark, last and after at most `want` bytes, or, where `head` cut the closing one
-// off, exactly `want` bytes and a mark's length. In that second case only the
+// The file's bytes out of the encoded payload, or `null` when it fails the check.
+// Behind the opening mark there is either the closing mark, last and after at
+// most `want` bytes, or no mark (`head` cuts the closing one off a full range)
+// and exactly `want` bytes and a mark's length. Without a closing mark only the
 // count is proven.
 function completePayload(encoded, want, nonce) {
   if (want === 0) return Buffer.alloc(0);
