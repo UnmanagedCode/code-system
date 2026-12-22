@@ -1031,7 +1031,12 @@ if no `loginShell` were stored:
 | nothing on stdout, and PowerShell's `ParserError` on stderr | `unsupported`, both say `POWERSHELL_TEXT`; no `loginShell` |
 | anything else | read as the probe's output |
 
-**A KNOWN LIMITATION, stated rather than claimed away.** The bound above is a
+Only the probe recognises PowerShell. An operation sent to it on an older verdict
+runs nothing and fails with PowerShell's own exit status and error text, as if
+they were the command's; no code or message of ours names PowerShell until the
+card has been reconnected.
+
+**A KNOWN LIMITATION, stated rather than claimed away.** The bound on forging a row is a
 bound on plausibility, not a proof, and there is one case where it is *not*
 implausible: a caller's own command that runs `ssh`, `scp` or git-over-ssh and
 whose **first** action fails — a submodule fetch, a jump host — prints these

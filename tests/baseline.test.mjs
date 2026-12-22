@@ -333,6 +333,25 @@ test('no Git Bash is one missing capability that names cmd.exe', async (t) => {
   assert.deepEqual(ran, []);
 });
 
+// Invariant: only cmd.exe's own answer earns a second round trip. Any other first
+// failure is a probe that could not run, though a second try would have answered.
+// And only a kind that can be Windows has a cmd.exe answer at all.
+test('a first probe that fails for any other reason is not asked again', async () => {
+  for (const [what, transport, reason] of [
+    ['no reason', { mayBeWindows: true }, undefined],
+    ['the starter\'s reason', { mayBeWindows: true }, 'no-git-bash'],
+    ['a kind that cannot be Windows', {}, 'cmd-shell'],
+  ]) {
+    let n = 0;
+    const run = async () => {
+      if (n++ === 0) throw Object.assign(new Error('x'), { reason });
+      return { code: 0, stdout: `${GNU_OUT}HOST\tMINGW64_NT-10.0-26200 3.6.10\n`, stderr: '' };
+    };
+    assert.equal(await probeBaseline(transport, SSH_REC, 'fp', { run }), null, what);
+    assert.equal(n, 1, what);
+  }
+});
+
 // What PowerShell 5.1 really printed for the guarded probe, cut in the middle.
 const POWERSHELL_ERR = [
   'At line:2 char:12', "+  '/bin/sh' '-c' '[ -n \"$1\" ] && cd -P -- \"$1\" 2>/dev/null || { printf ...", '+            ~~~~',
@@ -353,6 +372,17 @@ test('PowerShell as the login shell is named on the card', async () => {
   assert.match(b.missing[0].detail, /PowerShell.*not support/);
   const other = await probeBaseline({}, SSH_REC, 'fp', { run });
   assert.deepEqual(other.missing.map(m => m.capability), ['shell']);
+});
+
+// Invariant: anything on stdout came from a shell that ran the probe, so the word
+// on stderr alone does not make it PowerShell.
+test('a host that answers on stdout is not PowerShell, whatever its stderr says', async () => {
+  const of = (code, stdout) => probeBaseline({ mayBeWindows: true }, SSH_REC, 'fp', {
+    run: async () => ({ code, stdout, stderr: POWERSHELL_ERR }),
+  });
+  const served = await of(0, `${GNU_OUT}HOST\tLinux 6.1.0\n`);
+  assert.deepEqual([served.state, served.missing, served.loginShell], ['ok', [], 'posix']);
+  assert.ok((await of(1, 'x\n')).missing.every(m => m.capability !== 'default ssh shell'));
 });
 
 // Invariant: a probe that could not run at all on the second try stores nothing.

@@ -74,10 +74,11 @@ export function cmdReads(s) {
  * stdin passed through, and logs every argv. `windows: false` hands the string
  * over unchanged, as a Linux host's sshd does. `cmd: true` makes cmd.exe the login
  * shell: the starter line runs a real bash on stdin, with `home` as its HOME, or
- * reports none when `gitBash` is false. Killing it leaves the command running, as
+ * reports none when `gitBash` is false. `ownConnections: false` refuses every login
+ * outside the shared connection, so no held channel can open. Killing it leaves the command running, as
  * killing a real client does.
  */
-export async function stubWindowsSsh(t, { windows = true, cmd = false, gitBash = true } = {}) {
+export async function stubWindowsSsh(t, { windows = true, cmd = false, gitBash = true, ownConnections = true } = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-winssh-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const bin = path.join(dir, 'ssh');
@@ -87,7 +88,7 @@ export async function stubWindowsSsh(t, { windows = true, cmd = false, gitBash =
   await fs.mkdir(home);
   await fs.writeFile(bin, `#!${process.execPath}\n`
     + `import(${JSON.stringify(import.meta.url)}).then(m => m.sshMain(process.argv.slice(2),`
-    + ` ${JSON.stringify({ log, ranLog, windows, cmd, gitBash, home })}));\n`);
+    + ` ${JSON.stringify({ log, ranLog, windows, cmd, gitBash, ownConnections, home })}));\n`);
   await fs.chmod(bin, 0o755);
   return {
     cli: [bin],
@@ -107,8 +108,9 @@ export async function stubWindowsSsh(t, { windows = true, cmd = false, gitBash =
   };
 }
 
-export function sshMain(argv, { log, ranLog, windows, cmd, gitBash, home }) {
+export function sshMain(argv, { log, ranLog, windows, cmd, gitBash, ownConnections, home }) {
   appendFileSync(log, `${JSON.stringify(argv)}\n`);
+  if (!ownConnections && argv.includes('ControlPath=none')) { process.exitCode = 1; return; }
   if (cmd) { cmdMain(argv.at(-1), { ranLog, gitBash, home }); return; }
   const command = windows ? windowsParses(argv.at(-1)) : argv.at(-1);
   if (command === null) {

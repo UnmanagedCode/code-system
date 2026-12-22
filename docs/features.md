@@ -182,14 +182,17 @@ sshd needs no setting. Its default shell (registry
 | Git's `bin\bash.exe` | yes |
 | PowerShell | no. The card says that the default ssh shell is PowerShell and how to change it |
 
-- **Where Git Bash is looked for**, when the shell is `cmd.exe`, in this order:
-  `%LOCALAPPDATA%\Programs\Git`, `%ProgramFiles%\Git`, then beside the `git.exe`
-  on `PATH`. Git in any other folder is found once its `cmd` folder is on `PATH`.
+- **Where Git Bash is looked for**, when the shell is `cmd.exe`: `bin\bash.exe` in
+  `%LOCALAPPDATA%\Programs\Git`, then in `%ProgramFiles%\Git`, then in the folder
+  above the one that holds the `git.exe` on `PATH` (`D:\Git` for
+  `D:\Git\cmd\git.exe`). So Git in any other folder is found once its `cmd` folder
+  is on `PATH`.
   When there is none, the card says so and names these places.
 - **After changing the default shell, or installing or moving Git, Disconnect and
   Connect the card.** The shell is checked when a new connection is made. Until
-  then a command may be refused with a message that says to reconnect; it has not
-  run.
+  then a command may fail, having run nothing. After a change to `cmd.exe` the
+  message says to reconnect. After a change to PowerShell it is PowerShell's own
+  error text, and only the reconnected card names PowerShell.
 - **Going through `cmd.exe` costs next to nothing.** `/bin/true` over an open
   connection took as long as with Git Bash as the default shell: a median difference
   under 1 ms in 51 alternating runs, where single runs differ by about 20 ms. A

@@ -135,7 +135,8 @@ const wrongShell = (probe, detail) => ({
  *
  * IT ASKS AS IF NOTHING WERE STORED: what is stored is what it is there to correct.
  * A string sent that way runs nothing under cmd.exe, which says so (`CMD_SHELL`),
- * and only then is the probe sent the way cmd.exe needs.
+ * and only then is the probe sent the way cmd.exe needs. Only a kind that
+ * `mayBeWindows` is read so, as only such a kind has a `loginShell`.
  */
 export async function probeBaseline(transport, record, fingerprint, { run = null } = {}) {
   const runner = run ?? makeRunner(transport, record.config ?? {}, record.remoteId);
@@ -144,7 +145,7 @@ export async function probeBaseline(transport, record, fingerprint, { run = null
   let loginShell;
   try { res = await runner({ script: PROBE_SCRIPT }); }
   catch (e) {
-    if (e?.reason !== CMD_SHELL) return null;
+    if (!transport?.mayBeWindows || e?.reason !== CMD_SHELL) return null;
     loginShell = 'cmd';
     try { res = await runner({ script: PROBE_SCRIPT, loginShell }); }
     catch (again) {

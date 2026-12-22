@@ -622,16 +622,20 @@ test('a host with no Git Bash says what is missing, where it was looked for, and
   assert.deepEqual(await stub.ran(), []);
 });
 
-// PINS that the marker is read only where ours stands: at the start of stderr,
-// alone on stdout, at our exit code.
+// PINS that each marker is read only where ours stands: at the start of stderr,
+// with nothing on stdout, at our exit code.
 test('a command that prints a marker itself keeps its own result', () => {
   const tr = createSshTransport({ cli: ['ssh'] });
-  const marker = 'code-system: this login shell is cmd.exe\r\n';
-  assert.ok(tr.classifyFailure(CONFIG, { code: 125, stdout: '', stderr: marker }));
-  for (const res of [
-    { code: 1, stdout: '', stderr: marker }, { code: 125, stdout: 'x', stderr: marker },
-    { code: 125, stdout: '', stderr: `x\n${marker}` },
-  ]) assert.equal(tr.classifyFailure(CONFIG, res), null, JSON.stringify(res));
+  for (const [marker, reason] of [
+    ['code-system: this login shell is cmd.exe\r\n', 'cmd-shell'],
+    ['code-system: Git Bash was not found\r\n', 'no-git-bash'],
+  ]) {
+    assert.equal(tr.classifyFailure(CONFIG, { code: 125, stdout: '', stderr: marker })?.reason, reason);
+    for (const res of [
+      { code: 1, stdout: '', stderr: marker }, { code: 125, stdout: 'x', stderr: marker },
+      { code: 125, stdout: '', stderr: `x\n${marker}` },
+    ]) assert.equal(tr.classifyFailure(CONFIG, res), null, JSON.stringify(res));
+  }
 });
 
 test('a stored cmd still works when the host is back on Git Bash', async (t) => {

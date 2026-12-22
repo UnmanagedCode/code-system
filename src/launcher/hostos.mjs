@@ -60,8 +60,9 @@ export const LOGIN_SHELL_CAPABILITY = 'default ssh shell';
 // The words, once for the card and for every refused operation. NO ERRNO WORD in
 // any of them: cc reads one as the command's own failure
 // (.wiki/gotchas/refusal-message-errno-tokens.md).
-export const NO_GIT_BASH_TEXT = 'Git Bash was not found on this Windows host. Looked in'
-  + ' %LOCALAPPDATA%\\Programs\\Git, in %ProgramFiles%\\Git, and beside the git.exe on PATH.'
+export const NO_GIT_BASH_TEXT = 'Git Bash was not found on this Windows host. Looked for'
+  + ' bin\\bash.exe in %LOCALAPPDATA%\\Programs\\Git, in %ProgramFiles%\\Git, and in the folder above the one'
+  + ' that holds the git.exe on PATH.'
   + ' Install Git for Windows (https://gitforwindows.org), for all users or for this user, or, if it is in'
   + ' another folder, put its cmd folder on PATH. Then Disconnect and Connect this remote on its card.';
 
