@@ -6,10 +6,11 @@
 //
 // Git Bash's rule was measured by comparing the string sent with its own
 // `$BASH_EXECUTION_STRING`, cmd.exe's by what it ran. Both are in
-// .wiki/gotchas/ssh-controlmaster-transport.md, "Windows".
+// .wiki/gotchas/ssh-controlmaster-transport.md, "Windows". The console host's, which
+// stands in front of both under a terminal, was measured the same way.
 
 import { spawn } from 'node:child_process';
-import { appendFileSync, promises as fs } from 'node:fs';
+import { appendFileSync, promises as fs, readFileSync, readdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -51,6 +52,53 @@ export const CMD_STARTER_LINE = 'set "code_system" "x=" # & (for %I in ("%LOCALA
   + ' @if not "%~$PATH:I"=="" if exist "%~dp$PATH:I..\\bin\\bash.exe" ("%~dp$PATH:I..\\bin\\bash.exe" & exit))'
   + ' & echo code-system: Git Bash was not found>&2& exit 125';
 
+// WHAT A TERMINAL'S LINE MAY BE, spelled out for the same reason: the text the far bash
+// runs, and the line that has cmd.exe start one on it.
+const TERMINAL_READER = new RegExp('^g=\\$\\(stty -g\\); stty raw -echo; echo -ne \'\\\\033\\]0;[0-9a-f]+ COMMAND\\\\007\';'
+  + ' s=\\$\\(head -c [0-9]+ \\| base64 -d\\); stty \\$g; IFS=; set -f; eval \\$s$');
+export const cmdTerminalLine = (reader) => `eval$IFS$1 # "${reader}" & ( for %I in (`
+  + ' "%LOCALAPPDATA%\\ \\..\\Programs\\Git\\bin\\bash.exe" "%ProgramFiles%\\ \\..\\Git\\bin\\bash.exe" )'
+  + ` do @if exist %I ( %I -c "${reader}" & exit ) ) & ( for %I in ( git.exe ) do @if not "%~$PATH:I " == " "`
+  + ` if exist "%~dp$PATH:I..\\ \\..\\bin\\bash.exe" ( "%~dp$PATH:I..\\ \\..\\bin\\bash.exe" -c "${reader}" & exit ) )`
+  + ' & echo code-system: Git Bash was not found';
+
+/** The arguments a C program is started with for the command line `line`. */
+export function conhostArgs(line) {
+  const args = [];
+  let arg = null;
+  let quoted = false;
+  // A run of backslashes counts double in front of a quote, and an odd one escapes it.
+  for (const [piece, run, escaped] of line.matchAll(/(\\+)("?)|[^\\]/g)) {
+    if (run !== undefined) {
+      const inFront = escaped === '"';
+      arg = (arg ?? '') + '\\'.repeat(inFront ? Math.floor(run.length / 2) : run.length) + (inFront && run.length % 2 ? '"' : '');
+      if (inFront && run.length % 2 === 0) quoted = !quoted;
+    } else if (piece === '"') {
+      quoted = !quoted;
+      arg ??= '';
+    } else if (!quoted && (piece === ' ' || piece === '\t')) {
+      if (arg !== null) args.push(arg);
+      arg = null;
+    } else arg = (arg ?? '') + piece;
+  }
+  if (arg !== null) args.push(arg);
+  return args;
+}
+
+/**
+ * The line a login shell gets under a terminal, where a console host starts it: taken
+ * apart, and put together with quotes round an argument that holds a space or tab.
+ */
+export const conhostLine = (line) => conhostArgs(line).map(a => (/[ \t]/.test(a) ? `"${a}"` : a)).join(' ');
+
+/**
+ * What Git Bash is given after `-c` under a terminal: the script, `$0`, `$1` and so
+ * on. Its runtime expands an unquoted argument that holds one of these characters, so
+ * such an argument does not arrive as sent.
+ */
+export const gitBashTerminalArgs = (line) => conhostArgs(conhostLine(line))
+  .map(a => (/[ \t]/.test(a) ? a : a.replace(/[{}*?[]/g, '')));
+
 /** `line` cut as cmd.exe cuts it: at `&`, `|`, `<` and `>` outside double quotes. */
 export function cmdPieces(line) {
   return (line.match(/(?:"[^"]*"?|[^"&|<>])+/g) ?? []).filter(piece => piece.trim() !== '');
@@ -58,14 +106,17 @@ export function cmdPieces(line) {
 
 /**
  * What `cmd.exe /c` makes of the command string `s`, of which it reads the first
- * line only: `guard` or `starter` for the two lines above, else the pieces it
- * runs as commands of their own.
- * @returns {{guard?:true, starter?:true, ran:string[]}}
+ * line only: `guard` or `starter` for the two lines above, `terminal`, the text
+ * a bash is started on, for a terminal's, else the pieces it runs as commands of
+ * their own. Under a terminal `s` is what `conhostLine` leaves.
+ * @returns {{guard?:true, starter?:true, terminal?:string, ran:string[]}}
  */
 export function cmdReads(s) {
   const line = s.split('\n', 1)[0];
-  if (line === CMD_GUARD_LINE) return { guard: true, ran: [] };
+  if (line === CMD_GUARD_LINE || line === conhostLine(CMD_GUARD_LINE)) return { guard: true, ran: [] };
   if (line === CMD_STARTER_LINE) return { starter: true, ran: [] };
+  const reader = /^eval\$IFS\$1 # "([^"]*)"/.exec(line)?.[1];
+  if (reader && TERMINAL_READER.test(reader) && line === cmdTerminalLine(reader)) return { terminal: reader, ran: [] };
   return { ran: cmdPieces(line) };
 }
 
@@ -77,8 +128,14 @@ export function cmdReads(s) {
  * reports none when `gitBash` is false. `ownConnections: false` refuses every login
  * outside the shared connection, so no held channel can open. Killing it leaves the command running, as
  * killing a real client does.
+ *
+ * UNDER `-tt` a Windows host is one with a console: its title comes first, the login
+ * shell gets what `conhostLine` leaves, the far `tty` is a console's, the client stays
+ * until nothing of the session is left, and it always exits 0. `sessions` is a shared
+ * connection with no room for this one: `own-login` gets in on another, and `refused`
+ * does not. `shell` parses the string on a host with `windows: false`.
  */
-export async function stubWindowsSsh(t, { windows = true, cmd = false, gitBash = true, ownConnections = true } = {}) {
+export async function stubWindowsSsh(t, { windows = true, cmd = false, gitBash = true, ownConnections = true, sessions = null, shell = '/bin/bash' } = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-winssh-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const bin = path.join(dir, 'ssh');
@@ -86,9 +143,12 @@ export async function stubWindowsSsh(t, { windows = true, cmd = false, gitBash =
   const ranLog = path.join(dir, 'ran.ndjson');
   const home = path.join(dir, 'home');
   await fs.mkdir(home);
+  const farBin = path.join(dir, 'bin');
+  await fs.mkdir(farBin);
+  await fs.writeFile(path.join(farBin, 'tty'), '#!/bin/sh\necho /dev/cons0\n', { mode: 0o755 });
   await fs.writeFile(bin, `#!${process.execPath}\n`
     + `import(${JSON.stringify(import.meta.url)}).then(m => m.sshMain(process.argv.slice(2),`
-    + ` ${JSON.stringify({ log, ranLog, windows, cmd, gitBash, ownConnections, home })}));\n`);
+    + ` ${JSON.stringify({ log, ranLog, windows, cmd, gitBash, ownConnections, sessions, shell, home, farBin })}));\n`);
   await fs.chmod(bin, 0o755);
   return {
     cli: [bin],
@@ -100,17 +160,20 @@ export async function stubWindowsSsh(t, { windows = true, cmd = false, gitBash =
       const text = await fs.readFile(ranLog, 'utf8').catch(() => '');
       return text.split('\n').filter(Boolean).map(line => JSON.parse(line));
     },
-    /** The remote command strings ssh was given, in order. */
-    async commands() {
+    /** The arguments of every ssh, in order. */
+    async argvs() {
       const text = await fs.readFile(log, 'utf8').catch(() => '');
-      return text.split('\n').filter(Boolean).map(line => JSON.parse(line).at(-1));
+      return text.split('\n').filter(Boolean).map(line => JSON.parse(line));
     },
+    /** The remote command strings ssh was given, in order. */
+    async commands() { return (await this.argvs()).map(argv => argv.at(-1)); },
   };
 }
 
-export function sshMain(argv, { log, ranLog, windows, cmd, gitBash, ownConnections, home }) {
+export function sshMain(argv, { log, ranLog, windows, cmd, gitBash, ownConnections, sessions, shell, home, farBin }) {
   appendFileSync(log, `${JSON.stringify(argv)}\n`);
   if (!ownConnections && argv.includes('ControlPath=none')) { process.exitCode = 1; return; }
+  if (windows && argv.includes('-tt')) { consoleMain(argv.at(-1), { ranLog, cmd, gitBash, sessions, home, farBin }); return; }
   if (cmd) { cmdMain(argv.at(-1), { ranLog, gitBash, home }); return; }
   const command = windows ? windowsParses(argv.at(-1)) : argv.at(-1);
   if (command === null) {
@@ -118,7 +181,43 @@ export function sshMain(argv, { log, ranLog, windows, cmd, gitBash, ownConnectio
     process.exitCode = 1;
     return;
   }
-  follow(spawn('/bin/bash', ['-c', command], { stdio: 'inherit' }));
+  follow(spawn(shell, ['-c', command], { stdio: 'inherit' }));
+}
+
+function consoleMain(command, { ranLog, cmd, gitBash, sessions, home, farBin }) {
+  if (sessions) process.stdout.write('mux_client_request_session: session request failed: Session open refused by peer\r\n');
+  if (sessions === 'refused') {
+    process.stdout.write('me@box: Permission denied (publickey,password,keyboard-interactive).\r\n');
+    process.exitCode = 255;
+    return;
+  }
+  process.stdout.write('\x1b[2J\x1b[H\x1b]0;C:\\WINDOWS\\system32\\conhost.exe\x07');
+  const env = { ...process.env, HOME: home, SHELL: 'C:\\WINDOWS\\system32\\cmd.exe', PATH: `${farBin}:${process.env.PATH}` };
+  const start = (args) => {
+    const child = spawn('/bin/bash', ['-c', ...args], { stdio: 'inherit', env });
+    child.on('exit', () => {
+      const timer = setInterval(() => { if (!sessionHasOthers()) clearInterval(timer); }, 25);
+    });
+  };
+  if (!cmd) { start(gitBashTerminalArgs(command)); return; }
+  const { guard, terminal, ran } = cmdReads(conhostLine(command));
+  for (const piece of ran) appendFileSync(ranLog, `${JSON.stringify(piece)}\n`);
+  if (terminal) process.stdout.write("'eval$IFS$1' is not recognized as an internal or external command,\r\n");
+  if (terminal && gitBash) start([terminal]);
+  else {
+    process.stdout.write(`${guard ? 'code-system: this login shell is cmd.exe'
+      : terminal ? 'code-system: Git Bash was not found' : 'not recognized'}\r\n`);
+  }
+}
+
+// Whether a process of this one's session, itself aside, still runs.
+function sessionHasOthers() {
+  const session = (pid) => readFileSync(`/proc/${pid}/stat`, 'latin1').split(') ').at(-1).split(' ');
+  const own = session(process.pid)[3];
+  return readdirSync('/proc').some((pid) => {
+    if (!/^\d+$/.test(pid) || Number(pid) === process.pid) return false;
+    try { const f = session(pid); return f[3] === own && f[0] !== 'Z'; } catch { return false; }
+  });
 }
 
 function cmdMain(command, { ranLog, gitBash, home }) {

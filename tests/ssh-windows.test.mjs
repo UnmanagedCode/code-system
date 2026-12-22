@@ -14,15 +14,17 @@ import path from 'node:path';
 import { PROBE_SCRIPT } from '../src/baseline.mjs';
 import { shellQuote } from '../src/launcher/fileops.mjs';
 import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
-import { FS_ERROR_CODES } from '../src/launcher/protocol.mjs';
+import { FS_ERROR_CODES, PTY_INPUT_WINDOW_BYTES, PTY_WINDOW_BYTES } from '../src/launcher/protocol.mjs';
 import { probePtyHelper } from '../src/launcher/ptyhost.mjs';
 import { FIND_FUNCTION } from '../src/launcher/rootlisting.mjs';
 import { readDirsArgv } from './ccReadDirs.mjs';
 import { settle } from './dockerFixture.mjs';
+import { creditedOf, framesOf, until } from './ptyLiveRows.mjs';
 import { Launcher, record, safeKill, tempStore, writeRecord } from './helpers.mjs';
 import { HOSTILE, batches, randomWords, tracingWords } from './hostileWords.mjs';
 import {
-  CMD_GUARD_LINE, CMD_STARTER_LINE, WINDOWS_KEEPS, cmdPieces, cmdReads, stubWindowsSsh, windowsParses, windowsReceives,
+  CMD_GUARD_LINE, CMD_STARTER_LINE, WINDOWS_KEEPS, cmdPieces, cmdReads, cmdTerminalLine, conhostArgs, conhostLine,
+  gitBashTerminalArgs, stubWindowsSsh, windowsParses, windowsReceives,
 } from './windowsSsh.mjs';
 
 const CONFIG = { host: 'box', user: 'me' };
@@ -107,6 +109,15 @@ test('the cmd.exe stand-in cuts a line where cmd.exe does, and reads one line', 
   assert.deepEqual(cmdReads(`${CMD_GUARD_LINE}\n${"'x' & y"}`), { guard: true, ran: [] });
   assert.deepEqual(cmdReads(`${CMD_STARTER_LINE}\nx`), { starter: true, ran: [] });
   assert.ok(cmdReads(`${CMD_GUARD_LINE} `).ran.length > 0, 'nothing but the exact line passes');
+});
+
+// As measured with what cmd.exe was given and what a C program was started with.
+test('the console stand-in quotes an argument only when it holds a space, and all of it', () => {
+  assert.equal(conhostLine('echo [%CMDCMDLINE%] "a b" "d"'), 'echo [%CMDCMDLINE%] "a b" d');
+  assert.equal(conhostLine('("a b" c)'), '"(a b" c)');
+  assert.equal(conhostLine('"%ProgramFiles%\\Git\\bin\\bash.exe"'), '%ProgramFiles%\\Git\\bin\\bash.exe', 'the quotes are lost');
+  assert.deepEqual(conhostArgs('a\\b "c\\ d" "e\\\\" f\\"g'), ['a\\b', 'c\\ d', 'e\\', 'f"g']);
+  assert.deepEqual(gitBashTerminalArgs('a{b} "c {d}"'), ['ab', 'c {d}'], 'an unquoted argument is expanded');
 });
 
 // ── one spelling ─────────────────────────────────────────────────────
@@ -198,8 +209,7 @@ test('no text from a word is evaluated by the login shell', async (t) => {
   }
 });
 
-// Every command string this kind can send, for one stored fact. A `cmd` terminal is
-// refused, so it has none.
+// Every command string this kind can send, for one stored fact.
 async function everyString(t, loginShell, nasty) {
   const stub = await stubWindowsSsh(t, { windows: false });
   const tr = createSshTransport({ cli: stub.cli });
@@ -213,8 +223,7 @@ async function everyString(t, loginShell, nasty) {
     env: planOf({ env: { K: nasty }, loginShell }).args.at(-1),
     cwd: planOf({ cwd: `/${nasty}`, loginShell }).args.at(-1),
     channel: tr.channelPlan(CONFIG, { remoteId: 'r1', loginShell }).args.at(-1),
-    ...(loginShell === 'cmd' ? {}
-      : { terminal: tr.ptyPlan(CONFIG, { command: ['x', nasty], token: TOKEN, remoteId: 'r1', loginShell }).args.at(-1) }),
+    terminal: tr.ptyPlan(CONFIG, { command: ['x', nasty], token: TOKEN, nonce: TOKEN, remoteId: 'r1', loginShell }).args.at(-1),
     reap,
     sessionReap,
   };
@@ -230,9 +239,12 @@ test('cmd.exe never runs a piece of any builder\'s string, unless the host is kn
   for (const loginShell of ['git-bash', undefined, 'cmd']) {
     for (const words of hostile) {
       for (const [name, s] of Object.entries(await everyString(t, loginShell, words))) {
-        const read = cmdReads(s);
+        const terminal = name === 'terminal';
+        const read = cmdReads(terminal ? conhostLine(s) : s);
         assert.deepEqual(read.ran, [], `${loginShell} ${name}`);
-        assert.equal(loginShell === 'cmd' ? read.starter : read.guard, true, `${loginShell} ${name}`);
+        const as = terminal && loginShell ? 'terminal' : loginShell === 'cmd' ? 'starter' : 'guard';
+        assert.ok(read[as], `${loginShell} ${name}`);
+        if (as === 'terminal') assert.ok(!s.includes(words), 'nothing of the caller\'s is in it');
       }
     }
   }
@@ -548,28 +560,248 @@ const PYTHON = process.env.CODE_SYSTEM_PYTHON?.trim() || 'python3';
 const pty = await probePtyHelper({ python: PYTHON });
 const NO_PTY = pty.ok ? false : `the pty helper cannot run here (${pty.reason})`;
 
-test('a long terminal command is refused and ssh is never started, unless the host is known not to be Windows', { skip: NO_PTY }, async (t) => {
+const openTerminal = (l, id, remoteId, argv, { pty: over = {}, cwd = '/' } = {}) => l.send({
+  type: 'exec', id, remoteId, cwd, ...(argv ? { argv } : {}), pty: { cols: 80, rows: 24, term: 'xterm', ...over },
+});
+const typeInto = (l, id, text) => l.send({ type: 'input', id, dataB64: Buffer.from(text).toString('base64') });
+const started = (l, id) => l.waitFor(f => f.id === id && (f.type === 'ptyStarted' || f.type === 'error'), { timeoutMs: 15_000 });
+
+// PINS that a host with no stored fact, which may cut a command line, is never sent one
+// it could cut, and that a host known not to be Windows is sent any.
+test('a long terminal command is refused on a host not checked yet, and ssh is never started', { skip: NO_PTY }, async (t) => {
   const { l, stub } = await rig(t, { windows: false });
-  const open = (id) => l.send({
-    type: 'exec', id, remoteId: id, cwd: '/', argv: ['/bin/echo', 'x'.repeat(20_000)],
-    pty: { cols: 80, rows: 24, term: 'xterm' },
-  });
-  for (const id of ['yes', 'unset']) {
-    open(id);
-    assertRefused(await ended(l, id), [/terminal/]);
-  }
+  const argv = ['/bin/echo', 'x'.repeat(20_000)];
+  openTerminal(l, 'unset', 'unset', argv);
+  assertRefused(await ended(l, 'unset'), [/terminal/]);
   assert.deepEqual(await stub.commands(), []);
-  open('no');
+  openTerminal(l, 'no', 'no', argv);
   await ended(l, 'no');
   assert.ok((await stub.commands())[0].includes('x'.repeat(20_000)), 'the terminal was started');
 });
 
-// PINS that a terminal is refused in plain words where it can never start.
-test('a terminal on a cmd.exe host is refused by name and ssh is never started', { skip: NO_PTY }, async (t) => {
+// ── terminals on a Windows host ──────────────────────────────────────
+
+const WINDOWS = { cmd: { cmd: true }, 'git-bash': {} };
+const REMOTE = { cmd: 'cmd', 'git-bash': 'yes' };
+const ptyPlanOf = (over = {}) => createSshTransport({ cli: ['ssh'] })
+  .ptyPlan(CONFIG, { command: ['x'], token: TOKEN, nonce: 'ab12', remoteId: 'r1', loginShell: 'cmd', ...over });
+const starters = async (stub) => (await stub.commands()).filter(s => s.startsWith('eval$IFS$1 '));
+
+for (const [name, host] of Object.entries(WINDOWS)) {
+  const remoteId = REMOTE[name];
+
+  // PINS that nothing between cc and the program reads a word: argv, environment and
+  // cwd arrive as sent, and what is on ssh's own command line does not depend on them.
+  test(`hostile argv, environment and cwd reach a terminal's program exactly (${name})`, { skip: NO_PTY }, async (t) => {
+    const { l, stub, store } = await rig(t, host);
+    const cwd = path.join(await fs.realpath(store.dir), 'a\\\\b & %PATH% "it\'s" cr\r{x}');
+    await fs.mkdir(cwd);
+    for (const [i, words] of batches(HOSTILE, 12_000).entries()) {
+      const id = `t${i}`;
+      const names = words.map((_, k) => `V${k}`);
+      openTerminal(l, id, remoteId,
+        ['/bin/bash', '-c', 'stty -opost; printf "START"; { pwd -P; echo x; } | tr "\\n" "."; printf "%s\\0" "" "$@" "$CC_REMOTE" "$TERM"; for ((i=0;i<$0;i++)); do n=V$i; printf "%s\\0" "${!n}"; done', String(words.length), ...words],
+        { cwd, pty: { envOverlay: Object.fromEntries(words.map((w, k) => [names[k], w])) } });
+      const end = await ended(l, id);
+      assert.deepEqual([end.type, end.code], ['exit', 0], `${JSON.stringify(end)} ${l.stderr}`);
+      const [where, ...seen] = outOf(l, id).toString().split('START')[1].split('\0');
+      assert.equal(where, `${cwd}.x.`);
+      assert.deepEqual(seen.slice(0, -1), [...words, remoteId, 'xterm', ...words]);
+    }
+    const sent = await starters(stub);
+    assert.ok(sent.length > 1);
+    const fixed = sent.map(s => s.replace(/[0-9a-f]{24}/g, 'N').replace(/head -c \d+/g, 'head -c B'));
+    assert.equal(new Set(fixed).size, 1, 'two terminals differ in the nonce and the length only');
+    assert.deepEqual(await stub.ran(), []);
+  });
+
+  // PINS that the program's exit code is told though ssh always says 0.
+  test(`a terminal's exit code is the program's, though ssh exits 0 (${name})`, { skip: NO_PTY }, async (t) => {
+    const { l } = await rig(t, host);
+    for (const [script, code] of [['exit 0', 0], ['exit 3', 3], ['kill -TERM $$', 143]]) {
+      openTerminal(l, `c${code}`, remoteId, ['/bin/sh', '-c', `echo LAST; ${script}`]);
+      const end = await ended(l, `c${code}`);
+      assert.deepEqual([end.type, end.code, end.signal, end.timedOut], ['exit', code, null, false], JSON.stringify(end));
+      assert.match(outOf(l, `c${code}`).toString(), /LAST\r\n/);
+      assert.doesNotMatch(outOf(l, `c${code}`).toString(), /EXIT|STARTED|COMMAND|eval/, 'nothing of ours reaches the user');
+      assert.equal(framesOf(l, `c${code}`)[0].type, 'ptyStarted');
+    }
+  });
+
+  // PINS that a lost connection is never reported as a program that ended well.
+  test(`a client killed under a running terminal is a lost connection, never an exit (${name})`, { skip: NO_PTY }, async (t) => {
+    const { l, stub } = await rig(t, host);
+    openTerminal(l, 'k', remoteId, ['/bin/sh', '-c', 'echo READY; exec cat']);
+    await until(l, 'k', /READY/);
+    const [client] = holding('LogLevel=ERROR').filter(p => clientOf(stub, p));
+    safeKill(client, 'SIGKILL', { expect: 'LogLevel=ERROR' });
+    const end = await ended(l, 'k');
+    assert.deepEqual([end.type, end.code], ['error', 'ETRANSPORT'], JSON.stringify(end));
+    assert.equal(framesOf(l, 'k').some(f => f.type === 'exit'), false);
+  });
+
+  // PINS where a terminal ends: on the program's end, not on ssh's, which waits for a
+  // job the program left. And that ending it ends its own client and nothing shared.
+  test(`a terminal whose program leaves a job behind ends at once, and another one goes on (${name})`, { skip: NO_PTY }, async (t) => {
+    const { l, stub } = await rig(t, host);
+    const marker = `7${process.pid}${Date.now() % 1e6}`;
+    t.after(() => { for (const p of holding(marker)) safeKill(p, 'SIGKILL', { expect: marker }); });
+    openTerminal(l, 'b', remoteId, ['/bin/sh', '-c', 'echo READY; while read -r x; do echo "got:$x"; done']);
+    await until(l, 'b', /READY/);
+    openTerminal(l, 'a', remoteId, ['/bin/sh', '-c', `sleep ${marker} & exit 6`]);
+    const end = await l.waitFor(f => f.id === 'a' && (f.type === 'exit' || f.type === 'error'), { timeoutMs: 10_000 });
+    assert.deepEqual([end.type, end.code], ['exit', 6], JSON.stringify(end));
+    assert.ok(await settle(() => holding(marker).length === 0, 5_000), 'the job went with it');
+    assert.ok(await settle(() => holding('LogLevel=ERROR').filter(p => clientOf(stub, p)).length === 1, 5_000), 'and its client');
+    typeInto(l, 'b', 'still here\n');
+    await until(l, 'b', /got:still here/);
+    for (const argv of await stub.argvs()) assert.equal(argv.includes('-O'), false, 'nothing is asked of the shared connection');
+    l.send({ type: 'close', id: 'b' });
+  });
+
+  // PINS that ssh's own window change is the resize there: the tty is one that no other
+  // session can open. So there is nothing to wait for, and no input waits.
+  test(`a resize reaches the program with no second ssh command, and holds no input (${name})`, { skip: NO_PTY }, async (t) => {
+    const { l, stub } = await rig(t, host);
+    openTerminal(l, 'r', remoteId, ['/bin/sh', '-c', 'echo READY; while read -r x; do stty size; done']);
+    // Before the start as well.
+    l.send({ type: 'resize', id: 'r', cols: 90, rows: 30 });
+    await until(l, 'r', /READY/);
+    typeInto(l, 'r', '\n');
+    await until(l, 'r', /^30 90\r$/m);
+    l.send({ type: 'resize', id: 'r', cols: 100, rows: 40 });
+    assert.ok(await settle(async () => { typeInto(l, 'r', '\n'); return /^40 100\r$/m.test(outOf(l, 'r')); }, 5_000));
+    assert.equal((await stub.commands()).length, 1, 'the terminal, and nothing else');
+    assert.doesNotMatch(l.stderr, /could not be relayed/);
+    l.send({ type: 'close', id: 'r' });
+  });
+
+  // PINS both ends of the input credit: what we type is ours, and what cc typed before
+  // the start waits for the program.
+  test(`input before the start reaches the program, and only cc's bytes are credited (${name})`, { skip: NO_PTY }, async (t) => {
+    const { l } = await rig(t, host);
+    openTerminal(l, 'i', remoteId, ['/bin/sh', '-c', 'read -r x; echo "got:$x"; read -r y']);
+    typeInto(l, 'i', 'early\n');
+    await until(l, 'i', /got:early\r\n/);
+    assert.equal(creditedOf(l, 'i'), 6);
+    const types = framesOf(l, 'i').map(f => f.type);
+    assert.ok(types.indexOf('ptyStarted') < types.indexOf('inputAck'), `${types}`);
+    l.send({ type: 'close', id: 'i' });
+  });
+
+  // PINS that the end waits for output cc has no room for yet, and loses none of it.
+  test(`a program that ends with output still unread exits once it has been read (${name})`, { skip: NO_PTY }, async (t) => {
+    const { l } = await rig(t, host);
+    const total = PTY_WINDOW_BYTES + 5_000;
+    openTerminal(l, 'f', remoteId, ['/bin/sh', '-c', `head -c ${total} /dev/zero | tr '\\0' x; exit 5`]);
+    assert.ok(await settle(() => outOf(l, 'f').length === PTY_WINDOW_BYTES, 10_000), `${outOf(l, 'f').length}`);
+    await new Promise(r => setTimeout(r, 200));
+    assert.equal(framesOf(l, 'f').some(f => f.type === 'exit'), false);
+    l.send({ type: 'ack', id: 'f', bytes: PTY_WINDOW_BYTES });
+    assert.equal((await ended(l, 'f')).code, 5);
+    assert.equal(outOf(l, 'f').toString().replaceAll(/[^x]/g, '').length, total);
+  });
+
+  // PINS a full shared connection: a client that then gets in is a terminal like any
+  // other, and one that does not is named, after one try and no more.
+  test(`a shared connection with no room costs one more login, or says so (${name})`, { skip: NO_PTY }, async (t) => {
+    const { l } = await rig(t, { ...host, sessions: 'own-login' });
+    openTerminal(l, 's', remoteId, ['/bin/sh', '-c', 'echo IN; exit 3']);
+    assert.equal((await ended(l, 's')).code, 3);
+    assert.match(outOf(l, 's').toString(), /IN\r\n/);
+    assert.doesNotMatch(outOf(l, 's').toString(), /refused|mux_client/);
+    const full = await rig(t, { ...host, sessions: 'refused' });
+    openTerminal(full.l, 's', remoteId, ['/bin/sh', '-c', 'echo IN']);
+    assertRefused(await ended(full.l, 's'), [/no room for another session/, /Permission denied/]);
+    await new Promise(r => setTimeout(r, 300));
+    assert.equal((await starters(full.stub)).length, 1, 'a failed login is not repeated');
+  });
+
+  test(`a missing program and a missing cwd are named, and nothing starts (${name})`, { skip: NO_PTY }, async (t) => {
+    const { l } = await rig(t, host);
+    openTerminal(l, 'p', remoteId, ['/no/such/program']);
+    openTerminal(l, 'w', remoteId, ['/bin/true'], { cwd: '/no/such/folder' });
+    for (const id of ['p', 'w']) {
+      const end = await ended(l, id);
+      assert.deepEqual([end.type, end.code], ['error', 'ENOENT'], JSON.stringify(end));
+      assert.equal(framesOf(l, id).some(f => f.type === 'ptyStarted'), false);
+    }
+  });
+}
+
+// PINS that the string's fixed text keeps the rules that carry it through a console
+// host, cmd.exe and Git Bash's runtime, and is the one that was run on a real host.
+test('a terminal\'s fixed string goes through a console host unchanged', () => {
+  const s = ptyPlanOf().args.at(-1);
+  const [first, second, ...more] = s.split('\n');
+  assert.deepEqual(more, []);
+  assert.equal(conhostLine(first), first, 'every quoted argument holds a space, and only those');
+  const { terminal } = cmdReads(s);
+  assert.ok(terminal, first);
+  assert.equal(first, cmdTerminalLine(terminal));
+  assert.doesNotMatch(terminal, /["%!{}*?[]|\\$/);
+  const [word, zero, one] = gitBashTerminalArgs(s);
+  assert.deepEqual([word, zero, one], ['eval$IFS$1', '#', terminal]);
+  assert.equal(second, ` '/bin/sh' '-c' ${shellQuote(terminal)}`);
+  assert.equal(ptyPlanOf({ loginShell: 'git-bash' }).args.at(-1), s, 'one string for both shells');
+});
+
+// PINS the host that reads the whole string: WSL's own sshd, whose shell is a Linux
+// one. Its tty can be opened from elsewhere, so there the resize is relayed.
+for (const shell of ['/bin/bash', '/bin/dash']) {
+  test(`a POSIX shell given the whole string starts the terminal too (${shell})`, { skip: NO_PTY }, async (t) => {
+    const { l, stub } = await rig(t, { windows: false, shell, env: { CODE_SYSTEM_CHANNEL: '0' } });
+    openTerminal(l, 'w', 'yes', ['/bin/sh', '-c', 'echo "[$1]"; read -r x; stty size; exit 4', 'sh', "it's & \"%PATH%\""]);
+    await until(l, 'w', /\[it's & "%PATH%"\]/);
+    l.send({ type: 'resize', id: 'w', cols: 100, rows: 40 });
+    typeInto(l, 'w', '\n');
+    assert.equal((await ended(l, 'w')).code, 4);
+    assert.match(outOf(l, 'w').toString(), /^40 100\r$/m);
+    assert.ok((await stub.commands()).some(s => /stty/.test(s) && /-F/.test(s) && /\b100\b/.test(s)), 'relayed');
+  });
+}
+
+// PINS that what is typed is whole or runs nothing.
+test('a typed command that arrives cut runs nothing', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-wincut-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const made = path.join(dir, 'ran');
+  const { typed } = ptyPlanOf({ command: ['/usr/bin/touch', made] });
+  const run = (b) => spawnSync('/bin/bash', ['-c', 's=$(base64 -d 2>/dev/null); IFS=; set -f; eval $s'], { input: b });
+  for (let n = 0; n < typed.length - 8; n += 7) {
+    run(typed.subarray(0, n));
+    await assert.rejects(fs.stat(made), { code: 'ENOENT' }, `${n} of ${typed.length} ran the command`);
+  }
+  run(typed);
+  await fs.stat(made);
+});
+
+// PINS the limit in bytes typed, and that nothing is started past it.
+test('a typed command of exactly the limit is sent, and past it the terminal is refused', { skip: NO_PTY }, async (t) => {
+  const textOf = (plan) => Buffer.from(plan.typed.toString(), 'base64').length;
+  const room = (PTY_INPUT_WINDOW_BYTES / 4) * 3 - textOf(ptyPlanOf({ command: ['x', ''] }));
+  assert.equal(ptyPlanOf({ command: ['x', 'y'.repeat(room)] }).typed.length, PTY_INPUT_WINDOW_BYTES);
+  assert.throws(() => ptyPlanOf({ command: ['x', 'y'.repeat(room + 1)] }), new RegExp(`\\b${PTY_INPUT_WINDOW_BYTES + 4}\\b.*\\b${PTY_INPUT_WINDOW_BYTES}\\b`));
   const { l, stub } = await rig(t, { cmd: true });
-  l.send({ type: 'exec', id: 't', remoteId: 'cmd', cwd: '/', pty: { cols: 80, rows: 24, term: 'xterm' } });
-  assertRefused(await ended(l, 't'), [/terminal/i, /cmd\.exe/]);
+  for (const id of ['cmd', 'yes']) {
+    openTerminal(l, id, id, ['/bin/echo', 'x'.repeat(200_000)]);
+    assertRefused(await ended(l, id), [/terminal/, new RegExp(`\\b${PTY_INPUT_WINDOW_BYTES}\\b`)]);
+  }
   assert.deepEqual(await stub.commands(), []);
+});
+
+// PINS that a terminal which cannot start on a Windows host says why, and that the
+// words are the card's.
+test('a terminal is refused by name with no Git Bash, and on a host the last check did not find', { skip: NO_PTY }, async (t) => {
+  const none = await rig(t, { cmd: true, gitBash: false });
+  openTerminal(none.l, 't', 'cmd');
+  assertRefused(await ended(none.l, 't'), [/Git Bash was not found on this Windows host/, /gitforwindows\.org/]);
+  for (const [host, needles] of [[{ cmd: true }, [/cmd\.exe/]], [{}, [/Windows host/, /not the one/]]]) {
+    const { l, stub } = await rig(t, host);
+    openTerminal(l, 't', 'unset', ['/bin/sh', '-c', 'x & echo made > frag.txt']);
+    assertRefused(await ended(l, 't'), [...needles, /Nothing was run/, /Disconnect and Connect/]);
+    assert.deepEqual(await stub.ran(), []);
+  }
 });
 
 // PINS that every path of the launcher carries the stored fact, over one host that
@@ -744,6 +976,11 @@ test('a stored cmd still works when the host is back on Git Bash', async (t) => 
 const holding = (needle) => readdirSync('/proc').filter(p => /^\d+$/.test(p)).filter((p) => {
   try { return readFileSync(`/proc/${p}/cmdline`, 'latin1').includes(needle); } catch { return false; }
 }).map(Number);
+
+// Whether process `p` is a client this stub was started as.
+const clientOf = (stub, p) => {
+  try { return readFileSync(`/proc/${p}/cmdline`, 'latin1').split('\0')[1] === stub.cli[0]; } catch { return false; }
+};
 
 // PINS that the relay reaches a cmd.exe host the way its commands do, whichever
 // way a command is stopped.

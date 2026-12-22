@@ -1564,6 +1564,34 @@ test('classifyFailure: a refused pty request is EPTY', () => {
     { code: 255, stdout: 'x', stderr: 'PTY allocation request failed on channel 0\n' }), null, 'a command\'s own output disowns it');
 });
 
+// PINS what a terminal that ended before anything of ours spoke is answered with, on a
+// host that may be Windows: by words anywhere in what came last, whatever the exit
+// code, because no command of a caller's has run. Without `terminal` the same bytes
+// are a command's own.
+test('classifyFailure: a terminal that never started is named by what came last, and only a terminal', () => {
+  const title = '\x1b[2J\x1b]0;C:\\WINDOWS\\system32\\conhost.exe\x07';
+  const full = 'mux_client_request_session: session request failed: Session open refused by peer\n';
+  const denied = `${DEST}: Permission denied (publickey,password).`;
+  for (const [code, stderrTail, message] of [
+    [0, `${title}'eval$IFS$1' is not recognized\ncode-system: Git Bash was not found\n`, /Git Bash was not found on this Windows host/],
+    [0, `${title}code-system: this login shell is cmd.exe\n`, /me@box.*cmd\.exe.*Nothing was run/],
+    [0, `${title}ParserError\n`, /me@box.*Windows host.*not the one.*Nothing was run.*Disconnect and Connect/],
+    [255, `${full}${denied}\n`, /me@box.*no room for another session.*Permission denied \(publickey,password\)\.$/],
+  ]) {
+    const res = { code, stdout: '', stderr: stderrTail, stderrTail };
+    const v = transport().classifyFailure(CONFIG, { ...res, terminal: true });
+    assert.equal(v?.code, 'EUNKNOWN', stderrTail);
+    assert.match(v.message, message);
+    assert.equal(transport().classifyFailure(CONFIG, res), null, 'a command that printed it keeps its own result');
+  }
+  // The refused session is a failure only when the login that followed failed too.
+  assert.equal(transport().classifyFailure(CONFIG, { code: 0, stderr: '', stderrTail: full, terminal: true }), null);
+  // Any other end of a terminal is read as before.
+  const down = { code: 255, stdout: '', stderr: 'ssh: connect to host box port 22: Connection refused\n' };
+  assert.deepEqual(transport().classifyFailure(CONFIG, { ...down, stderrTail: down.stderr, terminal: true }),
+    transport().classifyFailure(CONFIG, down));
+});
+
 // ── the remote string never begins with a single quote ───────────────
 
 // What a POSIX shell makes of the exact wire string, without running it: the

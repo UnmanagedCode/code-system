@@ -13,7 +13,9 @@ import { createHash, randomBytes } from 'node:crypto';
 import { promises as fs, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ENV_NAME_RE, findMarker, overlayBlob, ptyTrampolineArgv } from '../src/launcher/kinds/ptyscript.mjs';
+import {
+  ENV_NAME_RE, ExitTitle, findMarker, overlayBlob, ptyTrampolineArgv, typedBlob,
+} from '../src/launcher/kinds/ptyscript.mjs';
 import { HELPER_INPUT_WINDOW_BYTES, probePtyHelper, spawnPty } from '../src/launcher/ptyhost.mjs';
 
 const PYTHON = process.env.CODE_SYSTEM_PYTHON?.trim() || 'python3';
@@ -31,19 +33,23 @@ async function scratch(t) {
 // `OVERLAY` it is sent `env` (name/value pairs, applied in order) in-band.
 // Resolves with everything the terminal printed after the overlay exchange,
 // the final marker, and the helper's exit report. `onOutput` is handed the
-// terminal and everything after the marker, on every chunk once it is seen.
-function runTrampoline({ cwd, argv = null, env = [], mode = 'exec', cols = 80, rows = 24, helperEnv = process.env, onOutput }) {
+// terminal and everything after the marker, on every chunk once it is seen. The
+// console form is sent the blob as it is typed, and its go unless `go` is false.
+function runTrampoline({
+  cwd, argv = null, env = [], mode = 'exec', cols = 80, rows = 24, helperEnv = process.env, onOutput, viaConsole = false, go = true,
+}) {
   const nonce = randomBytes(12).toString('hex');
-  const blob = overlayBlob(env);
+  const blob = viaConsole ? typedBlob(overlayBlob(env)) : overlayBlob(env);
   return new Promise((resolve, reject) => {
     let out = '';
     let marker = null;
     let sent = false;
     let asked = false;
+    let gone = false;
     const timer = setTimeout(() => { proc.close(); reject(new Error(`no exit within 10s: ${JSON.stringify(out)}`)); }, 10_000);
     const proc = spawnPty({
       interpreter: probe.interpreter,
-      argv: ptyTrampolineArgv({ nonce, cwd, cols, rows, mode, blobBytes: blob.length, argv }),
+      argv: ptyTrampolineArgv({ nonce, cwd, cols, rows, mode, blobBytes: blob.length, argv, viaConsole }),
       env: helperEnv,
       programEnv: {},
       cwd: '/',
@@ -60,10 +66,11 @@ function runTrampoline({ cwd, argv = null, env = [], mode = 'exec', cols = 80, r
           out = out.slice(marker.end);
           marker = findMarker(out, nonce);
         }
+        if (viaConsole && go && !gone && marker?.kind === 'started') { gone = true; proc.write(Buffer.from('\n')); }
         if (marker) onOutput?.(proc, out.slice(marker.end));
       },
       onWritten() {},
-      onExit(code, signal) { clearTimeout(timer); resolve({ out, marker, code, signal, asked }); },
+      onExit(code, signal) { clearTimeout(timer); resolve({ out, marker, code, signal, asked, nonce }); },
       onFailed(code, message) { clearTimeout(timer); reject(new Error(`${code}: ${message}`)); },
     });
   });
@@ -331,4 +338,125 @@ test('spawnPty without maxQueuedBytes caps its queue at HELPER_INPUT_WINDOW_BYTE
   t.after(() => proc.close());
   assert.equal(proc.write(Buffer.alloc(HELPER_INPUT_WINDOW_BYTES, 0x61)), true, 'a full window is taken');
   assert.equal(proc.write(Buffer.alloc(1, 0x61)), false, 'one byte past it is refused');
+});
+
+// ── the console form, for a terminal on a Windows host ───────────────
+
+const CLEAR = '\x1b[H\x1b[2J\x1b[3J';
+
+// PINS that the program does not start before the launcher has seen the marker and
+// said so, and that the screen is cleared in front of it.
+test('console: the program waits for the go byte, and starts on a clean screen', { skip: SKIP }, async (t) => {
+  const dir = await scratch(t);
+  const made = path.join(dir, 'made');
+  let early = null;
+  let asked = false;
+  const r = await runTrampoline({
+    cwd: dir, mode: 'child', viaConsole: true, go: false, argv: ['sh', '-c', 'touch made; echo RAN'],
+    onOutput: (proc, after) => {
+      if (asked) return;
+      asked = true;
+      setTimeout(async () => {
+        early = [after, await fs.stat(made).then(() => true, () => false)];
+        proc.write(Buffer.from('\n'));
+      }, 300);
+    },
+  });
+  assert.equal(r.marker?.kind, 'started', JSON.stringify(r.out));
+  assert.deepEqual(early, ['', false], 'nothing ran and nothing was printed before the go');
+  assert.ok(tail(r).startsWith(`${CLEAR}RAN\r\n`), JSON.stringify(tail(r)));
+});
+
+// PINS the exit code's way out, which ssh's exit status is not on such a host.
+test('console: the program\'s exit code is the last title, 128+n for a signal', { skip: SKIP }, async (t) => {
+  const dir = await scratch(t);
+  for (const [script, code] of [['exit 0', 0], ['exit 7', 7], ['kill -TERM $$', 143]]) {
+    const r = await runTrampoline({ cwd: dir, mode: 'child', viaConsole: true, argv: ['sh', '-c', `echo LAST; ${script}`] });
+    // A shell may say how the program was killed in between.
+    assert.ok(tail(r).startsWith(`${CLEAR}LAST\r\n`), JSON.stringify(tail(r)));
+    assert.ok(tail(r).endsWith(`\r\n\x1b]0;${r.nonce} EXIT ${code}\x07`), JSON.stringify(tail(r)));
+    assert.equal(r.code, code);
+  }
+});
+
+// PINS that every refusal is a title there, and starts nothing.
+test('console: ENOENT, ENOTDIR, EACCES and EPTY arrive as titles', { skip: SKIP }, async (t) => {
+  const dir = await scratch(t);
+  await fs.writeFile(path.join(dir, 'plain'), 'echo RAN\n', { mode: 0o644 });
+  const noTty = await toolDir(t, { omit: 'tty' });
+  const failing = await toolDir(t, { fake: { stty: 'exit 1' } });
+  for (const [over, text] of [
+    [{ cwd: path.join(dir, 'gone') }, 'ENOENT'],
+    [{ cwd: path.join(dir, 'plain') }, 'ENOTDIR'],
+    [{ argv: ['./no-such-program'] }, 'ENOENT'],
+    [{ argv: ['./plain'] }, 'EACCES'],
+    [{ argv: ['/bin/echo', 'RAN'], helperEnv: { ...process.env, PATH: noTty } }, 'EPTY missing-tty'],
+    [{ argv: ['/bin/echo', 'RAN'], helperEnv: { ...process.env, PATH: failing } }, 'EPTY stty'],
+  ]) {
+    const r = await runTrampoline({ cwd: dir, argv: ['/bin/echo', 'RAN'], mode: 'child', viaConsole: true, ...over });
+    assert.equal(r.marker?.kind, 'error', JSON.stringify(r.out));
+    assert.ok(r.out.includes(`\x1b]0;${r.nonce} ${text}\x07`), JSON.stringify(r.out));
+    assert.doesNotMatch(r.out, /RAN|STARTED/);
+  }
+});
+
+test('findMarker reads a marker that ends in BEL, and stops at it', () => {
+  const at = (body) => findMarker(`noise\x1b]0;abc ${body}\x07more\x07\n`, 'abc');
+  assert.deepEqual(at('COMMAND'), { kind: 'command', end: 21 });
+  assert.equal(at('OVERLAY').kind, 'overlay');
+  assert.deepEqual([at('EPTY missing-tty').code, at('EPTY missing-tty').detail], ['EPTY', 'missing-tty']);
+  const { tty, sid, end } = at('STARTED /dev/cons0 181');
+  assert.deepEqual([tty, sid, end], ['/dev/cons0', '181', 36]);
+  assert.deepEqual([at('STARTED /dev/cons0 ').tty, at('STARTED /dev/cons0 ').sid], ['/dev/cons0', '']);
+  assert.equal(findMarker('\x1b]0;abc OVERLAY', 'abc'), null, 'not before it is whole');
+});
+
+// PINS the typed environment: one line of ASCII, and no CR in what it decodes to,
+// because Git Bash ignores one in script text. A CR still reaches the program.
+test('the typed environment is one ASCII line that evaluates to the exact values', () => {
+  const values = ['plain', 'a\rb\r', '\r\n', "'\r'", 'it\'s "q" $HOME `x` \\\\ %PATH% ^&!', 'é😀\n\n', '', '\\\r'];
+  const line = typedBlob(overlayBlob(values.map((v, i) => [`V${i}`, v]))).toString('latin1');
+  assert.match(line, /^[\x20-\x7e]+\n$/);
+  const script = Buffer.from(/echo ([A-Za-z0-9+/=]+)\|/.exec(line)[1], 'base64').toString();
+  assert.doesNotMatch(script, /\r/);
+  for (const shell of ['/bin/bash', '/bin/sh']) {
+    const r = spawnSync(shell, ['-c', `${line}printf '%s\\0' ${values.map((_, i) => `"$V${i}"`).join(' ')}; env | grep -c _ccp_`]);
+    const seen = r.stdout.toString().split('\0');
+    assert.deepEqual(seen.slice(0, -1), values, shell);
+    assert.equal(seen.at(-1), '0\n', 'nothing of ours is exported');
+  }
+});
+
+// PINS that the title is found wherever its bytes are split, and that not one byte of
+// the program's is lost, added or moved.
+test('ExitTitle finds the title at every split, and drops what follows it', () => {
+  const text = Buffer.from('é out\x1b[0m\x1b]0;abc EXIT 143\x07late \x1b]0;abc EXIT 5\x07');
+  const end = text.indexOf('\x1b]0;');
+  for (let i = 0; i <= text.length; i++) {
+    for (const j of new Set([i, Math.min(i + 1, text.length), text.length])) {
+      const e = new ExitTitle('abc');
+      const got = [text.subarray(0, i), text.subarray(i, j), text.subarray(j)].map(c => e.push(c));
+      assert.deepEqual(Buffer.concat(got.map(g => g.out)), text.subarray(0, end), `${i}/${j}`);
+      assert.equal(got.at(-1).code, 143);
+      assert.equal(e.flush().length, 0);
+    }
+  }
+});
+
+test('ExitTitle passes on what is not the title, and gives a held tail back', () => {
+  for (const text of [
+    '\x1b]0;abd EXIT 3\x07', '\x1b]0;abc EXIT \x07', '\x1b]0;abc EXIT 1234\x07', '\x1b]0;abc EXIT x\x07', '\x1b]0;my title\x07', '\x1b\x1b\x1b[A',
+  ]) {
+    for (let i = 0; i <= text.length; i++) {
+      const e = new ExitTitle('abc');
+      const got = [e.push(Buffer.from(text.slice(0, i))), e.push(Buffer.from(text.slice(i)))];
+      assert.equal(Buffer.concat([...got.map(g => g.out), e.flush()]).toString(), text);
+      assert.equal(got[1].code, null);
+    }
+  }
+  const e = new ExitTitle('abc');
+  assert.equal(e.push(Buffer.from('ab\x1b')).out.toString(), 'ab', 'only what may be the title waits');
+  assert.equal(e.push(Buffer.from(']0;abc EXIT 14')).out.length, 0);
+  assert.equal(e.flush().toString(), '\x1b]0;abc EXIT 14');
+  assert.equal(e.flush().length, 0);
 });
