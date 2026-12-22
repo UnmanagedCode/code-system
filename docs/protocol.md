@@ -351,7 +351,7 @@ launcher ─ python3 ptyHelper.py (host pty) ─ client ─▶ far side:
 | Kind | Client the helper runs | `ptyMode` | Resize relay |
 |---|---|---|---|
 | `docker` | `docker exec -i -t --detach-keys <DETACH_KEYS> [-u <user>] -e CC_REMOTE=… -e CC_EXEC_TOKEN=… -- <container> <trampoline>` — no `-w` | `child` | yes |
-| `ssh` | `ssh -tt … -o LogLevel=ERROR -e none [auth] -- <dest> '/usr/bin/env' '--' 'CC_REMOTE=…' 'CC_EXEC_TOKEN=…' <trampoline>` (one remote element); `ControlMaster=no`, so it multiplexes when a master exists | `child` | yes |
+| `ssh` | `ssh -tt … -o LogLevel=ERROR -e none [auth] -- <dest> '/usr/bin/env' '--' 'CC_REMOTE=…' 'CC_EXEC_TOKEN=…' <trampoline>` (one remote element); `ControlMaster=no`, so it multiplexes when a master exists. **On a Windows host** the remote element is a fixed starter and `'/usr/bin/env' …` is typed in ("A terminal on a Windows host") | `child` | yes, except on a Windows console |
 | `host` | `/usr/bin/env -- CC_REMOTE=… CC_EXEC_TOKEN=… <trampoline>` | `exec` | no |
 
 - **The overlay is in no argv and reaches the program only.**
@@ -411,6 +411,34 @@ characters per terminal.
   start"), because a missing docker or ssh CLI is not the target's answer.
   Either way the far side is reaped by the whole token.
 
+### The console form, for a Windows host
+
+On a remote whose stored `loginShell` is `cmd` or `git-bash`, a console host stands
+between the trampoline and ssh. It sends what a screen shows, not the bytes written,
+and ssh's exit status is 0 for any command that ran; a login that fails still gives 255. `ptyTrampolineArgv({…, viaConsole: true})` and
+`src/launcher/terminal.mjs` therefore differ from the above in this:
+
+| What | Console form |
+|---|---|
+| every marker | a window title, `ESC ] 0 ; <marker> BEL`, which comes through whole. `findMarker` takes both endings |
+| the command | `<nonce> COMMAND` first: Git Bash is there, raw and `-echo`; the launcher types the plan's `typed` ("`ssh` — what goes on the wire") |
+| the environment | on `OVERLAY`, one line of ASCII, `eval "$(echo <base64>\|base64 -d)"` (`typedBlob`), of which `<N>` is the length. A CR in a value is spelled as `$1` of a function, because Git Bash ignores a literal one in script text and a variable could be one the environment sets |
+| the size | not set by the trampoline: ssh has set it |
+| the start | after `STARTED` the trampoline waits for one byte. The launcher sends `\n`, ahead of any held input; then the terminal's settings come back, the screen is cleared and the program starts |
+| the exit code | a last title, `<nonce> EXIT <code>` |
+
+- **`EXIT` is the end of the terminal.** `ExitTitle` takes it out of the output,
+  wherever its bytes are split, and drops what follows. The `exit` frame goes out once
+  every byte before it is acked for, and then the client is hung up. ssh is not waited
+  for: it stays while a job the program left holds the console.
+- **The hang-up reaches this terminal's own client only**, never the master.
+- **The client ends after `STARTED` with no `EXIT`**: `error` `ETRANSPORT`, never an
+  `exit`.
+- What the launcher types earns no `inputAck`, and nothing is quoted from `COMMAND` on.
+- **The client ends before any marker**, on a remote whose `loginShell` is not
+  `posix`: `classifyFailure` also gets `terminal: true` and `stderrTail`, the end of
+  what was printed. The rows are in "How an ssh failure becomes a code".
+
 ### Refusals before anything starts
 
 | Frame | Answer |
@@ -446,6 +474,11 @@ coalesced to the latest size and bounded at 5 s; input is held until it lands.
 A failed relay warns once on stderr and releases the input. `close` and
 shutdown abort a relay still in flight, so its detached client cannot outlive
 the terminal or the launcher.
+
+**No relay on a Windows console**, which is told by the marker's tty,
+`/dev/cons<n>`: no other session can open it. ssh's own window change is the resize
+there and input is never held for it. A WSL host's tty is an ordinary one and keeps
+the relay.
 
 ### Close and shutdown
 
@@ -812,9 +845,15 @@ on the stored `baseline.loginShell`, which the baseline probe records for ssh:
 | any but `posix` | over `LONG_COMMAND_MAX` bytes on stdin | nothing: `error` `EUNKNOWN` naming the size and the limit |
 
 Execs, file operations, held channels and the kill relay all go this way. A
-**terminal's** stdin is its keyboard, so its string is never sent on it:
-with `cmd`, or when it is too long with the guard, the terminal is refused
-(`error` `EUNKNOWN`).
+**terminal** differs (`ptyPlan`), because its stdin is its keyboard:
+
+| `loginShell` | Command string | Sent |
+|---|---|---|
+| `posix` | any | as ssh's argument |
+| absent | up to `WINDOWS_COMMAND_MAX` characters with the guard | the guard line, then the string, as ssh's argument |
+| absent | longer | nothing: `error` `EUNKNOWN` |
+| `cmd` or `git-bash` | up to `PTY_INPUT_WINDOW_BYTES` once encoded | **the terminal's starter** as ssh's argument; the string typed into the terminal |
+| `cmd` or `git-bash` | longer | nothing: `error` `EUNKNOWN` naming the size and the limit |
 
 **The guard** (`CMD_GUARD`) is one line in front of the string, closed by a newline:
 
@@ -849,6 +888,46 @@ exec /bin/bash
   `~/.bashrc` is read because bash also reads it when sshd starts it directly.
   `SHELL` would otherwise name `cmd.exe`. What follows the `}` line is the
   command's own stdin.
+
+**A terminal on a Windows host** (`terminalStarter`) is given one string, whichever of
+the two shells answers. Only the nonce and a byte count change in it:
+
+```
+eval$IFS$1 # "<S>" & ( for %I in ( "%LOCALAPPDATA%\ \..\Programs\Git\bin\bash.exe" "%ProgramFiles%\ \..\Git\bin\bash.exe" ) do @if exist %I ( %I -c "<S>" & exit ) ) & ( for %I in ( git.exe ) do @if not "%~$PATH:I " == " " if exist "%~dp$PATH:I..\ \..\bin\bash.exe" ( "%~dp$PATH:I..\ \..\bin\bash.exe" -c "<S>" & exit ) ) & echo code-system: Git Bash was not found
+ '/bin/sh' '-c' '<S>'
+```
+
+where `<S>` (`terminalReader`) is
+
+```
+g=$(stty -g); stty raw -echo; echo -ne '\033]0;<nonce> COMMAND\007'; s=$(head -c <bytes> | base64 -d); stty $g; IFS=; set -f; eval $s
+```
+
+| Reader | What it does |
+|---|---|
+| `cmd.exe` | reads the first line: an unknown command, then the first Git Bash found runs `<S>`. The places are the starter's |
+| Git Bash, started by sshd | gets the first word as its script and `<S>` as `$1`, which `eval$IFS$1` runs |
+| a POSIX shell given the whole string (WSL's own sshd) | an empty `eval` and a comment, then the second line |
+
+- Under a terminal, sshd starts the shell through a console host, which takes the line
+  apart and puts quotes back only round an argument that holds a space or tab. Hence
+  the spaces inside every quoted argument, `\ \..` among them, which names the same
+  folder. The other rules are at `terminalStarter`.
+- What `<S>` reads is the base64 of (`typedCommand`):
+
+  ```
+  { export SHELL="${BASH:-$SHELL}"
+  exec <the command string>
+  }
+  ```
+
+  A copy that loses any part of the closing brace or what is before it is a syntax
+  error, and nothing runs. One that loses only the last few characters of the base64 can
+  still hold the whole group: then the trampoline runs and asks for the environment.
+  **No program starts**: a command is cut only when the connection has ended, so nobody
+  answers with the environment or the go byte.
+- **A master with no room for another session** costs one more login: the client then
+  connects on its own, and the terminal does not notice.
 
 **A command too long for a command line.** Git Bash silently keeps only the first
 8,186 characters of a command string and may run them, so a longer one goes behind
@@ -1065,6 +1144,22 @@ once, in `.wiki/gotchas/ssh-controlmaster-transport.md` §1.
 | **125** | stderr | `code-system: this login shell is cmd.exe`, **opening** stderr: the guard's answer | `EUNKNOWN` (`cmdShellText`, `src/launcher/hostos.mjs`): the shell is not the one last recorded, nothing was run, Disconnect and Connect |
 | **125** | stderr | `code-system: Git Bash was not found`, **opening** stderr: the starter's answer | `EUNKNOWN` (`NO_GIT_BASH_TEXT`): the places looked in, and to install Git for Windows |
 | anything else | — | — | **not a transport failure**: the command's own `exit` frame |
+
+**A terminal that ended before any marker, on a host that may be Windows**
+(`terminal: true`), is read first by these rows, in this order. They look anywhere in
+`stderrTail`, because no command has run whose output it could be, and for the console
+title in `stderr` too, because a bash prints all its variables after it. They look at
+the exit status only where it is named, because it is 0 there for any command that ran.
+All are `EUNKNOWN`. For the two `code-system:` rows, a line the console host wrapped
+while its screen scrolled is joined again first (`joinWrapped`). The refused-session line
+needs none: the local ssh client prints it, and no console host sees it.
+
+| Text | Message |
+|---|---|
+| `code-system: Git Bash was not found` | `NO_GIT_BASH_TEXT` |
+| `code-system: this login shell is cmd.exe` | `cmdShellText` |
+| the window title `…conhost.exe` | `changedShellText`: a Windows host whose default shell is not the one last recorded; nothing was run, Disconnect and Connect |
+| `Session open refused by peer`, at exit 255 | the shared connection had no room and a connection of its own failed, with ssh's last line. Not retried |
 
 **Two anchors are in use, and the difference is measured rather than stylistic.**
 The rows whose wording *opens the stream* are matched with `startsWith` on the

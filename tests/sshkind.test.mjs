@@ -13,6 +13,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -25,6 +26,7 @@ import { safeKill, stubSshCli as stubSsh } from './helpers.mjs';
 import { PROBE_SCRIPT, probeBaseline } from '../src/baseline.mjs';
 import { readFileOp, writeFileOp } from '../src/launcher/fileops.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
+import { ptyTrampolineArgv } from '../src/launcher/kinds/ptyscript.mjs';
 import { reapScriptFor } from '../src/launcher/kinds/reapscript.mjs';
 
 const CONFIG = { host: 'box', user: 'me' };
@@ -1497,6 +1499,22 @@ test('ptyPlan: -tt not -T, LogLevel=ERROR, no escape char, plumbing on the tramp
   assert.equal(pw.env?.CODE_SYSTEM_SSH_PASSWORD, 'pw', 'a password remote still carries it in the client env');
 });
 
+// PINS THE WIRE STRING of a terminal, whole, for a host known not to be Windows and
+// for one with no stored fact: a deliberate change of it changes these values, and
+// nothing else may. Neither has anything typed into it but the environment.
+test('ptyPlan: a Linux host, and one not checked yet, are sent exactly this string and nothing more', async (t) => {
+  await withTmpdir(t);
+  const command = ptyTrampolineArgv({ nonce: 'n', cwd: '/w', cols: 80, rows: 24, mode: 'child', blobBytes: 3, argv: ['x'] });
+  for (const [loginShell, sum] of [
+    ['posix', '0caded876baa0c9b994d8cb844b68e4ddd6d37f5479c0a69fea50fd5861b4bcd'],
+    [undefined, '7477ef53f54dc6f0aaf8e97a2d1690ffd8d4f16794e252f377e8d714a5ba84d3'],
+  ]) {
+    const p = transport().ptyPlan(CONFIG, { command, nonce: 'n', token: 'tok', remoteId: 'r1', loginShell });
+    assert.equal(createHash('sha256').update(p.args.at(-1)).digest('hex'), sum, String(loginShell));
+    assert.equal(p.typed, undefined, String(loginShell));
+  }
+});
+
 test('ptyMode is child and the resize relay is on: a far signal reads 255 under exec, and the mux loses resizes', () => {
   assert.equal(transport().ptyMode, 'child');
   assert.equal(transport().ptyResizeRelay, true);
@@ -1544,6 +1562,34 @@ test('classifyFailure: a refused pty request is EPTY', () => {
   assert.equal(v?.code, 'EPTY');
   assert.equal(transport().classifyFailure(CONFIG,
     { code: 255, stdout: 'x', stderr: 'PTY allocation request failed on channel 0\n' }), null, 'a command\'s own output disowns it');
+});
+
+// PINS what a terminal that ended before anything of ours spoke is answered with, on a
+// host that may be Windows: by words anywhere in what came last, whatever the exit
+// code, because no command of a caller's has run. Without `terminal` the same bytes
+// are a command's own.
+test('classifyFailure: a terminal that never started is named by what came last, and only a terminal', () => {
+  const title = '\x1b[2J\x1b]0;C:\\WINDOWS\\system32\\conhost.exe\x07';
+  const full = 'mux_client_request_session: session request failed: Session open refused by peer\n';
+  const denied = `${DEST}: Permission denied (publickey,password).`;
+  for (const [code, stderrTail, message] of [
+    [0, `${title}'eval$IFS$1' is not recognized\ncode-system: Git Bash was not found\n`, /Git Bash was not found on this Windows host/],
+    [0, `${title}code-system: this login shell is cmd.exe\n`, /me@box.*cmd\.exe.*Nothing was run/],
+    [0, `${title}ParserError\n`, /me@box.*Windows host.*not the one.*Nothing was run.*Disconnect and Connect/],
+    [255, `${full}${denied}\n`, /me@box.*no room for another session.*Permission denied \(publickey,password\)\.$/],
+  ]) {
+    const res = { code, stdout: '', stderr: stderrTail, stderrTail };
+    const v = transport().classifyFailure(CONFIG, { ...res, terminal: true });
+    assert.equal(v?.code, 'EUNKNOWN', stderrTail);
+    assert.match(v.message, message);
+    assert.equal(transport().classifyFailure(CONFIG, res), null, 'a command that printed it keeps its own result');
+  }
+  // The refused session is a failure only when the login that followed failed too.
+  assert.equal(transport().classifyFailure(CONFIG, { code: 0, stderr: '', stderrTail: full, terminal: true }), null);
+  // Any other end of a terminal is read as before.
+  const down = { code: 255, stdout: '', stderr: 'ssh: connect to host box port 22: Connection refused\n' };
+  assert.deepEqual(transport().classifyFailure(CONFIG, { ...down, stderrTail: down.stderr, terminal: true }),
+    transport().classifyFailure(CONFIG, down));
 });
 
 // ── the remote string never begins with a single quote ───────────────

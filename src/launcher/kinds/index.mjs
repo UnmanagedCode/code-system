@@ -58,8 +58,8 @@ import { CHANNEL_CAP } from '../channel.mjs';
  *   A KIND WITHOUT IT IS UNTOUCHED. Every call site treats an absent member as
  *   "no channel offered" and takes the per-op spawn path, which is why `host`
  *   is unaffected although `makeRunner` is shared by every kind.
- * @property {(config:object, req:{command:string[], token:string, remoteId:string|null, loginShell?:LoginShell})
- *            => {file:string, args:string[], env?:Record<string,string>}} [ptyPlan]
+ * @property {(config:object, req:{command:string[], token:string, remoteId:string|null, nonce:string, loginShell?:LoginShell})
+ *            => {file:string, args:string[], env?:Record<string,string>, typed?:Buffer}} [ptyPlan]
  *   OPTIONAL, and PURE. A TERMINAL's client: wraps `command` — the far-side
  *   trampoline (kinds/ptyscript.mjs), opaque here — in whatever reaches the
  *   target WITH A TTY, putting `token` (as CC_EXEC_TOKEN) and `remoteId` (as
@@ -67,11 +67,14 @@ import { CHANNEL_CAP } from '../channel.mjs';
  *   overlay never appears here: the core sends it in-band over the terminal,
  *   and no argv may carry it (/proc/<pid>/cmdline is world-readable). The core runs it
  *   under the host pty helper. A kind without it never advertises `pty`.
+ *   `typed` is what the core types into the terminal when the far side prints
+ *   `<nonce> COMMAND` (`findMarker`), for a kind that cannot put `command` in argv.
  * @property {'exec'|'child'} [ptyMode]  Whether the trampoline `exec`s the program
  *                                   or stays as its parent. Default `exec`.
  * @property {boolean} [ptyResizeRelay]  Whether a `resize` is also set on the far
  *                                   tty by an `stty` through `spawnPlan`, holding
- *                                   input until it lands.
+ *                                   input until it lands. Never on a Windows
+ *                                   console, whose tty no other session can open.
  * @property {() => Promise<void>} [ready]
  *   OPTIONAL. Awaited ONCE by the launcher before any frame is read. A kind
  *   resolves what it needs to build its command lines (docker: its CLI
@@ -110,7 +113,7 @@ import { CHANNEL_CAP } from '../channel.mjs';
  *   does: "enabled" must never mean "enabled but we could not".
  *   `disconnect` throwing is a warning on an otherwise-successful disable —
  *   disabling is a safety action and must not be blockable.
- * @property {(config:object, res:{code:number, stdout:string, stderr:string, stderrTail?:string})
+ * @property {(config:object, res:{code:number, stdout:string, stderr:string, stderrTail?:string, terminal?:boolean})
  *            => {code:string, message:string, stderr?:string, reason?:string}|null} [classifyFailure]
  *   OPTIONAL. Reads THE TRANSPORT's own error vocabulary — a docker daemon
  *   response, an ssh refusal — and turns a non-zero exit into a named protocol
@@ -122,7 +125,11 @@ import { CHANNEL_CAP } from '../channel.mjs';
  *   `stdout`/`stderr` are bounded HEADS of each stream; `stderrTail` is the
  *   bounded END of stderr, for a transport whose own diagnostic can arrive
  *   after the command's output (`agent`: a session lost mid-command). It is
- *   absent where no tail exists (a terminal that never started).
+ *   absent where no tail exists (a terminal that never started, unless `terminal`).
+ *
+ *   `terminal` marks a terminal whose client ended before any marker, on a host that
+ *   may be Windows: no command has run, and `stderrTail` ends with the client's last
+ *   words.
  *
  *   `reason` reaches the runner's caller as `ProtocolError.reason` and no frame.
  */

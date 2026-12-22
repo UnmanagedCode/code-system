@@ -39,7 +39,8 @@ import { shellQuote } from '../fileops.mjs';
 // The kill relay's far-side script is SHARED with `docker`: identical
 // mechanism, identical reason (a far-side child is not this process's OS
 // descendant).
-import { CMD_SHELL, NO_GIT_BASH, NO_GIT_BASH_TEXT, cmdShellText } from '../hostos.mjs';
+import { CMD_SHELL, NO_GIT_BASH, NO_GIT_BASH_TEXT, changedShellText, cmdShellText, isWindows } from '../hostos.mjs';
+import { PTY_INPUT_WINDOW_BYTES } from '../protocol.mjs';
 import { REAP_TAG, TOKEN_VAR, reapScriptFor } from './reapscript.mjs';
 import { PTY_ENV_BIN } from './ptyscript.mjs';
 
@@ -133,6 +134,53 @@ const CMD_STARTER = `${CMD_ONLY}(for %I in ("%LOCALAPPDATA%\\Programs\\Git\\bin\
 //   under sshd, so a PATH set there works whichever shell answers.
 // - `SHELL` names cmd.exe there, and a program that starts it would get that.
 const starterHead = (remote) => `{ [ -r ~/.bashrc ] && . ~/.bashrc </dev/null\nexport SHELL="$BASH"\nexec${remote}\n}\n`;
+
+// THE WHOLE COMMAND STRING OF A TERMINAL ON A WINDOWS HOST. It finds a Git Bash as
+// `CMD_STARTER` does, which says it is there with a title (`findMarker`'s `command`)
+// and reads the real command from the terminal, as base64 (`typedCommand`). One
+// string for every shell that may read it:
+// - cmd.exe reads the first line only. `eval$IFS$1` is an unknown command to it, and
+//   then it runs the first Git Bash it finds.
+// - Git Bash started by sshd gets the first WORD as its script and the next ones as
+//   `$0` and `$1`: `eval$IFS$1` runs `$1`.
+// - A POSIX shell given the whole string (WSL's own sshd) has an empty `eval` and a
+//   comment on line 1, and runs line 2.
+//
+// THE CONSOLE HOST TAKES THE LINE APART AND PUTS IT TOGETHER AGAIN, with quotes only
+// round an argument that holds a space, before cmd.exe expands a `%NAME%`; and Git
+// Bash's runtime expands `{ } * ? [` in an unquoted one. So:
+// - every quoted argument on line 1 holds a space, for which `\ \..` is there: it
+//   names the same folder;
+// - each search stands in parentheses of its own, or what follows belongs to its `if`,
+//   and a parenthesis has a space on both sides;
+// - the first word has no brace, and `terminalReader`'s text has no `"`, `%`, `!`,
+//   brace, `*`, `?`, `[` and no backslash at its end.
+// Nothing of a caller's is in it. EVERY CHARACTER WAS RUN ON A REAL HOST:
+// tests/windowsSsh.mjs has it spelled out.
+function terminalStarter(nonce, bytes) {
+  const read = terminalReader(nonce, bytes);
+  const onPath = '%~dp$PATH:I..\\ \\..\\bin\\bash.exe';
+  return `eval$IFS$1 # "${read}" & ( for %I in ( "%LOCALAPPDATA%\\ \\..\\Programs\\Git\\bin\\bash.exe"`
+    + ` "%ProgramFiles%\\ \\..\\Git\\bin\\bash.exe" ) do @if exist %I ( %I -c "${read}" & exit ) )`
+    + ` & ( for %I in ( git.exe ) do @if not "%~$PATH:I " == " " if exist "${onPath}" ( "${onPath}" -c "${read}" & exit ) )`
+    + ` & echo ${NO_GIT_BASH_MARKER}\n${remoteCommand([POSIX_SHELL, '-c', read])}`;
+}
+
+// The terminal is raw and silent before anything is typed, as for the environment.
+const terminalReader = (nonce, bytes) => `g=$(stty -g); stty raw -echo; echo -ne '\\033]0;${nonce} COMMAND\\007';`
+  + ` s=$(head -c ${bytes} | base64 -d); stty $g; IFS=; set -f; eval $s`;
+
+// What it reads. The braces and `SHELL` are `starterHead`'s, for the same reasons. A cut
+// that takes only the closing newline, or the padding, still leaves the whole group: then
+// the trampoline runs, and no program starts, as it waits for the environment and the go.
+function typedCommand(plain) {
+  const typed = Buffer.from(Buffer.from(`{ export SHELL="\${BASH:-$SHELL}"\nexec${plain}\n}\n`).toString('base64'));
+  if (typed.length > PTY_INPUT_WINDOW_BYTES) {
+    throw new Error(`the terminal's command is ${typed.length} bytes long once encoded, and at most`
+      + ` ${PTY_INPUT_WINDOW_BYTES} can be typed into a terminal on a Windows host`);
+  }
+  return typed;
+}
 
 /** Whether `loginShell` rules cmd.exe and the Windows limits out. */
 const notWindows = (loginShell) => loginShell === 'posix';
@@ -762,6 +810,14 @@ const BAD_HOSTNAME = 'hostname contains invalid characters';
 const AUTH_DENIED = /^(\S+: )?Permission denied \([a-z,-]+\)/;
 const HOSTKEY_FAILED = /^Host key verification failed/;
 const PTY_REFUSED = /^PTY allocation request failed/;
+// A shared connection with no room for one more session. The client says so and logs
+// in on a connection of its own, so this is a failure only when that fails too.
+const SESSION_REFUSED = 'Session open refused by peer';
+// How a Windows console host names itself before it runs anything.
+const CONSOLE_TITLE = 'conhost.exe\x07';
+// A printed line that is wrapped while the screen scrolls: the console host ends the row,
+// goes back to its last column and paints that character again before the rest.
+const joinWrapped = (text) => text.replace(/(.)\n\x1b\[\d+;\d+H\1/g, '$1');
 
 // The notice `accept-new` writes when it records an unknown key — FIRST on
 // stderr, ahead of an auth refusal on the same dial (measured, CRLF).
@@ -1109,13 +1165,12 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
     // caller's env overlay is in no argv: it goes in-band over the terminal and
     // reaches the program only. The client's own env is the credential's, as
     // for every invocation.
+    //
+    // ON A WINDOWS HOST the command goes in-band too, as `typed`: the string ssh is
+    // given is `terminalStarter`'s, whichever of its two shells answers.
+    // `ControlMaster=no` also means a master with no room for another session costs
+    // one more login and nothing else.
     ptyPlan(config, req) {
-      // A terminal's stdin is its keyboard, so nothing can be sent on it: neither a
-      // command for the shell the starter finds, nor one past the limit.
-      if (req.loginShell === 'cmd') {
-        throw new Error(`terminals do not work on this Windows host: the default ssh shell on '${destFor(config)}' is cmd.exe,`
-          + ' and a terminal cannot start Git Bash through it');
-      }
       const auth = sshAuth(config, env);
       const plain = remoteCommand([
         PTY_ENV_BIN, '--',
@@ -1123,12 +1178,13 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
         `${TOKEN_VAR}=${req.token}`,
         ...req.command,
       ]);
+      const typed = isWindows(req.loginShell) ? typedCommand(plain) : null;
       const bare = notWindows(req.loginShell);
-      if (!bare && !fitsCommandLine(plain)) {
+      if (!typed && !bare && !fitsCommandLine(plain)) {
         throw new Error(`the terminal's command is ${plain.length} characters long once quoted, and at most`
           + ` ${WINDOWS_COMMAND_MAX - CMD_GUARD.length} can be sent to an ssh host that is, or may be, Windows`);
       }
-      const remote = bare ? plain : CMD_GUARD + plain;
+      const remote = typed ? terminalStarter(req.nonce, typed.length) : bare ? plain : CMD_GUARD + plain;
       return {
         file: argv0[0],
         args: [
@@ -1139,6 +1195,7 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
           '--', destFor(config), remote,
         ],
         env: auth.env,
+        ...(typed ? { typed } : {}),
       };
     },
 
@@ -1417,9 +1474,25 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
     // for what that guarantees and what it cannot. The measurements live in
     // .wiki/gotchas/ssh-controlmaster-transport.md, the contract and the
     // residual limitation in docs/protocol.md.
-    classifyFailure(config, { code, stdout = '', stderr = '' }) {
+    classifyFailure(config, { code, stdout = '', stderr = '', stderrTail = '', terminal = false }) {
       const host = String(config?.host ?? '');
       const dest = destFor(config);
+
+      // A TERMINAL THAT ENDED BEFORE ANYTHING OF OURS SPOKE, on a host that may be
+      // Windows. No command of a caller's has run, so the words may stand anywhere,
+      // and the exit code says nothing: under a tty that host's is 0 for whatever ran.
+      if (terminal) {
+        const answer = (message) => ({ code: 'EUNKNOWN', message });
+        const printed = joinWrapped(stderrTail);
+        if (printed.includes(NO_GIT_BASH_MARKER)) return answer(NO_GIT_BASH_TEXT);
+        if (printed.includes(CMD_MARKER)) return answer(cmdShellText(dest));
+        // Looked for at the start as well: a bash prints all its variables after it.
+        if (stderr.includes(CONSOLE_TITLE) || stderrTail.includes(CONSOLE_TITLE)) return answer(changedShellText(dest));
+        if (code === 255 && stderrTail.includes(SESSION_REFUSED)) {
+          return answer(`the shared ssh connection to '${dest}' has no room for another session, and a connection of`
+            + ` its own failed: ${allOf(stderrTail).split('\n').at(-1)}`);
+        }
+      }
 
       if (code === 255 && stdout === '') {
         // THE HOST IS NOT THERE. All three measured, all opening stderr.

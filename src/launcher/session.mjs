@@ -15,6 +15,7 @@ import {
 import { admits, derivedCommand } from './admission.mjs';
 import { readFileOp, shellQuote, writeFileOp } from './fileops.mjs';
 import { feedStdin, makeRunner, stdinFor } from './run.mjs';
+import { isWindows } from './hostos.mjs';
 import { Terminals } from './terminal.mjs';
 import { withinRoot } from './remotes.mjs';
 import { completeRootListing } from './rootlisting.mjs';
@@ -82,7 +83,7 @@ function errMsg(e) { return e instanceof Error ? e.message : String(e); }
 
 // A remote known to be a Windows machine (kinds/index.mjs → `LoginShell`), whose file
 // operations are offered a short form.
-const onWindows = (remote) => remote?.loginShell === 'git-bash' || remote?.loginShell === 'cmd';
+const onWindows = (remote) => isWindows(remote?.loginShell);
 
 export class Session {
   #transport;

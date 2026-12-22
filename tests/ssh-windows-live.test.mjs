@@ -25,6 +25,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { probeBaseline } from '../src/baseline.mjs';
 import { shortRead, shortWrite } from '../src/launcher/fileforms.mjs';
@@ -35,7 +36,8 @@ import { makeRunner } from '../src/launcher/run.mjs';
 import { readDirsArgv } from './ccReadDirs.mjs';
 import { settle, tempDir } from './dockerFixture.mjs';
 import { HOSTILE, batches, randomWords, tracingWords } from './hostileWords.mjs';
-import { Launcher, record, tempStore, writeRecord } from './helpers.mjs';
+import { Launcher, record, safeKill, tempStore, writeRecord } from './helpers.mjs';
+import { framesOf, outOf, until } from './ptyLiveRows.mjs';
 
 const ENV = 'CODE_SYSTEM_WINDOWS_SSH';
 const raw = process.env[ENV]?.trim();
@@ -116,6 +118,9 @@ test('a host with no Git Bash is refused in the same words everywhere', { skip: 
       assert.deepEqual([end.type, end.message], ['error', detail], id);
     }
   }
+  l.send({ type: 'exec', id: 't', remoteId: 'served', cwd: '/', pty: { cols: 80, rows: 24, term: 'xterm-256color' } });
+  const end = await l.waitFor(f => f.id === 't' && ['error', 'ptyStarted'].includes(f.type), { timeoutMs: 20_000 });
+  assert.deepEqual([end.type, end.message], ['error', detail], 'and a terminal');
 });
 
 for (const channel of ['1', '0']) {
@@ -366,3 +371,212 @@ test('commands reach a Windows host byte for byte', { skip: SKIP || (EXPECT === 
     assert.ok(await settle(async () => (await listed()) === '0', 10_000), l.stderr);
   });
 });
+
+// ── terminals ────────────────────────────────────────────────────────
+
+for (const arm of ['direct', 'over a master']) {
+  test(`terminals on a Windows host, ${arm}`, { skip: SKIP || (EXPECT === 'none' && NOT('cmd')), timeout: 600_000 }, async (t) => {
+    const rig = await probed(t);
+    const shared = arm !== 'direct';
+    if (!shared) await rig.tr.disconnect(CONFIG);
+    await writeRecord(rig.store.dir, record('known', { kind: 'ssh', config: CONFIG, baseline: rig.baseline }));
+    const launcher = async () => { const x = launch(t, rig, '0'); await x.hello(); return x; };
+    const l = await launcher();
+    const seen = looker(rig);
+    // Programs under names only this run has, so that a list of them is a list of ours.
+    const tag = `cc${randomBytes(4).toString('hex')}`;
+    const home = (await seen('cd && pwd')).trim();
+    const scratch = `${home}/cc-ssh-baseline/term-${tag}`;
+    t.after(() => removed(seen, scratch));
+    await seen(`mkdir -p -- ${shellQuote(scratch)} && cd -- ${shellQuote(scratch)} && cp /usr/bin/sleep.exe ${tag}s.exe`
+      + ` && cp "$(cygpath -u "$SYSTEMROOT")/System32/PING.EXE" ${tag}p.exe`);
+    // From PowerShell: the login may be refused `tasklist`, and that reads as none.
+    const native = async () => {
+      const lines = (await seen(`powershell.exe -NoProfile -Command 'Get-Process | Where-Object { $_.ProcessName -like "${tag}*" }`
+        + ` | ForEach-Object { $_.ProcessName + " " + $_.Id }; "END"' | tr -d '\\r'`)).trim().split('\n');
+      assert.equal(lines.pop(), 'END', 'the list is whole');
+      return lines;
+    };
+    const SLEEP = `./${tag}s 987`;
+    const PING = `${tag}p -n 987 127.0.0.1`;
+    let seq = 0;
+    const open = (argv, { on = l, cwd = '/', ...pty } = {}) => {
+      const id = `t${seq++}`;
+      on.send({
+        type: 'exec', id, remoteId: 'known', cwd, ...(argv ? { argv } : {}), pty: { cols: 80, rows: 24, term: 'xterm-256color', ...pty },
+      });
+      return id;
+    };
+    const type = (id, text) => l.send({ type: 'input', id, dataB64: Buffer.from(text).toString('base64') });
+    const ended = (id) => l.waitFor(f => f.id === id && (f.type === 'exit' || f.type === 'error'), { timeoutMs: 30_000 });
+    const said = (id) => outOf(l, id).toString();
+    const sh = (script, ...words) => ['/bin/sh', '-c', script, 'sh', ...words];
+    // Types a command and waits for what it prints, which its own echo does not match.
+    const answers = async (id, command, re) => { type(id, `${command}\r`); return until(l, id, re, 20_000); };
+
+    await t.test('hostile argv and environment arrive exact', async () => {
+      const summed = 'printf "%s\\0" "$@" | sha256sum | cut -c1-64';
+      const digest = (words) => sha(words.map(w => `${w}\0`).join(''));
+      // One at a time: several that start at once slow each other down by more than that saves.
+      for (const words of GROUPS) {
+        const vars = words.map((_, i) => `"$V${i}"`).join(' ');
+        const id = open(sh(`echo "A=$(${summed})"; set -- ${vars}; echo "E=$(${summed})"; echo "R=$CC_REMOTE $TERM"`, ...words),
+          { envOverlay: Object.fromEntries(words.map((w, i) => [`V${i}`, w])) });
+        const end = await ended(id);
+        assert.deepEqual([end.type, end.code], ['exit', 0], JSON.stringify(end));
+        assert.ok(said(id).includes(`A=${digest(words)}`), said(id));
+        assert.ok(said(id).includes(`E=${digest(words)}`), `the environment: ${said(id)}`);
+        assert.ok(said(id).includes('R=known xterm-256color'));
+        assert.doesNotMatch(said(id), /STARTED|COMMAND|EXIT|eval/, 'nothing of ours reaches the user');
+      }
+    });
+
+    await t.test('the exit code is the program\'s, native ones and a signal included', async () => {
+      for (const [argv, code] of [
+        [sh('echo LAST; exit 0'), 0], [sh('echo LAST; exit 3'), 3], [sh('echo LAST; kill -TERM $$'), 143],
+        [['cmd.exe', '//c', 'echo LAST& exit 77'], 77],
+      ]) {
+        const id = open(argv);
+        const end = await ended(id);
+        assert.deepEqual([end.type, end.code], ['exit', code], JSON.stringify(end));
+        assert.match(said(id), /LAST/);
+      }
+      const narrow = open(sh('echo NARROW; exit 3'), { cols: 20 });
+      assert.equal((await ended(narrow)).code, 3, '20 columns');
+      assert.match(said(narrow), /NARROW/);
+    });
+
+    await t.test('a prompt, ^C, a resize and exit', async () => {
+      const id = open();
+      await until(l, id, /\$ /, 20_000);
+      await answers(id, 'echo "sum:$((6*7))"', /sum:42/);
+      type(id, 'echo "wait:$((1+1))"; sleep 1000\r');
+      await until(l, id, /wait:2/);
+      const prompts = () => said(id).split('$ ').length;
+      const n = prompts();
+      type(id, '\x03');
+      // What is typed in the same instant as ^C is dropped with it.
+      assert.ok(await settle(() => prompts() > n, 15_000), said(id).slice(-400));
+      await answers(id, 'echo "code:$?"', /code:130/);
+      l.send({ type: 'resize', id, cols: 101, rows: 33 });
+      const deadline = Date.now() + 15_000;
+      while (!/size:33 101/.test(said(id))) {
+        assert.ok(Date.now() < deadline, said(id).slice(-400));
+        const sizes = () => said(id).match(/size:\d/g)?.length ?? 0;
+        const had = sizes();
+        type(id, 'echo "size:$(stty size)"\r');
+        await settle(() => sizes() > had, 5_000);
+      }
+      type(id, 'exit 3\r');
+      assert.equal((await ended(id)).code, 3);
+      assert.doesNotMatch(l.stderr, /could not be relayed/);
+    });
+
+    await t.test('less pages', async () => {
+      const id = open(sh('seq -f "line %g." 1 500 | less'));
+      await until(l, id, /line 20\./, 20_000);
+      assert.doesNotMatch(said(id), /line 40\./);
+      type(id, ' ');
+      await until(l, id, /line 40\./);
+      type(id, 'G');
+      await until(l, id, /line 500\./);
+      type(id, 'q');
+      assert.equal((await ended(id)).code, 0);
+    });
+
+    await t.test('a missing program and a missing cwd are named before the start', async () => {
+      for (const id of [open(['/no/such/program']), open(['/bin/true'], { cwd: '/no/such/folder' })]) {
+        const end = await ended(id);
+        assert.deepEqual([end.type, end.code], ['error', 'ENOENT'], JSON.stringify(end));
+        assert.equal(framesOf(l, id).some(f => f.type === 'ptyStarted'), false);
+      }
+    });
+
+    // A shell's own job, a native program, and one started by a native program.
+    const JOBS = `${SLEEP} & ./${PING} >/dev/null & cmd //c "${PING} >nul" &`;
+    const kinds = (list) => ['s', 'p'].map(k => list.filter(x => x.startsWith(`${tag}${k}`)).length);
+    for (const how of ['the close', 'a kill of the launcher', 'a kill of the client']) {
+      await t.test(`nothing is left after ${how}`, async () => {
+        const on = how === 'a kill of the launcher' ? await launcher() : l;
+        const id = open(sh(`${JOBS} echo UP; wait`), { on, cwd: scratch });
+        await until(on, id, /UP/, 20_000);
+        let mine = [];
+        assert.ok(await settle(async () => {
+          mine = await native();
+          return String(kinds(mine)) === '1,2';
+        }, 15_000), `seen running: ${mine}`);
+        if (how === 'the close') l.send({ type: 'close', id });
+        else if (how === 'a kill of the launcher') on.kill();
+        else {
+          const clients = ourClients(rig);
+          assert.equal(clients.length, 1, `${clients}`);
+          safeKill(clients[0], 'SIGKILL', { expect: 'LogLevel=ERROR' });
+          const end = await ended(id);
+          assert.deepEqual([end.type, end.code], ['error', 'ETRANSPORT'], JSON.stringify(end));
+        }
+        let left = mine;
+        assert.ok(await settle(async () => { left = await native(); return left.length === 0; }, 15_000), `left: ${left}`);
+        t.diagnostic(`${how}: ${mine.join(', ')} were seen running, and then were gone`);
+      });
+    }
+    if (!shared) return;
+
+    const masterUp = async () => assert.equal((await rig.tr.reachability(CONFIG)).connected, true, 'the master is alive');
+    const PORT = 'echo "from:$(echo $SSH_CONNECTION | cut -d" " -f2):"';
+    const SERVE = `${PORT}; while read -r x; do echo "got:$((x*7)):"; done`;
+
+    await t.test('one terminal ends, by its program and by a close, and the other goes on', async () => {
+      const b = open(sh(SERVE));
+      const [, port] = await until(l, b, /from:(\d+):/, 20_000);
+      const a = open(sh(`${PORT}; ${SLEEP} & read -r x; exit 6`), { cwd: scratch });
+      assert.equal((await until(l, a, /from:(\d+):/, 20_000))[1], port, 'both are on one connection');
+      assert.ok(await settle(async () => (await native()).length === 1, 15_000), 'its job is seen running');
+      type(a, '\r');
+      const end = await ended(a);
+      assert.deepEqual([end.type, end.code], ['exit', 6], JSON.stringify(end));
+      assert.ok(await settle(async () => (await native()).length === 0, 15_000), 'its job is gone');
+      await answers(b, '6', /got:42:/);
+      const c = open(sh(SERVE));
+      assert.equal((await until(l, c, /from:(\d+):/, 20_000))[1], port);
+      l.send({ type: 'close', id: c });
+      await new Promise(r => setTimeout(r, 1_500));
+      await answers(b, '7', /got:49:/);
+      await masterUp();
+      l.send({ type: 'close', id: b });
+    });
+
+    await t.test('with ten sessions held an eleventh terminal starts, and the ten still answer', async () => {
+      const ten = [];
+      for (let i = 0; i < 10; i++) {
+        const id = open(sh(SERVE));
+        ten.push([id, (await until(l, id, /from:(\d+):/, 20_000))[1]]);
+      }
+      assert.equal(new Set(ten.map(([, port]) => port)).size, 1, 'all ten are on one connection');
+      const extra = open(sh(SERVE));
+      const [, port] = await until(l, extra, /from:(\d+):/, 20_000);
+      assert.notEqual(port, ten[0][1], 'the eleventh is on its own');
+      t.diagnostic(`ten sessions from port ${ten[0][1]}, the eleventh from ${port}`);
+      assert.doesNotMatch(said(extra), /refused|mux_client/);
+      for (const [i, id] of [extra, ...ten.map(([x]) => x)].entries()) await answers(id, String(i + 2), new RegExp(`got:${(i + 2) * 7}:`));
+      await masterUp();
+      // One at a time, as each is followed by a kill relay.
+      for (const id of [extra, ...ten.map(([x]) => x)]) {
+        type(id, '\x04');
+        assert.equal((await ended(id)).code, 0);
+        await new Promise(r => setTimeout(r, 300));
+      }
+      await masterUp();
+    });
+  });
+}
+
+// The terminal clients of this run: ssh itself, not a wrapper in front of it.
+function ourClients({ cli }) {
+  const mine = cli.find(a => a.startsWith('UserKnownHostsFile='));
+  return readdirSync('/proc').filter(p => /^\d+$/.test(p)).filter((p) => {
+    try {
+      const argv = readFileSync(`/proc/${p}/cmdline`, 'latin1').split('\0');
+      return path.basename(argv[0]) === 'ssh' && argv.includes(mine) && argv.includes('LogLevel=ERROR') && argv.includes('-tt');
+    } catch { return false; }
+  }).map(Number);
+}

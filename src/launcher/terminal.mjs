@@ -8,7 +8,7 @@
 //     /bin/sh trampoline (kinds/ptyscript.mjs) ─ exec program
 //
 // The kind supplies the middle as a PURE `ptyPlan(config, {command, token,
-// remoteId, loginShell})` — `docker exec -i -t …`, `ssh -tt …`, or for `host` the
+// remoteId, nonce, loginShell})` — `docker exec -i -t …`, `ssh -tt …`, or for `host` the
 // trampoline itself — plus `ptyMode` (does the trampoline `exec` the program
 // or stay as its parent) and `ptyResizeRelay`.
 //
@@ -36,12 +36,19 @@
 //    The program EXITING is reaped too: docker never forwards a hang-up
 //    (measured), so without it a job the program left in its session — or the
 //    program itself, when the client died — outlives the `exit`.
+//  - A WINDOWS CONSOLE on the far side (`viaConsole`), whose ssh client reports no
+//    exit status and may not end with the program. The command is typed in on
+//    `<nonce> COMMAND`, before the environment; the program starts on our go; its
+//    exit code is a title in the output (`ExitTitle`), and that title is the end.
 
 import { randomBytes } from 'node:crypto';
 import {
   FS_ERROR_CODES, PTY_DIM_MAX, PTY_INPUT_WINDOW_BYTES, PTY_WINDOW_BYTES, classifySpawnError,
 } from './protocol.mjs';
-import { ENV_NAME_RE, buildResizeScript, findMarker, overlayBlob, ptyTrampolineArgv } from './kinds/ptyscript.mjs';
+import { isWindows } from './hostos.mjs';
+import {
+  ENV_NAME_RE, ExitTitle, buildResizeScript, findMarker, overlayBlob, ptyTrampolineArgv, typedBlob,
+} from './kinds/ptyscript.mjs';
 import { TOKEN_VAR } from './kinds/reapscript.mjs';
 import { spawnPty } from './ptyhost.mjs';
 import { makeRunner } from './run.mjs';
@@ -54,6 +61,11 @@ const HELPER_CWD = '/';
 // marker split across chunks in.
 const HEAD_BYTES = 512;
 const PRE_TAIL_BYTES = 4096;
+// A Windows console's tty, which only its own session can open: no relay reaches it,
+// and ssh's own window change is the resize there.
+const CONSOLE_TTY = /^\/dev\/cons\d+$/;
+// Starts the program of a console terminal (kinds/ptyscript.mjs).
+const GO = Buffer.from('\n');
 // A resize relay is one `stty` on the target; past this it is abandoned and the
 // input it held released.
 const RELAY_TIMEOUT_MS = 5_000;
@@ -154,22 +166,25 @@ export class Terminals {
     // The overlay, then the PLUMBING — so the provider's binding beats an
     // overlay value, as `execEnv` makes it for an exec — then TERM, which beats
     // an overlay TERM (§5). In-band, never in argv.
-    const blob = overlayBlob([
+    const viaConsole = this.#transport.mayBeWindows === true && isWindows(remote?.loginShell);
+    const overlay = overlayBlob([
       ...Object.entries(f.pty.envOverlay ?? {}),
       ...(remoteId !== null ? [['CC_REMOTE', remoteId]] : []),
       [TOKEN_VAR, token],
       ['TERM', term],
     ]);
-    if (blob.length > PTY_INPUT_WINDOW_BYTES) {
+    if (overlay.length > PTY_INPUT_WINDOW_BYTES) {
       this.#fail(id, 'EPROTO', `envOverlay is larger than one input window (${PTY_INPUT_WINDOW_BYTES} bytes)`);
       return;
     }
+    const blob = viaConsole ? typedBlob(overlay) : overlay;
     const command = ptyTrampolineArgv({
       nonce, cwd: f.cwd, cols, rows, mode: this.#transport.ptyMode ?? 'exec', blobBytes: blob.length, argv: f.argv ?? null,
+      viaConsole,
     });
 
     let plan;
-    try { plan = this.#transport.ptyPlan(remote?.config ?? {}, { command, token, remoteId, loginShell: remote?.loginShell }); }
+    try { plan = this.#transport.ptyPlan(remote?.config ?? {}, { command, token, remoteId, nonce, loginShell: remote?.loginShell }); }
     catch (e) { this.#fail(id, classifySpawnError(e), errMsg(e)); return; }
 
     const t = {
@@ -183,9 +198,14 @@ export class Terminals {
       handle: { pid: null, token, remoteId, sid: null, loginShell: remote?.loginShell },
       started: false,
       closed: false,
-      blob,
-      // Bytes the helper will report written that are the blob's, not cc's:
-      // they earn no `inputAck`.
+      // What each marker asks for, until it has been sent.
+      answers: { command: plan.typed ?? null, overlay: blob },
+      viaConsole,
+      exitTitle: viaConsole ? new ExitTitle(nonce) : null,
+      // The program's exit code, once its title has arrived.
+      code: null,
+      // Bytes the helper will report written that are ours, not cc's: they earn
+      // no `inputAck`.
       ownBytes: 0,
       // cc's input accepted and not yet reported written — held here, queued in
       // the helper, or in flight. Capped at PTY_INPUT_WINDOW_BYTES.
@@ -216,7 +236,7 @@ export class Terminals {
       cwd: HELPER_CWD,
       cols,
       rows,
-      maxQueuedBytes: PTY_INPUT_WINDOW_BYTES + blob.length,
+      maxQueuedBytes: PTY_INPUT_WINDOW_BYTES + blob.length + (plan.typed?.length ?? 0) + GO.length,
     }, {
       // The CLIENT was exec'd. The PROGRAM's start is the trampoline's marker.
       onStarted: () => {},
@@ -229,27 +249,25 @@ export class Terminals {
 
   #data(t, b) {
     if (t.closed) return;
-    if (t.started) { this.#emit(t, b); return; }
+    if (t.started) { this.#output(t, b); return; }
     const text = b.toString('latin1');
     if (t.quoting && t.head.length < HEAD_BYTES) t.head = (t.head + text).slice(0, HEAD_BYTES);
     t.pre += text;
     let m = findMarker(t.pre, t.nonce);
-    if (m?.kind === 'overlay') {
-      // The trampoline is reading the program's environment, raw and `-echo`.
-      // NOTHING FROM HERE ON IS QUOTED to cc: the head so far holds the nonce,
-      // and a tty that echoed anyway would hand back the blob — the token and
-      // every overlay value. A client that dies now reports without a quote.
+    while (m && Object.hasOwn(t.answers, m.kind)) {
+      // The far side is reading, raw and `-echo`: the command, or the program's
+      // environment. NOTHING FROM HERE ON IS QUOTED to cc: the head so far holds
+      // the nonce, and a tty that echoed anyway would hand back the blob — the token
+      // and every overlay value. A client that dies now reports without a quote.
       t.quoting = false;
       t.head = '';
       t.pre = t.pre.slice(m.end);
-      if (t.blob) {
-        t.ownBytes += t.blob.length;
-        t.proc.write(t.blob);
-        t.blob = null;
-      }
+      const answer = t.answers[m.kind];
+      t.answers[m.kind] = null;
+      if (answer) this.#writeOwn(t, answer);
       m = findMarker(t.pre, t.nonce);
     }
-    if (!m || m.kind === 'overlay') {
+    if (!m) {
       if (t.pre.length > PRE_TAIL_BYTES) t.pre = t.pre.slice(-PRE_TAIL_BYTES);
       return;
     }
@@ -267,9 +285,36 @@ export class Terminals {
     t.pre = '';
     t.head = '';
     this.#write({ type: 'ptyStarted', id: t.id });
-    if (t.size) void this.#relay(t);
+    // Ahead of any input held for the program.
+    if (t.viaConsole) this.#writeOwn(t, GO);
+    if (t.size && this.#relays(t)) void this.#relay(t);
     else this.#flushInput(t);
-    if (rest.length > 0) this.#emit(t, rest);
+    if (rest.length > 0) this.#output(t, rest);
+  }
+
+  #writeOwn(t, b) {
+    t.ownBytes += b.length;
+    t.proc.write(b);
+  }
+
+  // The program's output, with a console terminal's exit title taken out of it.
+  #output(t, b) {
+    if (!t.exitTitle) { this.#emit(t, b); return; }
+    const { out, code } = t.exitTitle.push(b);
+    t.code = code;
+    this.#emit(t, out);
+    this.#finish(t);
+  }
+
+  // A CONSOLE TERMINAL ENDS ON ITS EXIT TITLE, once every byte in front of it is out.
+  // Never on ssh, whose client stays while a job the program left holds the console.
+  // The close hangs up this terminal's own client, which is never the master.
+  #finish(t) {
+    if (t.closed || t.code === null || t.held !== null) return;
+    this.#end(t);
+    this.#write({ type: 'exit', id: t.id, code: t.code, signal: null, timedOut: false });
+    t.proc.close();
+    void this.#reap(t.config, t.handle);
   }
 
   // As much of `chunk` as the credit covers goes out now; the rest is held and
@@ -297,7 +342,8 @@ export class Terminals {
     const held = t.held;
     t.held = null;
     if (held) this.#emit(t, held);
-    if (t.held === null && t.credit > 0) t.proc.resume();
+    this.#finish(t);
+    if (!t.closed && t.held === null && t.credit > 0) t.proc.resume();
   }
 
   input(f) {
@@ -325,7 +371,7 @@ export class Terminals {
     for (const b of t.input.splice(0)) this.#feed(t, b);
   }
 
-  // The drain report: the blob's bytes first, then cc's, credited exactly.
+  // The drain report: our own bytes first, then cc's, credited exactly.
   #written(t, n) {
     const own = Math.min(n, t.ownBytes);
     t.ownBytes -= own;
@@ -349,10 +395,15 @@ export class Terminals {
     const t = this.#open.get(String(f.id));
     if (!t || !dim(f.cols) || !dim(f.rows)) return;
     t.proc.resize(f.cols, f.rows);
-    if (this.#transport.ptyResizeRelay !== true) return;
+    if (!this.#relays(t)) return;
     // Coalesced to the latest: only the size the terminal ends at matters.
     t.size = { cols: f.cols, rows: f.rows };
     if (t.started && !t.relaying) void this.#relay(t);
+  }
+
+  // Whether a resize is relayed. A tty not reported yet counts as one that can be.
+  #relays(t) {
+    return this.#transport.ptyResizeRelay === true && !CONSOLE_TTY.test(t.tty ?? '');
   }
 
   // THE RESIZE RELAY: `stty` on the far tty, through the kind's own exec path,
@@ -394,6 +445,14 @@ export class Terminals {
 
   #exit(t, code, signal) {
     if (t.closed) return;
+    if (t.exitTitle && t.started) {
+      // No title, so nobody knows how the program ended: never an `exit`.
+      this.#emit(t, t.exitTitle.flush());
+      this.#end(t);
+      void this.#reap(t.config, t.handle);
+      this.#fail(t.id, 'ETRANSPORT', "the connection to the host ended before it reported the program's exit status");
+      return;
+    }
     this.#end(t);
     if (t.started) {
       this.#write({ type: 'exit', id: t.id, code, signal, timedOut: false });
@@ -413,7 +472,13 @@ export class Terminals {
     // read or about to exec, and docker never forwards the hang-up (measured).
     void this.#reap(t.config, t.handle);
     const head = t.head.replace(/\r/g, '');
-    const verdict = this.#transport.classifyFailure?.(t.config, { code: code ?? 1, stdout: '', stderr: head });
+    // A host that may be Windows can also be told by what came last. Not once the far
+    // side has spoken, because then nothing may be quoted.
+    const windows = this.#transport.mayBeWindows === true && t.handle.loginShell !== 'posix' && t.quoting;
+    const verdict = this.#transport.classifyFailure?.(t.config, {
+      code: code ?? 1, stdout: '', stderr: head,
+      ...(windows ? { terminal: true, stderrTail: t.pre.replace(/\r/g, '') } : {}),
+    });
     if (verdict) {
       this.#fail(t.id, verdict.code, verdict.message, verdict.stderr ? { stderr: verdict.stderr } : {});
       return;

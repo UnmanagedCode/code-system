@@ -32,6 +32,9 @@ export function loginShellFrom(stdout) {
   return /^(MINGW|MSYS|CYGWIN)|microsoft/i.test(value) ? 'git-bash' : 'posix';
 }
 
+/** Whether a stored `baseline.loginShell` says the host is a Windows machine. */
+export const isWindows = (loginShell) => loginShell === 'git-bash' || loginShell === 'cmd';
+
 // ── a login shell that cannot be used ────────────────────────────────
 
 // `ProtocolError.reason` of the two answers cmd.exe gives, which the baseline probe
@@ -58,3 +61,6 @@ export const POWERSHELL_TEXT = "this host's default ssh shell is PowerShell, whi
 
 export const cmdShellText = (dest) => `the default ssh shell on '${dest}' is cmd.exe, which this remote's last check`
   + ' did not find. Nothing was run. Disconnect and Connect it on its card.';
+
+export const changedShellText = (dest) => `'${dest}' is a Windows host, and its default ssh shell is not the one this`
+  + " remote's last check found. Nothing was run. Disconnect and Connect it on its card.";
