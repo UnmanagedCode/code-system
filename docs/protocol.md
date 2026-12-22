@@ -1143,8 +1143,9 @@ once, in `.wiki/gotchas/ssh-controlmaster-transport.md` §1.
 
 **A terminal that ended before any marker, on a host that may be Windows**
 (`terminal: true`), is read first by these rows, in this order. They look anywhere in
-`stderrTail`, because no command has run whose output it could be, and at the exit
-status only where it is named, because it is always 0 there. All are `EUNKNOWN`.
+`stderrTail`, because no command has run whose output it could be, and for the console
+title in `stderr` too, because a bash prints all its variables after it. They look at
+the exit status only where it is named, because it is always 0 there. All are `EUNKNOWN`.
 
 | Text | Message |
 |---|---|

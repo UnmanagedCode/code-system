@@ -1480,7 +1480,8 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
         const answer = (message) => ({ code: 'EUNKNOWN', message });
         if (stderrTail.includes(NO_GIT_BASH_MARKER)) return answer(NO_GIT_BASH_TEXT);
         if (stderrTail.includes(CMD_MARKER)) return answer(cmdShellText(dest));
-        if (stderrTail.includes(CONSOLE_TITLE)) return answer(changedShellText(dest));
+        // Looked for at the start as well: a bash prints all its variables after it.
+        if (stderr.includes(CONSOLE_TITLE) || stderrTail.includes(CONSOLE_TITLE)) return answer(changedShellText(dest));
         if (code === 255 && stderrTail.includes(SESSION_REFUSED)) {
           return answer(`the shared ssh connection to '${dest}' has no room for another session, and a connection of`
             + ` its own failed: ${allOf(stderrTail).split('\n').at(-1)}`);

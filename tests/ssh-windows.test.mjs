@@ -796,7 +796,9 @@ test('a terminal is refused by name with no Git Bash, and on a host the last che
   const none = await rig(t, { cmd: true, gitBash: false });
   openTerminal(none.l, 't', 'cmd');
   assertRefused(await ended(none.l, 't'), [/Git Bash was not found on this Windows host/, /gitforwindows\.org/]);
-  for (const [host, needles] of [[{ cmd: true }, [/cmd\.exe/]], [{}, [/Windows host/, /not the one/]]]) {
+  // bash answers the guard's `set` with every variable it has, however many those are.
+  const env = { CODE_SYSTEM_TEST_FILL: 'v'.repeat(20_000) };
+  for (const [host, needles] of [[{ cmd: true }, [/cmd\.exe/]], [{}, [/Windows host/, /not the one/]], [{ env }, [/Windows host/, /not the one/]]]) {
     const { l, stub } = await rig(t, host);
     openTerminal(l, 't', 'unset', ['/bin/sh', '-c', 'x & echo made > frag.txt']);
     assertRefused(await ended(l, 't'), [...needles, /Nothing was run/, /Disconnect and Connect/]);
