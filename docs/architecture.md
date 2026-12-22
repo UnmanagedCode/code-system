@@ -1048,7 +1048,8 @@ reaches them except as a quoted operand, and they background nothing. The backen
 one-off call with no shutdown path to close a channel on.
 
 **A bounded pool with a wait queue.** A single `sh` is strictly sequential. The
-pool is bucketed per target, identity and remote — the plan's own argv — and
+pool is bucketed per target, identity and remote — the plan's own argv and
+environment, hashed, the latter carrying a password — and
 each bucket holds at most the remote's cap: the record's `maxChannels`, else
 `CHANNEL_CAP.default` (`src/launcher/channel.mjs`). `ChannelPool.tryRun` answers:
 
@@ -1090,24 +1091,28 @@ each bucket holds at most the remote's cap: the record's `maxChannels`, else
   bounded by the cap either way. So a bucket has at most one open in progress
   while it has no live channel, and at most `cap` less its live channels after
   that. A plan with `serialOpen` (`ssh`, where each open is a login) has at most
-  **one** open in progress per bucket, at any cap: the live channels go on
-  serving the queue, and a hung open holds growth back until its watchdog ends
-  it. An op that is withdrawn does not stop an open already under way; the
+  **one** open in progress per **login**, at any cap and across every bucket of
+  that login: the live channels go on serving their queues, and a hung open holds
+  growth back until its watchdog ends it. When it ends, the other buckets of the
+  login get their turn, or what it learnt. An op that is withdrawn does not stop an open already under way; the
   channel it yields closes after the ordinary linger.
 - **Open backoff** (`CHANNEL_OPEN_BACKOFF`): after the n-th consecutive failed
   open (spawn error, exit or close before ready, non-zero handshake, handshake
   watchdog) no open is attempted for `min(firstMs·2^(n-1), maxMs)`; a successful
   open resets it. A channel *death* sets no backoff.
 - **A failed open the plan can read** (`openFailed`, asked only about a client
-  that exited by itself). For `ssh`: a login **refused** holds that argv and
-  environment for `CHANNEL_AUTH_HOLD_MS` in place of the backoff; no channel is
-  opened for it, ops take the per-op path, and a changed connection setting or
-  card password is another login. The hold is the pool's, so it outlives the
-  bucket. A refusal or an unreachable host with **no live master** (checked only
-  now) is the answer of every op then waiting for the bucket's first channel:
-  the client's exit status and stderr, classified by the caller as a per-op
-  exec's are, so no op dials twice to learn the same thing. With a live master
-  they are released to run over it.
+  that exited by itself). For `ssh`, exit 255 is a failure to connect, whatever
+  stderr says. With **no live master** (checked only now) it is the answer of
+  every op then waiting on a bucket with no channel, in every bucket of that
+  login: the client's exit status and stderr, classified by the caller as a
+  per-op exec's are, so no op dials twice to learn the same thing. With a live
+  master they are released to run over it, and so they are when the check does
+  not answer. A bucket with a live channel keeps its waiters for it either way.
+- **A refused login is held** for `CHANNEL_AUTH_HOLD_MS` in place of the
+  backoff: no channel is opened for that `login`, and its ops take the per-op
+  path. A `login` is how the account is dialled and with what credential, not the
+  remote's id, so cards on one account share the hold. Holds are the pool's, so
+  they outlive buckets, and setting one drops the expired.
 - **Release keeps `ENOREMOTE`.** A released op's own exec fails through
   `classifyFailure`, the operator-facing message the handshake exists to
   preserve: a channel is offered only after a handshake op has proved it alive,
@@ -1124,8 +1129,8 @@ each bucket holds at most the remote's cap: the record's `maxChannels`, else
   alive for ever.
 - **Ordering** is FIFO per bucket; nothing is promised across buckets.
 - **`close()`** rejects every waiter `ETRANSPORT` (`the launcher is shutting
-  down`), clears every wait and linger timer, and kills the channels, those
-  still in their handshake included.
+  down`), clears every wait and linger timer, kills the channels, those still in
+  their handshake included, and aborts what an `openFailed` started.
 
 The constants, each a symbol in `src/launcher/channel.mjs` (the comment beside
 it carries the full reasoning; none is an operator setting):
@@ -1158,8 +1163,9 @@ withdrawn by its own timeout and takes the existing warn-once path.
 
 **What a kind's plan adds.** Beside the argv, `channelPlan` may set
 `maxPayloadBytes` (a longer `writeFile` payload takes its own exec),
-`probeIdle`, `serialOpen` and `openFailed`. A bucket keeps the plan of its latest op, so a changed credential
-that rides in `env` reaches the next open.
+`probeIdle`, `serialOpen`, `login` and `openFailed`. A changed credential that
+rides in `env` is another bucket, so its ops never wait on a login made with the
+old one; the old bucket's channels close as they idle out.
 
 **The `ssh` channel is a connection of its own**, never a session on the shared
 master: `MaxSessions` counts sessions per connection, so a channel on the master
@@ -1443,7 +1449,8 @@ code-system launcher: channel carried <carried> of <admitted> admitted ops on <c
   dispatch). `ChannelPool.close()` rejects its remaining waiters `ETRANSPORT`
   uncounted; the `final` line is written before `close()`, after `shutdown()`
   has withdrawn every queued exec and file op, so it holds the identity.
-- `stats()` also reports `buckets` (bucket entries now), which the line omits.
+- `stats()` also reports `buckets` (bucket entries now) and `holds` (login holds
+  kept), which the line omits.
 - **Not measured:** the latency of `released` ops — they run outside the pool;
   only their count is recorded.
 - **Reading it on a live host:** the pool's share of host processes is

@@ -101,11 +101,10 @@ export const CHANNEL_LINGER_MS = 60_000;
 export const CHANNEL_PROBE_AFTER_MS = 5_000;
 export const CHANNEL_PROBE_MS = 2_000;
 
-// AFTER A LOGIN IS REFUSED, no channel is opened with that argv and environment
-// for this long, so a login that cannot be repeated (a second factor, a one-time
+// AFTER A LOGIN IS REFUSED, no channel is opened for that `login` for this long, so a login that cannot be repeated (a second factor, a one-time
 // code, a changed password) is not tried over and over until the account is
 // locked. A changed connection setting or credential is another login, and is
-// tried at once. Set by a plan's `openFailed`.
+// tried at once. Set by a plan's `openFailed`; a plan's `login` says what one is.
 export const CHANNEL_AUTH_HOLD_MS = 30 * 60_000;
 
 // How much of an opening client's stderr is kept to tell why it failed: enough
@@ -313,9 +312,10 @@ class Histogram {
 
 const isIdle = (c) => c.ready && !c.busy && !c.dead;
 
-// What a hold is for: the plan's argv and the environment, which carries a
-// password. Hashed, so no password is kept twice.
-const loginOf = (plan) => createHash('sha256')
+// A BUCKET IS ONE ARGV AND ENVIRONMENT, the second carrying a password: ops of a
+// changed credential never wait on, or ride, a login made with the old one.
+// Hashed, so no password is kept in clear.
+const bucketKey = (plan) => createHash('sha256')
   .update(JSON.stringify([plan.file, plan.args, plan.env ?? null])).digest('hex');
 
 export class ChannelPool {
@@ -332,8 +332,13 @@ export class ChannelPool {
   #buckets = new Map();
   // Clients still in their handshake, in no bucket yet: `close()` kills them too.
   #opening = new Set();
-  // `loginOf` → when its hold ends. Outside the buckets, which come and go.
+  // A `login` → when its hold ends. Outside the buckets, which come and go.
   #holds = new Map();
+  // The logins with an open in flight, for a plan with `serialOpen`: buckets of
+  // one login share it, so it is refused once whichever of them asked.
+  #logins = new Set();
+  // Aborted at `close()`: whatever a plan's `openFailed` started dies with it.
+  #closing = new AbortController();
   #closed = false;
   #n = {
     admitted: 0, carried: 0, channels: 0, released: 0, waited: 0, expired: 0,
@@ -376,6 +381,7 @@ export class ChannelPool {
       live,
       queued,
       buckets: this.#buckets.size,
+      holds: this.#holds.size,
       waitP50Ms: this.#wait.percentile(0.5),
       waitP95Ms: this.#wait.percentile(0.95),
       waitMaxMs: this.#wait.max,
@@ -442,7 +448,7 @@ export class ChannelPool {
     const ch = this.#fresh(bucket);
     if (ch) return this.#carry(ch, opts, startedAt);
     if (bucket.channels.length === 0 && bucket.opening === 0
-      && (this.#now() < bucket.retryAt || this.#held(plan))) {
+      && (this.#now() < bucket.retryAt || this.#held(bucket))) {
       this.#n.released += 1;
       return null;
     }
@@ -461,6 +467,7 @@ export class ChannelPool {
    */
   close() {
     this.#closed = true;
+    this.#closing.abort();
     for (const bucket of this.#buckets.values()) {
       for (const w of bucket.waiters.splice(0)) {
         this.#unhook(w);
@@ -473,20 +480,18 @@ export class ChannelPool {
   }
 
   #bucketFor(plan) {
-    // THE KEY IS THE PLAN'S OWN ARGV — which for docker is
-    // (container, user, remoteId), since the rest is invariant across every
-    // candidate op. No separate key derivation to keep in step with the plan.
-    const key = JSON.stringify([plan.file, ...plan.args]);
+    // THE KEY IS THE PLAN'S OWN — which for docker is (container, user,
+    // remoteId), since the rest is invariant across every candidate op. No
+    // separate key derivation to keep in step with the plan.
+    const key = bucketKey(plan);
     let bucket = this.#buckets.get(key);
     if (!bucket) {
       bucket = {
-        key, plan, cap: this.#maxPerTarget, channels: [], opening: 0, waiters: [], failures: 0, retryAt: 0,
+        key, plan, login: plan.login ?? key,
+        cap: this.#maxPerTarget, channels: [], opening: 0, waiters: [], failures: 0, retryAt: 0,
       };
       this.#buckets.set(key, bucket);
     }
-    // The key is the argv alone, and a password rides in `env`: the next open
-    // takes the latest.
-    bucket.plan = plan;
     return bucket;
   }
 
@@ -567,9 +572,10 @@ export class ChannelPool {
   }
 
   // THE POOL CANNOT SERVE THIS BUCKET: no live channel and no open in flight.
-  // Every waiter takes its own exec, whose failure the transport classifies.
+  // Every waiter takes its own exec, whose failure the transport classifies. A
+  // bucket whose login another one is trying now is not stranded yet.
   #releaseIfStranded(bucket) {
-    if (bucket.channels.length > 0 || bucket.opening > 0) return;
+    if (bucket.channels.length > 0 || bucket.opening > 0 || this.#waitsItsTurn(bucket)) return;
     for (const w of bucket.waiters.splice(0)) {
       this.#unhook(w);
       this.#n.released += 1;
@@ -618,36 +624,58 @@ export class ChannelPool {
     ch.lingerTimer.unref?.();
   }
 
-  #held(plan) {
-    const login = loginOf(plan);
-    const until = this.#holds.get(login);
-    if (until === undefined) return false;
-    if (this.#now() < until) return true;
-    this.#holds.delete(login);
-    return false;
+  #held(bucket) {
+    return this.#now() < (this.#holds.get(bucket.login) ?? 0);
+  }
+
+  #hold(login) {
+    for (const [other, until] of this.#holds) if (this.#now() >= until) this.#holds.delete(other);
+    this.#holds.set(login, this.#now() + CHANNEL_AUTH_HOLD_MS);
+  }
+
+  #waitsItsTurn(bucket) {
+    return bucket.plan.serialOpen === true && this.#logins.has(bucket.login);
   }
 
   // DEMAND-DRIVEN: one open per unserved waiter, up to the cap — but while the
   // bucket is UNPROVEN (no live channel) only one at a time, so a dead target
   // costs one failed exec rather than `cap` of them, and ALWAYS one at a time
-  // for a plan with `serialOpen`, so a login that has stopped working is refused
-  // once. Host processes stay bounded by the cap either way. Nothing opens while
+  // per login for a plan with `serialOpen`, so a login that does not work is
+  // refused once. Host processes stay bounded by the cap either way. Nothing opens while
   // the bucket backs off or its login is held.
   #grow(bucket) {
-    if (this.#closed || this.#now() < bucket.retryAt || this.#held(bucket.plan)) return;
+    if (this.#closed || this.#now() < bucket.retryAt || this.#held(bucket)) return;
     const limit = bucket.channels.length === 0 || bucket.plan.serialOpen
       ? 1 : bucket.cap - bucket.channels.length;
     // A channel being probed will take a waiter, so it asks for no open.
     const probing = bucket.channels.filter(c => c.probing).length;
-    while (bucket.opening < Math.min(bucket.waiters.length - probing, limit)
+    while (!this.#waitsItsTurn(bucket)
+      && bucket.opening < Math.min(bucket.waiters.length - probing, limit)
       && bucket.channels.length + bucket.opening < bucket.cap) {
       bucket.opening += 1;
-      const { plan } = bucket;
-      void this.#open(bucket, plan).then(({ ch, failure }) => {
+      const serial = bucket.plan.serialOpen === true;
+      if (serial) this.#logins.add(bucket.login);
+      void this.#open(bucket).then(({ ch, failure }) => {
         bucket.opening -= 1;
+        if (serial) this.#logins.delete(bucket.login);
         if (ch) this.#opened(bucket, ch);
-        else this.#openFailed(bucket, plan, failure);
+        else this.#openFailed(bucket, failure);
+        if (serial) this.#passTurn(bucket, failure);
       });
+    }
+  }
+
+  // The other buckets of a login, after an open of it: what the open learnt is
+  // theirs too, and else it is their turn.
+  #passTurn(done, failure) {
+    for (const bucket of this.#buckets.values()) {
+      if (bucket === done || bucket.login !== done.login || bucket.waiters.length === 0) continue;
+      if (failure?.final && bucket.channels.length === 0) {
+        this.#answer(bucket, failure);
+        continue;
+      }
+      this.#grow(bucket);
+      if (failure?.hold) this.#releaseIfStranded(bucket);
     }
   }
 
@@ -667,11 +695,11 @@ export class ChannelPool {
 
   // `failure` is what the plan's `openFailed` made of it, with the client's exit
   // status and stderr; absent for a failure the plan says nothing about.
-  #openFailed(bucket, plan, failure) {
+  #openFailed(bucket, failure) {
     this.#n.openFailed += 1;
     if (failure?.hold) {
-      // The hold stands in for the backoff: a changed credential is not delayed.
-      this.#holds.set(loginOf(plan), this.#now() + CHANNEL_AUTH_HOLD_MS);
+      // The hold stands in for the backoff.
+      this.#hold(bucket.login);
     } else {
       bucket.failures += 1;
       const { firstMs, maxMs } = this.#backoff;
@@ -707,7 +735,8 @@ export class ChannelPool {
   }
 
   /** @returns {Promise<{ch?:object, failure?:object|null}>} the proved-alive channel, or why there is none */
-  async #open(bucket, plan) {
+  async #open(bucket) {
+    const { plan } = bucket;
     let proc;
     try {
       proc = spawn(plan.file, plan.args, {
@@ -752,7 +781,9 @@ export class ChannelPool {
     // A client that ended by itself says why; one we killed says nothing.
     if (this.#closed || exit === null || !plan.openFailed) return {};
     const stderr = Buffer.concat(said);
-    const verdict = await plan.openFailed({ code: exit, stderr: stderr.toString('utf8') });
+    const verdict = await plan.openFailed({
+      code: exit, stderr: stderr.toString('utf8'), signal: this.#closing.signal,
+    });
     return { failure: verdict ? { ...verdict, code: exit, stderr } : null };
   }
 

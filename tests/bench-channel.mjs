@@ -82,7 +82,7 @@ function opList(remoteId, dir) {
     { name: 'lstat', frames: on([...E, 'find', '/usr/lib', '-maxdepth', '0', '-printf', `${FIND_FIELDS}\\n`]) },
     { name: 'readDir', frames: (id) => [readDir(remoteId, id, '/usr/lib')] },
     { name: 'realpath', frames: on([...E, 'realpath', '-e', '--', '/usr/lib']) },
-    { name: 'readDirs', frames: on(readDirsArgv(...CHAIN.map(p => `L${p}`))) },
+    { name: 'readDirs', frames: on(readDirsArgv(...CHAIN.map(p => `L${p}`))), comparable: withoutMtimes },
     { name: 'liveness', frames: on(['true']) },
     { name: 'readFile', frames: read('/etc/profile') },
     { name: 'read 1 KB', frames: read(`${dir}/kb`) },
@@ -95,10 +95,14 @@ const terminal = (l, id) => l.waitFor(f => f.id === id && TERMINAL.includes(f.ty
 const bytes = (l, id, type) => Buffer.concat(l.frames.filter(f => f.id === id && f.type === type)
   .map(f => Buffer.from(f.dataB64, 'base64')));
 
+// A live host's directories change under the run, so a `readDirs` record's mtime
+// (the field ahead of its first NUL) is left out of the comparison.
+const withoutMtimes = (b) => b.toString('latin1').replace(/\t\d+\.\d+\0/g, '\t\0');
+
 // What cc would see of an op, as one comparable string.
-function answerOf(l, id, f) {
+function answerOf(l, id, f, comparable = (b) => b) {
   const hash = (b) => createHash('sha256').update(b).digest('hex').slice(0, 16);
-  return `${f.type} ${f.code ?? ''} out=${hash(bytes(l, id, 'stdout'))} err=${hash(bytes(l, id, 'stderr'))}`
+  return `${f.type} ${f.code ?? ''} out=${hash(comparable(bytes(l, id, 'stdout')))} err=${hash(bytes(l, id, 'stderr'))}`
     + ` data=${hash(bytes(l, id, 'data'))}`;
 }
 
@@ -111,7 +115,7 @@ async function timed(l, op) {
   const f = await terminal(l, id);
   const ms = Number(process.hrtime.bigint() - started) / 1e6;
   if (f.type === 'error') throw new Error(`${op.name} failed: ${JSON.stringify(f)}`);
-  return { ms, answer: answerOf(l, id, f) };
+  return { ms, answer: answerOf(l, id, f, op.comparable) };
 }
 
 function stats(ms) {
@@ -401,7 +405,8 @@ async function main() {
       { name: 'after (channel)', channel: true, master: true },
     ]
     : [{ name: 'per-op spawn (off)', channel: false }, { name: 'held-open channel (on)', channel: true }];
-  console.log(`${SCRIPT}: ${REPS} samples per op after ${WARMUP} warm-ups, ${EXTRA_REPS} for the last two rows\n`);
+  console.log(`${SCRIPT}: ${REPS} samples per op after ${WARMUP} warm-ups, ${EXTRA_REPS} for the last two rows`);
+  console.log(`${SCRIPT}: the arms' readDirs answers are compared without mtimes\n`);
   // In turn, so the arms do not disturb each other's timings.
   const runs = [];
   for (const arm of arms) runs.push(await runArm(side, ops, arm));

@@ -463,10 +463,12 @@ function destFor(config) {
  * `connect` is the one caller that must not collapse it at all, and it is the
  * only one that reads `signal`.
  *
+ * `abort` kills it as the timeout does: its caller is going away.
+ *
  * @returns {Promise<{code:number|null, signal:string|null, stdout:string,
  *   stderr:string, error:Error|null}>}
  */
-function runSsh(cli, args, { timeoutMs, env }) {
+function runSsh(cli, args, { timeoutMs, env, abort }) {
   return new Promise((resolve) => {
     let child;
     try {
@@ -479,7 +481,7 @@ function runSsh(cli, args, { timeoutMs, env }) {
     let settled = false;
     // The bound settles the call itself: `close` may not fire until the remote
     // command ends, because a master holds a copy of this client's stderr.
-    const timer = setTimeout(() => {
+    const kill = () => {
       if (child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } }
       done({
         code: 1,
@@ -488,12 +490,15 @@ function runSsh(cli, args, { timeoutMs, env }) {
         stderr: Buffer.concat(err).toString('utf8'),
         error: null,
       });
-    }, timeoutMs);
+    };
+    const timer = setTimeout(kill, timeoutMs);
     timer.unref?.();
+    abort?.addEventListener('abort', kill, { once: true });
     const done = (v) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      abort?.removeEventListener('abort', kill);
       resolve(v);
     };
     child.stdout?.on('data', b => out.push(b));
@@ -518,10 +523,10 @@ function runSsh(cli, args, { timeoutMs, env }) {
  * Returns the RAW result: each caller owns its own interpretation of a non-zero
  * exit (`reachability` words it for a card, `connect` reads it as "no master").
  */
-function checkMaster(cli, controlPath, config, env) {
+function checkMaster(cli, controlPath, config, env, { timeoutMs = CHECK_TIMEOUT_MS, abort } = {}) {
   const auth = sshAuth(config, env);
   return runSsh(cli, [...sshBaseArgs(controlPath, { master: 'no', config }), ...auth.args, '-O', 'check', '--', destFor(config)],
-    { timeoutMs: CHECK_TIMEOUT_MS, env: auth.env });
+    { timeoutMs, env: auth.env, abort });
 }
 
 /**
@@ -701,7 +706,7 @@ function authAdvice(config) {
   return `Fix it in the operator's own ~/.ssh/config or ssh agent (${SSH_ENV} sets the whole ssh invocation)`;
 }
 
-export function createSshTransport({ cli, env = process.env } = {}) {
+export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = {}) {
   // No I/O here, deliberately: the factory runs on the handshake path and, in
   // the backend, once per remote per card render (src/api.mjs).
   const argv0 = cli ?? sshCliArgv();
@@ -886,41 +891,49 @@ export function createSshTransport({ cli, env = process.env } = {}) {
     // environment the per-op path gives it, at `/`. No `CC_EXEC_TOKEN` here: it
     // rides on each op.
     channelPlan(config, { remoteId = null } = {}) {
-      const transport = this;
       const auth = sshAuth(config, env);
       const remote = remoteCommand([
         CHDIR_SHELL, '-c', CHDIR_SCRIPT, 'sh', '/', '--',
         ...(remoteId !== null ? [`CC_REMOTE=${remoteId}`] : []),
         CHANNEL_SHELL,
       ]);
+      const dial = [
+        ...argv0.slice(1),
+        ...sshBaseArgs('none', { master: 'no', config }),
+        ...auth.args,
+        '--', destFor(config),
+      ];
       return {
         file: argv0[0],
-        args: [
-          ...argv0.slice(1),
-          ...sshBaseArgs('none', { master: 'no', config }),
-          ...auth.args,
-          '--', destFor(config), remote,
-        ],
+        args: [...dial, remote],
         env: auth.env,
+        // WHAT A REFUSAL IS OF: how this account is dialled and with what
+        // credential, whichever card asks. No remote id, and no password in
+        // clear.
+        login: createHash('sha256')
+          .update(JSON.stringify([argv0[0], dial, config?.password ?? null])).digest('hex'),
         maxPayloadBytes: CHANNEL_MAX_PAYLOAD_BYTES,
         // A lost network or a suspended host leaves an idle connection looking
         // healthy.
         probeIdle: true,
         // Each open is a login: one at a time.
         serialOpen: true,
-        // WHAT A FAILED OPEN MEANS. `hold`: the login was refused, so it is not
-        // tried again for a while. `final`: a call of this remote's own would
-        // fail the same way, there being no master to carry it, so the ops
-        // waiting are answered with this failure. Null: any other failure.
-        openFailed: async ({ code, stderr }) => {
+        // WHAT A FAILED OPEN MEANS. Exit 255 is ssh failing to connect, whatever
+        // it says. `hold`: the login was refused, so it is not tried again for a
+        // while. `final`: there is no master to carry a call of this remote's
+        // own, which would fail the same way, so the ops waiting are answered
+        // with this failure. A check that does not answer is not "no master".
+        // Null: any other exit.
+        openFailed: async ({ code, stderr, signal }) => {
           if (code !== 255) return null;
           const hold = LOGIN_REFUSED.some(p => p.test(stderr));
-          if (!hold && !transport.classifyFailure(config, { code, stdout: '', stderr })) return null;
-          let master = false;
+          let final = false;
           try {
-            master = (await checkMaster(argv0, controlPathFor(config), config, env)).code === 0;
-          } catch { /* no control path, so no master */ }
-          return { hold, final: !master };
+            const check = await checkMaster(argv0, controlPathFor(config), config, env,
+              { timeoutMs: checkTimeoutMs, abort: signal });
+            final = !check.error && !check.signal && check.code !== 0;
+          } catch { /* no control path: the per-op path says why */ }
+          return { hold, final };
         },
       };
     },

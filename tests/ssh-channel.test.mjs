@@ -20,12 +20,14 @@ const STAND_IN = `#!/bin/sh
 own=shared; check=
 for a in "$@"; do [ "$a" = ControlPath=none ] && own=own; [ "$a" = -O ] && check=1; last=$a; done
 if [ -n "$check" ]; then
+  if [ -e "$CTL/hangcheck" ]; then echo $$ >> "$CTL/checks"; exec sleep 30; fi
   [ -e "$CTL/master" ] && exit 0
   echo 'Control socket connect(x): No such file or directory' >&2; exit 255
 fi
 printf '%s\\n' "$own" >> "$CTL/calls"
 if [ "$own" = own ]; then
   echo $$ >> "$CTL/own"
+  if [ -e "$CTL/dead" ]; then echo 'ssh: connect to host h port 22: Connection refused' >&2; exit 255; fi
   if [ -e "$CTL/hang" ]; then exec sleep 30; fi
   while [ -e "$CTL/hold" ]; do sleep 0.02; done
 fi
@@ -46,7 +48,7 @@ async function rig(t, env = {}, over = {}) {
   const lines = async (name) => (await fs.readFile(path.join(dir, name), 'utf8').catch(() => ''))
     .split('\n').filter(Boolean);
   t.after(async () => {
-    for (const pid of await lines('own')) safeKill(Number(pid));
+    for (const pid of [...await lines('own'), ...await lines('checks')]) safeKill(Number(pid));
     await fs.rm(dir, { recursive: true, force: true });
   });
   const ssh = path.join(dir, 'ssh');
@@ -244,3 +246,18 @@ test('close while the host check waits for the open: it never runs and says noth
   assert.deepEqual(r.l.frames.filter(f => f.id === 'h1'), []);
   await finish(r);
 });
+
+// PINS that the control check after a failed open dies with the launcher too.
+for (const [how, stop] of [['stdin ends', (l) => l.closeStdin()], ['it is told to stop', (l) => l.kill('SIGTERM')]]) {
+  test(`a control check that hangs is killed when ${how}`, async (t) => {
+    const r = await rig(t);
+    await r.set('dead');
+    await r.set('hangcheck');
+    r.l.send(readFrame('r'));
+    await until(async () => (await r.lines('checks')).length === 1, 'the check to start');
+    const pid = Number((await r.lines('checks'))[0]);
+    stop(r.l);
+    await r.l.exited;
+    await until(() => !alive(pid), 'the check to die');
+  });
+}

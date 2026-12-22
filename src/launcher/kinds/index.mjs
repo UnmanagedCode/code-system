@@ -37,22 +37,22 @@ import { CHANNEL_CAP } from '../channel.mjs';
  *                                   docker and no ssh.
  * @property {(config:object, ctx:{remoteId:string|null})
  *            => (SpawnPlan & {maxPayloadBytes?:number, probeIdle?:boolean, serialOpen?:boolean,
- *                  openFailed?:(end:{code:number, stderr:string})
+ *                  login?:string, openFailed?:(end:{code:number, stderr:string, signal:AbortSignal})
  *                    => Promise<{hold:boolean, final:boolean}|null>})|null} [channelPlan]
  *   OPTIONAL, and PURE like `spawnPlan`. The argv of ONE long-lived shell on the
  *   target, which src/launcher/channel.mjs holds open and writes framed commands
  *   into instead of paying a process + daemon + container-exec setup per frame
  *   (measured: 84–94 ms → 3.5–4.4 ms per op). It must be INVARIANT across every
  *   op that may ride it — no cwd, no per-op env, no per-exec token — because the
- *   pool keys its channels on this argv and a running shell has no per-op
- *   command line to put anything on. `env` may change between calls; the next
- *   open takes the latest. `maxPayloadBytes` keeps a larger stdin payload off
+ *   pool keys its channels on this argv and `env`, and a running shell has no
+ *   per-op command line to put anything on. `maxPayloadBytes` keeps a larger stdin payload off
  *   the channel; `probeIdle` has a channel that sat idle prove itself before it
- *   is handed an op; `serialOpen` opens one channel of a bucket at a time.
+ *   is handed an op; `serialOpen` opens one channel of a `login` at a time.
  *   `openFailed` reads the client of an open that exited by itself: `hold` opens
- *   no other channel with this argv and env for CHANNEL_AUTH_HOLD_MS, `final`
- *   answers the waiting ops with that exit and stderr instead of releasing them
- *   to their own exec, and null is an ordinary failed open.
+ *   no other channel of this `login` (default: argv and env) for
+ *   CHANNEL_AUTH_HOLD_MS, `final` answers the waiting ops with that exit and
+ *   stderr instead of releasing them to their own exec, and null is an ordinary
+ *   failed open. `signal` aborts when the pool closes.
  *
  *   A KIND WITHOUT IT IS UNTOUCHED. Every call site treats an absent member as
  *   "no channel offered" and takes the per-op spawn path, which is why `host`

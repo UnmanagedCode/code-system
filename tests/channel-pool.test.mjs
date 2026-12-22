@@ -15,7 +15,7 @@ import { existsSync, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CHANNEL_PROBE_AFTER_MS, CHANNEL_PROBE_MS, ChannelPool } from '../src/launcher/channel.mjs';
+import { ChannelPool } from '../src/launcher/channel.mjs';
 import { buildReadScript, shellQuote } from '../src/launcher/fileops.mjs';
 import { buildReapScript } from '../src/launcher/kinds/reapscript.mjs';
 import { FS_ERROR_CODES } from '../src/launcher/protocol.mjs';
@@ -938,7 +938,7 @@ test('after a probe the bucket still grows', async (t) => {
 });
 
 // PINS the shipped idle threshold at its boundary.
-test('by default a channel is probed from CHANNEL_PROBE_AFTER_MS idle, not before', async (t) => {
+test('by default a channel is probed from 5 s idle, not before', async (t) => {
   const { p, c, commands } = await muted(t, { probeAfterMs: undefined, probeMs: undefined });
   await warm(p);
   const sent = async (idle) => {
@@ -947,21 +947,21 @@ test('by default a channel is probed from CHANNEL_PROBE_AFTER_MS idle, not befor
     await p.tryRun({ ...REQ, script: ':' });
     return await commands() - before;
   };
-  assert.equal(await sent(CHANNEL_PROBE_AFTER_MS - 1), 1);
-  assert.equal(await sent(CHANNEL_PROBE_AFTER_MS), 2);
+  assert.equal(await sent(4_999), 1);
+  assert.equal(await sent(5_000), 2);
 });
 
 // PINS the shipped probe limit: a silent channel is given up at it, long before
 // the op watchdog.
-test('by default a silent channel is replaced after CHANNEL_PROBE_MS', async (t) => {
+test('by default a silent channel is replaced after 2 s', async (t) => {
   const { p, c, silence } = await muted(t, { maxPerTarget: 1, probeAfterMs: undefined, probeMs: undefined });
   await warm(p);
   await silence();
-  c.step(CHANNEL_PROBE_AFTER_MS);
+  c.step(5_000);
   const started = Date.now();
   assert.equal((await p.tryRun({ ...REQ, script: ':' })).code, 0);
   const took = Date.now() - started;
-  assert.ok(took >= CHANNEL_PROBE_MS && took < 2 * CHANNEL_PROBE_MS, `${took} ms`);
+  assert.ok(took >= 2_000 && took < 4_000, `${took} ms`);
 });
 
 // PINS that the probe takes the channel out of its linger: it is not closed

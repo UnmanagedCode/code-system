@@ -100,7 +100,10 @@ connection generation once answered (a failed check is not memoised, so each
 later ask checks again), run detached so no other frame waits on it, and ended by
 `close` like a file operation. Like one, it rides the held-open channel. An
 unreachable host costs it one ssh `ConnectTimeout`, plus `CHANNEL_PROBE_MS`
-when an idle channel has first to be found dead.
+when an idle channel has first to be found dead. If the control check after the
+failed open does not answer either, it costs `CHECK_TIMEOUT_MS`
+(`kinds/ssh.mjs`) more and a second `ConnectTimeout`, the check's own op then
+dialling for itself.
 
 **Cost of the always-`true` capability:** one extra request/response pair per
 target per connection generation for a remote that advertises nothing. Nothing
@@ -785,26 +788,34 @@ The remote command is built as above, from the words
 | `CC_REMOTE` | on the channel, not per op; absent when the channel is unrouted |
 | `CC_EXEC_TOKEN` | never here; each op carries its own |
 | payload | a `writeFile` payload over `CHANNEL_MAX_PAYLOAD_BYTES` (`kinds/ssh.mjs`) takes its own session instead |
-| opening | one at a time per remote in a launcher, at any cap |
+| opening | one at a time per login in a launcher, at any cap, whichever remotes share it |
 | refused login | see below: not repeated for `CHANNEL_AUTH_HOLD_MS` |
+| client still opening, control check | killed when the launcher ends |
 | idle probe | an idle channel unused for `CHANNEL_PROBE_AFTER_MS` answers a round trip within `CHANNEL_PROBE_MS` before it is given an op, else it is closed. All such channels of a remote are probed at once; the op takes the first to answer, or a new channel |
 
-**A channel whose client exits without opening.** Read only for exit 255.
+**A channel whose client exits without opening.** Exit 255 is a failure to
+connect, whatever stderr says; any other exit is the ordinary failed open
+(backoff, per-op path). If the remote still has a live channel, waiting ops are
+served by it. With none:
 
-| stderr | With a live master | With none |
-|---|---|---|
-| a login refused: `Permission denied (…)` or `Received disconnect from …: Too many authentication failures`, on **any** line | ops run over the master; **held** | ops waiting for the channel get this failure; **held** |
-| any other row of "How an ssh failure becomes a code" at exit 255 (host unreachable, host key) | ops run over the master | ops waiting for the channel get this failure |
-| anything else | the ordinary failed open: backoff, per-op path | same |
+| Master (`-O check`, asked only now) | Waiting ops |
+|---|---|
+| live | run over the master |
+| none | get this failure: the client's exit status and stderr, classified as a per-op exec's are, so the same code and message |
+| the check does not answer in `CHECK_TIMEOUT_MS` | take the per-op path |
 
-- **Held:** no channel is opened with that argv and password for
-  `CHANNEL_AUTH_HOLD_MS` (`src/launcher/channel.mjs`) in this launcher; ops take
-  the per-op path meanwhile. A changed connection setting or card password ends
-  it at once. A change outside the card (ssh config, agent, key file contents,
-  the server) waits it out, or a launcher restart.
-- **"This failure"** is the client's exit status and stderr, classified as a
-  per-op exec's are: the same code and message.
-- The master is asked (`-O check`) only after such a failure.
+- **Held**, in addition, when stderr has a refusal on **any** line:
+  `Permission denied (…)`, or `Received disconnect from …: Too many
+  authentication failures`. No channel is opened for that login for
+  `CHANNEL_AUTH_HOLD_MS` (`src/launcher/channel.mjs`) in this launcher; its ops
+  take the per-op path meanwhile. No other failure holds.
+- **A login** is the channel's argv up to the remote command (the ssh
+  invocation, its options, port, key file, `<user>@<host>`) and the password,
+  hashed. The remote's id is no part of it, so cards on one account share the
+  hold.
+- A changed connection setting or card password is another login, tried at once.
+  A change outside the card (ssh config, agent, key file contents, the server)
+  waits the hold out, or a launcher restart.
 
 **`connect` is four steps, in this order, and it is idempotent.** Steps 1, 3 and
 4 each spawn ssh — **three spawns**, in two invocation shapes (`-O check` twice,

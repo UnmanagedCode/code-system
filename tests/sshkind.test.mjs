@@ -1713,3 +1713,13 @@ test('channelPlan: the remote string, through a real shell, holds a shell at / t
   assert.equal(run.status, 0, run.stderr);
   assert.equal(run.stdout, '/\nr1\n');
 });
+
+// PINS what a refused login is held for: the account and how it is dialled,
+// never the remote's id, and no password in clear.
+test('channelPlan: login names the account and credential, not the card', () => {
+  const of = (over = {}, remoteId = 'r1') => channelPlan({ ...CONFIG, ...over }, { remoteId }, {}).login;
+  assert.equal(of(), of({}, 'another'));
+  const others = [{ host: 'other' }, { user: 'other' }, { port: 2222 }, { identityFile: '/k/id' }, { password: 'one' }, { password: 'two' }];
+  assert.equal(new Set([of(), ...others.map(o => of(o))]).size, others.length + 1);
+  assert.doesNotMatch(of({ password: 'hunter2' }), /hunter2/);
+});

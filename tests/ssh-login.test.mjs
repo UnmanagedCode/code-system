@@ -26,7 +26,9 @@ const UNREACHABLE = 'ssh: connect to host h port 22: Connection refused\r\n';
 const DROPPED = 'kex_exchange_identification: Connection closed by remote host\r\n';
 
 // `<dir>/master` is a live master, `<dir>/fail` the stderr every login fails
-// with, `<dir>/hang` makes a channel's login hang.
+// with, `<dir>/badpass` a password that is refused. `<dir>/slow` holds every
+// login back, `<dir>/hang` hangs a channel's and `<dir>/hangcheck` a control
+// check.
 const standIn = (dir) => `#!/bin/sh
 CTL='${dir}'
 own=; check=
@@ -36,12 +38,17 @@ for a in "$@"; do
   last=$a
 done
 if [ -n "$check" ]; then
+  if [ -e "$CTL/hangcheck" ]; then echo $$ >> "$CTL/hung"; exec sleep 30; fi
   [ -e "$CTL/master" ] && exit 0
   echo 'Control socket connect(x): No such file or directory' >&2; exit 255
 fi
 if [ -n "$own" ] || [ ! -e "$CTL/master" ]; then
   kind=op; [ -n "$own" ] && kind=own
   echo $kind >> "$CTL/logins"
+  while [ -e "$CTL/slow" ]; do sleep 0.02; done
+  if [ -e "$CTL/badpass" ] && [ "$CODE_SYSTEM_SSH_PASSWORD" = "$(cat "$CTL/badpass")" ]; then
+    echo 'dev@h: Permission denied (publickey,password).' >&2; exit 255
+  fi
   if [ -e "$CTL/fail" ]; then sleep 0.05; cat "$CTL/fail" >&2; exit 255; fi
 fi
 if [ -n "$own" ]; then
@@ -53,7 +60,7 @@ fi
 exec /bin/sh -c "$last"
 `;
 
-async function rig(t, poolOpts = {}) {
+async function rig(t, poolOpts = {}, transportOpts = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-login-'));
   const at = (name) => path.join(dir, name);
   const lines = async (name) => (await fs.readFile(at(name), 'utf8').catch(() => '')).split('\n').filter(Boolean);
@@ -63,14 +70,17 @@ async function rig(t, poolOpts = {}) {
   });
   const ssh = path.join(dir, 'ssh');
   await fs.writeFile(ssh, standIn(dir), { mode: 0o755 });
-  const transport = createSshTransport({ cli: [ssh] });
+  const transport = createSshTransport({ cli: [ssh], ...transportOpts });
   let time = 1_000_000;
   const pool = new ChannelPool({ transport, now: () => time, ...poolOpts });
   t.after(() => pool.close());
   const config = { host: 'h', user: 'dev' };
-  const run = (script, over = {}) => makeRunner(transport, { ...config, ...over }, 'alpha', { channels: pool })({ script });
+  // One op of the card `remoteId`, on the account `over` changes.
+  const as = (remoteId, script, over = {}, signal = null) => makeRunner(
+    transport, { ...config, ...over }, remoteId, { channels: pool })({ script, signal });
+  const run = (script, over = {}) => as('alpha', script, over);
   return {
-    dir, at, pool, transport, config, run, lines,
+    dir, at, pool, transport, config, run, as, lines,
     logins: () => lines('logins'),
     set: (name, text = '') => fs.writeFile(at(name), text),
     clear: (name) => fs.rm(at(name), { force: true }),
@@ -221,25 +231,42 @@ test('a hanging open blocks growth no longer than its time limit', async (t) => 
   assert.ok(await until(() => r.pool.stats().live >= 2), 'and the bucket grows again');
 });
 
-// PINS that a failure that is no refusal and no unreachable host keeps the
-// ordinary backoff and the per-op path.
-test('a dropped handshake takes the per-op path and is not held', async (t) => {
+// PINS that a client which exits 255 without opening failed to connect whatever
+// it says: with no master its failure answers the ops, which dial no second time,
+// and nothing is held.
+test('a dropped handshake answers the waiting ops with one login, and is not held', async (t) => {
   const r = await rig(t);
   await r.set('fail', DROPPED);
-  assert.equal((await r.run('true')).code, 255);
-  assert.deepEqual(await r.logins(), ['own', 'op']);
+  const answers = await Promise.all(Array.from({ length: 5 }, () => r.run('true')));
+  for (const a of answers) assert.deepEqual([a.code, a.stderr], [255, DROPPED]);
+  assert.deepEqual(await r.logins(), ['own']);
   await r.clear('fail');
   r.step(MINUTE);
-  await r.run('true');
-  assert.deepEqual(await r.logins(), ['own', 'op', 'own']);
+  assert.equal((await r.run('true')).code, 0);
+  assert.deepEqual(await r.logins(), ['own', 'own']);
 });
+
+// PINS that only a refusal holds: once an unreachable host or a host key fault
+// is gone and the backoff has passed, a channel is opened again.
+for (const [name, stderr] of [['an unreachable host', UNREACHABLE], ['a host key failure', 'Host key verification failed.\r\n']]) {
+  test(`after ${name} a channel is opened again`, async (t) => {
+    const r = await rig(t);
+    await r.set('fail', stderr);
+    await assert.rejects(r.run('true'));
+    await r.clear('fail');
+    r.step(MINUTE);
+    assert.equal((await r.run('true')).code, 0);
+    assert.deepEqual(await r.logins(), ['own', 'own']);
+    assert.equal(r.pool.stats().live, 1);
+  });
+}
 
 // PINS the plan's payload limit at its boundary: at it a write rides the channel,
 // one byte more takes its own session.
 test('a payload at the ssh limit rides the channel, one byte more does not', async (t) => {
   const r = await rig(t);
   await r.set('master');
-  const limit = r.transport.channelPlan(r.config).maxPayloadBytes;
+  const limit = 256 * 1024;
   const write = async (n) => {
     const res = await makeRunner(r.transport, r.config, 'alpha', { channels: r.pool })(
       { script: 'wc -c', stdinData: Buffer.alloc(n, 0x61) });
@@ -260,4 +287,115 @@ test('a refusal behind a login banner is held too', async (t) => {
   r.step(MINUTE);
   await r.run('printf ok');
   assert.deepEqual(await r.logins(), ['own']);
+});
+
+// PINS that a refusal is found on any line: between a banner and what follows it.
+test('a refusal between a banner and a trailing line is held', async (t) => {
+  const r = await rig(t);
+  await r.set('master');
+  await r.set('fail', `Authorised users only.\r\n${DENIED}Connection closed by 10.0.0.1 port 22\r\n`);
+  await r.run('true');
+  r.step(MINUTE);
+  await r.run('true');
+  assert.deepEqual(await r.logins(), ['own']);
+});
+
+// PINS that ops arriving with a new credential while the old one's login is in
+// progress get their own login's outcome, never the old one's failure.
+test('a password changed during a login does not inherit its failure', async (t) => {
+  const r = await rig(t);
+  await r.set('badpass', 'old');
+  await r.set('slow');
+  const stale = r.run('printf old', { password: 'old' }).then(() => null, e => e.code);
+  assert.ok(await until(async () => (await r.logins()).length === 1));
+  const fresh = r.run('printf new', { password: 'new' });
+  await r.clear('slow');
+  assert.equal(await stale, 'EUNKNOWN');
+  assert.equal((await fresh).stdout.toString(), 'new');
+});
+
+// PINS that a control check which does not answer is not "no master": the
+// waiting ops take the per-op path.
+test('a control check that does not answer releases the ops to their own exec', async (t) => {
+  const r = await rig(t, {}, { checkTimeoutMs: 300 });
+  await r.set('fail', UNREACHABLE);
+  await r.set('hangcheck');
+  await assert.rejects(r.run('true'), (e) => e.code === 'ENOREMOTE');
+  assert.deepEqual(await r.logins(), ['own', 'op']);
+});
+
+const CARDS = ['alpha', 'beta', 'gamma'];
+
+// PINS that one account is refused once however many cards name it, whether they
+// ask together or one after another.
+for (const master of [true, false]) {
+  test(`three cards on one account asking together cost one refused login (master: ${master})`, async (t) => {
+    const r = await rig(t);
+    if (master) await r.set('master');
+    await r.set('fail', DENIED);
+    const answers = await Promise.all(CARDS.map(id => r.as(id, 'printf ok')
+      .then(res => res.stdout.toString(), e => e.code)));
+    assert.deepEqual(answers, Array(3).fill(master ? 'ok' : 'EUNKNOWN'));
+    assert.deepEqual(await r.logins(), ['own']);
+  });
+}
+
+test('a card asking after another on the same account was refused opens nothing', async (t) => {
+  const r = await rig(t);
+  await r.set('master');
+  await r.set('fail', DENIED);
+  for (const id of CARDS) assert.equal((await r.as(id, 'printf ok')).stdout.toString(), 'ok');
+  assert.deepEqual(await r.logins(), ['own']);
+});
+
+// PINS that cards sharing one account share its logins one at a time, and each
+// still gets its channel.
+test('three cards on one account all get a channel, never two logins at once', async (t) => {
+  const r = await rig(t);
+  await Promise.all(CARDS.map(id => r.as(id, 'true')));
+  assert.equal(r.pool.stats().live, 3);
+  assert.deepEqual(await r.lines('overlap'), []);
+});
+
+// PINS that another host, user, port, password or key is another login.
+test('a hold covers its own account only', async (t) => {
+  const r = await rig(t);
+  await r.set('master');
+  await r.set('fail', DENIED);
+  const accounts = [{}, { host: 'other' }, { user: 'root' }, { port: 2222 }, { password: 'pw' }, { identityFile: '/k' }];
+  for (const [i, over] of accounts.entries()) {
+    await r.as(`card${i}`, 'true', over);
+    await r.as(`again${i}`, 'true', over);
+  }
+  assert.equal((await r.logins()).length, accounts.length);
+});
+
+// PINS that holds do not accumulate: an expired one goes when the next is set.
+test('expired holds are dropped when a new one is set', async (t) => {
+  const r = await rig(t);
+  await r.set('master');
+  await r.set('fail', DENIED);
+  await r.run('true', { host: 'a' });
+  await r.run('true', { host: 'b' });
+  assert.equal(r.pool.stats().holds, 2);
+  r.step(31 * MINUTE);
+  await r.run('true', { host: 'c' });
+  assert.equal(r.pool.stats().holds, 1);
+});
+
+// PINS that an open whose only waiter was cancelled still completes, lingers out
+// and leaves nothing that blocks the next one.
+test('a cancelled op during an open leaves the bucket able to open again', async (t) => {
+  const r = await rig(t, { lingerMs: 300 });
+  await r.set('slow');
+  const ac = new AbortController();
+  const gone = r.as('alpha', 'true', {}, ac.signal).then(() => 'ran', () => 'cancelled');
+  assert.ok(await until(async () => (await r.logins()).length === 1));
+  ac.abort();
+  assert.equal(await gone, 'cancelled');
+  await r.clear('slow');
+  assert.ok(await until(() => r.pool.stats().live === 1), 'the open completes');
+  assert.ok(await until(() => r.pool.stats().buckets === 0), 'and the bucket goes');
+  assert.equal((await r.run('printf ok')).stdout.toString(), 'ok');
+  assert.deepEqual(await r.logins(), ['own', 'own']);
 });

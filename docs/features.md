@@ -484,10 +484,12 @@ writes and code-conductor's own file lookups (`docs/architecture.md` → "The he
   session instead of a channel.
 - **A refused login is not repeated.** If the server refuses a channel's login
   (a wrong or changed password, a second factor, too many keys), no other
-  channel is tried for half an hour, so retries cannot lock the account.
-  Operations go over the shared connection while it is up. Changing the remote's
-  settings or password tries again at once; a fix made elsewhere (your ssh
-  config or agent, or the server) is picked up when the half hour ends or
+  channel is tried for that account for `CHANNEL_AUTH_HOLD_MS`, so retries
+  cannot lock it, however many remotes use the account. Operations go over the
+  shared connection while it is up. Only the connection settings and the
+  credential end the wait early: saving a new label, mirror, exclude list or
+  channel cap does not. Channels already open keep serving. A fix made elsewhere
+  (your ssh config or agent, or the server) is picked up when the wait ends or
   code-conductor reconnects the System.
 - **After Disconnect** a switched-off remote refuses commands at once; an idle
   channel still open to it closes within `CHANNEL_LINGER_MS`.
