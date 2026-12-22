@@ -11,8 +11,8 @@ import { ProtocolError } from './protocol.mjs';
 
 // How cc spells `/` as the directory to list: `readDir`'s operand, and a list
 // request of `readDirs`.
-const READ_DIR_ROOT = '/./.';
-const READ_DIRS_ROOT = 'L/.';
+export const READ_DIR_ROOT = '/./.';
+export const READ_DIRS_ROOT = 'L/.';
 
 // Sets `add` to the mounts a listing of `/` lacks, a blank before each, and fails when
 // `/proc/mounts` cannot be read. A caller expands `$add` unquoted under `set -f`: a

@@ -610,16 +610,27 @@ const LISTINGS = {
   })),
 };
 
+// A mount only the far side's `/proc/mounts` names, as a drive is.
+const DRIVE = 'code-system-drive';
+
 // `sh` and `find` on the far side's PATH, each noting the words it was started with:
-// a held channel shows nothing of its commands in ssh's own arguments.
+// a held channel shows nothing of its commands in ssh's own arguments. `sh` then reads
+// a mounts file that names DRIVE, and both take it for a folder that exists.
 async function witnesses(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-winwords-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const log = path.join(dir, 'log');
+  const drive = path.join(dir, DRIVE);
+  await fs.mkdir(drive);
+  await fs.writeFile(path.join(dir, 'mounts'), `C: /${DRIVE} ntfs binary 1 1\n`);
+  const stand = {
+    sh: `s=$2; s=\${s//\\/proc\\/mounts/${dir}/mounts}; s=\${s//'[ -e "$m" ]'/'[ -e "${dir}$m" ]'}; set -- "$1" "$s" "\${@:3}"`,
+    find: `for a do shift; [ "$a" = /${DRIVE} ] && a=${drive}; set -- "$@" "$a"; done`,
+  };
   for (const name of ['sh', 'find']) {
     const real = spawnSync('/bin/sh', ['-c', `command -v ${name}`], { encoding: 'utf8' }).stdout.trim();
     await fs.writeFile(path.join(dir, name),
-      `#!/bin/sh\nprintf '%s\\0' ${name} "$@" '' >> ${shellQuote(log)}\nexec ${real} "$@"\n`, { mode: 0o755 });
+      `#!/bin/bash\nprintf '%s\\0' ${name} "$@" '' >> ${shellQuote(log)}\n${stand[name]}\nexec ${real} "$@"\n`, { mode: 0o755 });
   }
   return {
     PATH: `${dir}:${process.env.PATH}`,
@@ -632,8 +643,10 @@ async function witnesses(t) {
   };
 }
 
-// PINS which hosts are sent the function, for `/` only and also past the channel's
-// bounds, and that a host known not to be Windows is sent cc's exact command.
+// PINS which hosts have their drives listed, for `/` only and also past the channel's
+// bounds. An op's own exec is held to the words: the function, or, for a host known not
+// to be Windows, cc's exact command. A held channel may be sent another command, so
+// there it is the answer that has to name the drive, or not.
 for (const [channel, hosts] of [['1', { cmd: true }], ['0', { cmd: true }], ['1', {}], ['0', {}]]) {
   const windows = hosts.cmd ? ['cmd'] : ['yes', 'unset'];
   test(`a listing of / is completed on a host that may be Windows (${windows}, channel ${channel === '1' ? 'on' : 'off'})`, async (t) => {
@@ -645,15 +658,21 @@ for (const [channel, hosts] of [['1', { cmd: true }], ['0', { cmd: true }], ['1'
       l.send({ type: 'exec', id, remoteId, cwd: '/', argv, stdin: 'ignore' });
       const end = await ended(l, id);
       assert.deepEqual([end.type, end.code], ['exit', 0], `${JSON.stringify(end)} ${outOf(l, id, 'stderr')}`);
-      return far.first();
+      return { words: await far.first(), drive: outOf(l, id).includes(DRIVE) };
     };
-    const elsewhere = [readDirArgv('/tmp/.'), readDirsArgv('L/tmp', 'S/')];
+    const elsewhere = [readDirArgv('/usr/.'), readDirsArgv('L/usr', 'S/')];
+    const check = async (remoteId, argv, words, drive, exact) => {
+      const got = await ran(remoteId, argv);
+      assert.equal(got.drive, drive, `${remoteId} ${argv.slice(-1)}`);
+      if (exact) assert.deepEqual(got.words, words, remoteId);
+    };
     for (const remoteId of windows) {
-      for (const [name, [argv, completed]] of Object.entries(LISTINGS)) assert.deepEqual(await ran(remoteId, argv), completed, `${remoteId} ${name}`);
-      for (const argv of elsewhere) assert.deepEqual(await ran(remoteId, argv), argv.slice(2), remoteId);
+      for (const [name, [argv, completed]] of Object.entries(LISTINGS)) await check(remoteId, argv, completed, true, channel === '0' || name === 'oversize');
+      for (const argv of elsewhere) await check(remoteId, argv, argv.slice(2), false, channel === '0');
     }
     if (hosts.cmd) return;
-    for (const argv of [...Object.values(LISTINGS).map(([sent]) => sent), ...elsewhere]) assert.deepEqual(await ran('no', argv), argv.slice(2));
+    for (const [name, [argv]] of Object.entries(LISTINGS)) await check('no', argv, argv.slice(2), false, channel === '0' || name === 'oversize');
+    for (const argv of elsewhere) await check('no', argv, argv.slice(2), false, channel === '0');
   });
 }
 

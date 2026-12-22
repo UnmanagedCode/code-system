@@ -18,6 +18,7 @@ import { feedStdin, makeRunner, stdinFor } from './run.mjs';
 import { Terminals } from './terminal.mjs';
 import { withinRoot } from './remotes.mjs';
 import { completeRootListing } from './rootlisting.mjs';
+import { shortReadDirs } from './listingforms.mjs';
 
 // THE ONE CWD A FENCE MUST NOT REFUSE, and it is cc's placeholder, not a
 // location: every derived operation (`stat`, `readDir`, `realpath`, `mkdir`,
@@ -284,14 +285,18 @@ export class Session {
       remoteId: remote?.remoteId ?? null,
       token,
       loginShell: remote?.loginShell,
+      // Whether `argv` is cc's listing of `/` with the drives added.
+      drives: false,
     };
     const verdict = admits(f);
     // Before the routing, so a channel and the per-op spawn send the same command.
     // Any host not known to be something else: a host that is not Windows has
     // nothing to add.
     if (req.argv && this.#transport.mayBeWindows === true && req.loginShell !== 'posix') {
-      try { req.argv = completeRootListing(verdict.op, req.argv); }
+      const asked = req.argv;
+      try { req.argv = completeRootListing(verdict.op, asked); }
       catch (e) { this.#fail(id, e?.code ?? 'EUNKNOWN', errMsg(e)); return; }
+      req.drives = req.argv !== asked;
     }
 
     // THE HELD-OPEN CHANNEL, when this frame is one of cc's own derivations.
@@ -471,7 +476,11 @@ export class Session {
     // channel runner has ONE input shape — identical to `makeRunner`'s
     // `['/bin/sh','-c',script]`. A path containing a quote or a newline is safe:
     // it sits inside the quoted operand.
-    const script = req.argv.map(shellQuote).join(' ');
+    //
+    // A listing may go as its short form; `req` keeps today's command, for the
+    // op's own exec.
+    const short = verdict.op === 'readDirs' ? shortReadDirs(req.argv, { drives: req.drives }) : null;
+    const script = (short?.argv ?? req.argv).map(shellQuote).join(' ');
     const run = this.#channels.tryRun({
       config: state.config,
       remoteId: state.handle.remoteId,
@@ -481,9 +490,9 @@ export class Session {
       token: req.token,
       // STREAMED, not collected: the frames go out as the bytes arrive, exactly
       // as the spawn path's stream handlers do, so a large `readDir` is not
-      // materialised here.
-      collect: false,
-      onStdout: (b) => this.#channelChunk(id, state, 'stdout', b),
+      // materialised here. A short form's stdout is: it has to be translated.
+      collect: short !== null,
+      onStdout: short ? null : (b) => this.#channelChunk(id, state, 'stdout', b),
       onStderr: (b) => this.#channelChunk(id, state, 'stderr', b),
       signal: state.ac.signal,
       onDispatch: () => { state.dispatched = true; },
@@ -491,7 +500,7 @@ export class Session {
     });
     if (!run) return false;
     this.#execs.set(id, state);
-    void this.#channelSettle(id, state, run);
+    void this.#channelSettle(id, state, run, short);
     return true;
   }
 
@@ -507,7 +516,7 @@ export class Session {
   // The channel's equivalent of the spawn path's `close` handler, and it answers
   // the same three questions in the same order: is the id still ours, is this
   // the TRANSPORT's failure or the command's, and does the far side need reaping.
-  async #channelSettle(id, state, run) {
+  async #channelSettle(id, state, run, short) {
     let res = null;
     let err = null;
     try { res = await run; }
@@ -517,11 +526,16 @@ export class Session {
       return;
     }
     this.#execs.delete(id);
-    if (!err && res === null) {
-      // RELEASED: the pool could not serve it, so it runs on the spawn path,
-      // which registers it under the same id.
+    const answer = !err && res !== null && short ? this.#shortAnswer(res, short) : undefined;
+    if ((!err && res === null) || answer === null) {
+      // RELEASED: the pool could not serve it, or its short form answered nothing
+      // readable, so it runs on the spawn path, which registers it under the same id.
       state.release();
       return;
+    }
+    // In pieces, for `MAX_LINE_BYTES`.
+    for (let at = 0; at < (answer?.length ?? 0); at += CHUNK_BYTES) {
+      this.#channelChunk(id, state, 'stdout', answer.subarray(at, at + CHUNK_BYTES));
     }
     state.closed = true;
     if (err?.notStarted && state.terminated) {
@@ -561,6 +575,15 @@ export class Session {
         ...(state.orphaned ? { descendantsMaySurvive: true } : {}),
       });
     }
+  }
+
+  // A listing's stdout as cc knows it, or null when it has to be asked again. One that
+  // failed without falling back, killed or never started, answers its status alone.
+  #shortAnswer(res, short) {
+    const { fellBack, out } = short.parse(res.stdout);
+    if (!fellBack && res.code !== 0) return Buffer.alloc(0);
+    if (fellBack || out === null) this.#fellBack += 1;
+    return out;
   }
 
   // ONE LINE, ONCE PER SESSION. A frame that passes the envelope AND opens

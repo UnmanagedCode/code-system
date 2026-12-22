@@ -14,6 +14,7 @@ import { promises as fs, readdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { REGISTERED_KINDS, createTransport } from '../src/launcher/kinds/index.mjs';
+import { shortReadDirs } from '../src/launcher/listingforms.mjs';
 import { FIND_FUNCTION, completeRootListing } from '../src/launcher/rootlisting.mjs';
 import { Session } from '../src/launcher/session.mjs';
 import { readDirsArgv } from './ccReadDirs.mjs';
@@ -47,29 +48,40 @@ function readDirsAnswer(out) {
   return { over: false, names: found.sort(), code: Number(records[end].slice(2)), stderr: records[end + 1] };
 }
 
-function replaceOnce(text, from, to) {
-  assert.equal(text.split(from).length, 2, `the function has one ${from}`);
-  return text.replace(from, () => to);
+function replaceAll(text, from, to) {
+  assert.ok(text.includes(from), `the command has ${from}`);
+  return text.replaceAll(from, () => to);
 }
 
-// `run(op, argv)` sends `argv` completed, through `shell`, against the stand-ins.
+// The two commands a listing of `/` may go as. `parse` is the host's half of the
+// short one, and says whether it ended in today's.
+const FORMS = {
+  today: (op, argv) => ({ argv: completeRootListing(op, argv), parse: (out) => ({ fellBack: false, out }) }),
+  short: (op, argv) => SHORT[op](completeRootListing(op, argv)),
+};
+const SHORT = { readDirs: (argv) => shortReadDirs(argv, { drives: true }) };
+const LISTINGS = Object.keys(FORMS).flatMap(form => SHELLS.map(shell => ({ form, shell, what: `${form}, ${shell}` })));
+
+// `run(shell, op, argv, form)` sends `argv` completed, as `form`, against the stand-ins.
 async function standIn(t, { mounts, find = '' }) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-rootlist-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'mounts');
   if (mounts) await fs.writeFile(file, mounts.map(m => `dev ${m} ntfs binary 1 1\n`).join(''));
   const real = spawnSync('/bin/sh', ['-c', 'command -v find'], { encoding: 'utf8' }).stdout.trim();
+  // The names are hidden where `/./.` holds them, never as mounts of their own.
   await fs.writeFile(path.join(dir, 'find'), [
     '#!/bin/sh',
-    'if [ "$1" = /./. ]; then',
-    find,
-    '  a=$1; shift',
-    `  exec ${real} "$a" -mindepth 1 -maxdepth 1 ${HIDDEN.map(n => `! -name ${n}`).join(' ')} "$@"`,
-    'fi',
+    'last=',
     'for a do',
     '  shift',
+    `  if [ "$a" = /./. ]; then :`,
+    find,
+    '  fi',
     `  [ "$a" = '${ESCAPED}' ] && a='${dir}/root${ESCAPED}'`,
     '  set -- "$@" "$a"',
+    `  [ "$last" = -maxdepth ] && set -- "$@" ${HIDDEN.map(n => `! -path /././${n}`).join(' ')}`,
+    '  last=$a',
     'done',
     `exec ${real} "$@"`,
   ].join('\n'), { mode: 0o755 });
@@ -84,13 +96,13 @@ async function standIn(t, { mounts, find = '' }) {
     assert.deepEqual([r.status, r.stdout, r.stderr], [0, path.basename(m), ''], m);
   }
   const seen = names().filter(n => !HIDDEN.includes(n)).map(n => `'/${n}'`).join(' ');
-  return (shell, op, argv) => {
-    const sent = completeRootListing(op, argv);
-    assert.ok(sent[4].startsWith(FIND_FUNCTION), 'the function is in front');
+  return (shell, op, argv, form) => {
+    const { argv: sent, parse } = FORMS[form](op, argv);
     const script = [['/proc/mounts', file], ['/* /.[!.]*', seen], ['[ -e "$m" ]', exists]]
-      .reduce((text, [from, to]) => replaceOnce(text, from, to), sent[4]);
+      .reduce((text, [from, to]) => replaceAll(text, from, to), sent[4]);
     const r = spawnSync(sent[0], [sent[1], shell, sent[3], script, ...sent.slice(5)], options);
-    return { code: r.status, stdout: r.stdout, stderr: r.stderr };
+    const { fellBack, out } = parse(Buffer.from(r.stdout));
+    return { code: r.status, stdout: out?.toString(), stderr: r.stderr, fellBack };
   };
 }
 
@@ -100,49 +112,73 @@ const withFence = (argv, fence) => argv.map(a => (a === FENCE ? String(fence) : 
 // must add nothing: `/`, nested, escaped, not absolute, and one that is not there.
 const MOUNTS = ['/tmp', '/', '/etc', '/usr', '/etc', '/usr/lib', ESCAPED, RELATIVE, '/no-such-drive'];
 
-for (const shell of SHELLS) {
+for (const { form, shell, what } of LISTINGS) {
+  const short = form === 'short';
+  const readDir = short && !SHORT.readDir ? 'today' : form;
+
   // PINS what is added and what is not, in both commands' own formats: a name
   // `/proc/mounts` escapes and a word that is no absolute path are skipped although
   // they exist, and a mount that cannot be stat'd is left out without failing the listing.
-  test(`missing mounts are added once, and nothing else is (${shell})`, async (t) => {
+  test(`missing mounts are added once, and nothing else is (${what})`, async (t) => {
     const run = await standIn(t, { mounts: MOUNTS });
-    const one = run(shell, 'readDir', readDirArgv('/./.'));
-    assert.deepEqual([one.code, one.stderr], [0, '']);
+    const one = run(shell, 'readDir', readDirArgv('/./.'), readDir);
+    assert.deepEqual([one.code, one.stderr, one.fellBack], [0, '', false]);
     assert.deepEqual(listed(one.stdout), names());
     const plain = spawnSync('env', readDirArgv('/etc').slice(1).map(a => (a === '-mindepth' ? '-maxdepth' : a === '1' ? '0' : a)), { encoding: 'utf8' });
     assert.ok(one.stdout.split('\n').includes(plain.stdout.trimEnd()), 'an added entry is the one a stat of it gives');
 
-    const many = run(shell, 'readDirs', readDirsArgv('L/.'));
-    assert.deepEqual([many.code, many.stderr], [0, '']);
+    const many = run(shell, 'readDirs', readDirsArgv('L/.'), form);
+    assert.deepEqual([many.code, many.stderr, many.fellBack], [0, '', false]);
     assert.deepEqual(readDirsAnswer(many.stdout), { over: false, names: names(), code: 0, stderr: '' });
   });
 
   // PINS that cc's count is the number of entries it then lists, a mount that cannot
   // be stat'd included: exactly at the fence it lists, and one below it does not.
-  test(`the count equals the entries listed (${shell})`, async (t) => {
+  test(`the count equals the entries listed (${what})`, async (t) => {
     const run = await standIn(t, { mounts: MOUNTS });
-    const at = (fence) => readDirsAnswer(run(shell, 'readDirs', withFence(readDirsArgv('L/.'), fence)).stdout);
-    assert.deepEqual(at(names().length).names, names());
-    assert.deepEqual(at(names().length - 1), { over: true });
+    const at = (fence) => readDirsAnswer(run(shell, 'readDirs', withFence(readDirsArgv('L/.'), fence), form).stdout);
+    for (const more of [0, 1]) assert.deepEqual(at(names().length + more).names, names());
+    for (const fewer of [1, 2, 3, 4]) assert.deepEqual(at(names().length - fewer), { over: true });
   });
 
   // PINS that no failure passes for a listing without drives.
-  test(`a failing find and an unreadable mounts file each fail the listing (${shell})`, async (t) => {
+  test(`a failing find and an unreadable mounts file each fail the listing (${what})`, async (t) => {
     const failing = await standIn(t, { mounts: MOUNTS, find: '  echo "find: boom" >&2; exit 3' });
-    const one = failing(shell, 'readDir', readDirArgv('/./.'));
-    assert.deepEqual([one.code, one.stdout, one.stderr], [3, '', 'find: boom\n']);
-    const many = readDirsAnswer(failing(shell, 'readDirs', readDirsArgv('L/.')).stdout);
-    assert.deepEqual([many.code, many.stderr], [3, 'find: boom']);
+    const one = failing(shell, 'readDir', readDirArgv('/./.'), readDir);
+    assert.deepEqual([one.code, one.stdout, one.stderr, one.fellBack], [3, '', 'find: boom\n', readDir === 'short']);
+    const listing = failing(shell, 'readDirs', readDirsArgv('L/.'), form);
+    const many = readDirsAnswer(listing.stdout);
+    assert.deepEqual([many.code, many.stderr, listing.fellBack], [3, 'find: boom', short]);
 
     const blind = await standIn(t, { mounts: null });
-    const none = blind(shell, 'readDir', readDirArgv('/./.'));
+    const none = blind(shell, 'readDir', readDirArgv('/./.'), readDir);
     assert.notEqual(none.code, 0);
     assert.notEqual(none.stderr, '');
-    const all = readDirsAnswer(blind(shell, 'readDirs', readDirsArgv('L/.')).stdout);
+    assert.equal(none.fellBack, readDir === 'short');
+    const unread = blind(shell, 'readDirs', readDirsArgv('L/.'), form);
+    const all = readDirsAnswer(unread.stdout);
     assert.notEqual(all.code, 0);
     assert.notEqual(all.stderr, '');
+    assert.equal(unread.fellBack, short);
   });
+}
 
+// PINS that the two forms agree byte for byte on a `/` with drives, in a call that asks
+// for other things too.
+for (const shell of SHELLS) {
+  test(`both forms list / with its drives alike (${shell})`, async (t) => {
+    const run = await standIn(t, { mounts: MOUNTS });
+    const argv = readDirsArgv('S/.', 'L/usr', 'L/.', 'S/nope', 'S/');
+    // Without mtimes: other tests write in `/tmp` between the two runs.
+    const [a, b] = ['short', 'today'].map((form) => {
+      const r = run(shell, 'readDirs', argv, form);
+      return { ...r, stdout: r.stdout.replace(/\t\d+\.\d+\0/g, '\t\0') };
+    });
+    assert.deepEqual(a, b);
+  });
+}
+
+for (const shell of SHELLS) {
   // PINS that the function, unedited, changes nothing on a host whose listing is
   // complete already.
   test(`on this host the answer is plain find's (${shell})`, () => {

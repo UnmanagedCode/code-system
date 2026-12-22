@@ -18,6 +18,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { ChannelPool } from '../src/launcher/channel.mjs';
 import { buildReapScript } from '../src/launcher/kinds/reapscript.mjs';
+import { MAX_LINE_BYTES } from '../src/launcher/protocol.mjs';
 import { Session } from '../src/launcher/session.mjs';
 import { readDirsArgv } from './ccReadDirs.mjs';
 import { readLauncherDiagnostics } from './launcherDiagnostics.mjs';
@@ -447,4 +448,66 @@ test('a lost op\'s late reap kills that op and spares the one running after it',
   assert.ok(existsSync(r.at('made-b')));
   await r.clear('slow-a');
   assert.equal(existsSync(r.at('made-a')), false, 'and it never finished');
+});
+
+// ── a short listing ──────────────────────────────────────────────────
+
+const readDirsFrame = (id, ...requests) => derivationFrame(id, readDirsArgv(...requests));
+const fellBack = async (r) => {
+  await r.session.shutdown();
+  return tailOf(r.warnings.find(w => / \| final /.test(w))).fell_back;
+};
+// The answer on the op's own exec, which never takes a short form.
+async function unpooled(t, frame) {
+  const u = await rig(t, null);
+  await u.send(frame);
+  assert.equal((await terminal(u, frame.id))?.type, 'exit');
+  return stdoutOf(u, frame.id);
+}
+
+// PINS that a translated listing is sent in frames cc accepts, whatever its size, and
+// arrives whole.
+test('a listing longer than one line may be arrives complete, in frames within the limit', async (t) => {
+  const r = await rig(t);
+  await fs.mkdir(r.at('wide'));
+  await Promise.all(Array.from({ length: 900 }, (_, i) => fs.writeFile(r.at(`wide/${String(i).padEnd(250, 'x')}`), '')));
+  const frame = readDirsFrame('e', ...Array(20).fill(`L${r.at('wide')}`));
+  await r.send(frame);
+  assert.equal((await terminal(r, 'e'))?.code, 0);
+  const lines = r.of('e').map(f => JSON.stringify(f).length);
+  assert.ok(lines.reduce((a, b) => a + b, 0) > MAX_LINE_BYTES, 'the answer is longer than one line may be');
+  assert.ok(Math.max(...lines) <= MAX_LINE_BYTES);
+  assert.equal(stdoutOf(r, 'e'), await unpooled(t, frame));
+  assert.equal(await fellBack(r), 0);
+});
+
+// PINS both ways out of a short listing: each ends in today's answer and is counted,
+// and one that is not readable is asked again on an exec of its own.
+for (const [what, body] of [['fails', 'exit 1'], ['answers what cannot be read', 'printf garbage; exit 0']]) {
+  test(`a short listing whose find ${what} ends in today's answer, and is counted`, async (t) => {
+    const r = await rig(t);
+    await fs.writeFile(path.join(r.dir, 'bin', 'find'),
+      `#!/bin/sh\ncase "$*" in *%d*) ${body} ;; esac\nexec ${execFileSync('/bin/sh', ['-c', 'command -v find'], { encoding: 'utf8' }).trim()} "$@"\n`,
+      { mode: 0o755 });
+    const frame = readDirsFrame('e', 'L/usr', 'S/etc');
+    await r.send(frame);
+    assert.equal((await terminal(r, 'e'))?.code, 0);
+    assert.equal(stdoutOf(r, 'e'), await unpooled(t, frame));
+    assert.equal(await fellBack(r), 1);
+  });
+}
+
+// PINS that a listing that hangs ends as any lost op does: the answer comes at the
+// idle limit, and the reap reaches it by its token.
+test('a short listing whose find hangs answers ETRANSPORT and is reaped by its token', async (t) => {
+  const r = await rig(t, { idleMs: 800 });
+  await stall(r, 'find');
+  await r.set('slow-a');
+  await r.send(readDirsFrame('e', 'L/usr'));
+  const op = await running(r, 'a');
+  const answer = await terminal(r, 'e');
+  assert.deepEqual([answer?.type, answer?.code], ['error', 'ETRANSPORT']);
+  assert.ok(await until(() => r.reaps.length >= 1), 'a reap was relayed');
+  assert.equal(r.reaps[0].token, op.token);
+  assert.ok(op.token, 'the hanging process carries it');
 });

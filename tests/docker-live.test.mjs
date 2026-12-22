@@ -28,6 +28,7 @@ import { createDockerTransport } from '../src/launcher/kinds/docker.mjs';
 import { buildReapScript } from '../src/launcher/kinds/reapscript.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import { SCHEMA } from '../src/store.mjs';
+import { shellQuote } from '../src/launcher/fileops.mjs';
 import { readDirsArgv } from './ccReadDirs.mjs';
 import { assertCutWritesLeaveTarget } from './cutRows.mjs';
 import { DERIVE, LSTAT, bareShellCount, blockingFifo } from './liveChannel.mjs';
@@ -860,32 +861,65 @@ live('an op on a shared channel is reaped by its own token, and no other op is t
     `at most a replacement channel was opened: ${JSON.stringify(calls)}`);
 });
 
-// PINS cc's real overflow path for `readDirs`: cc signals the op past its 4 MiB
-// fence, the reap kills a script that is still forking `find`s, and the ops
-// queued behind it on the one channel answer their own questions.
-live('a signalled `readDirs` leaves nothing of its output in the ops queued behind it', async (t, d) => {
+// A launcher with one channel to a box holding `/tmp/big`, whose listing sixteen times
+// over is past cc's 4 MiB fence. `wrapper` is the body of a `find` ahead of the real one.
+const BIG_ENTRIES = 900;
+const BIG_REQUESTS = 16;
+async function bigListing(t, d, wrapper = null) {
   const box = await withContainer(t, d.cli);
   const made = await inContainer(d.cli, box, [
     'set -e', 'mkdir /tmp/big',
     "t=$(head -c 4000 /dev/zero | tr '\\0' x)",
-    'i=0; while [ $i -lt 900 ]; do ln -s "$t" /tmp/big/l$i; i=$((i+1)); done',
+    `i=0; while [ $i -lt ${BIG_ENTRIES} ]; do ln -s "$t" /tmp/big/l$i; i=$((i+1)); done`,
+    ...(wrapper ? [`printf '%s\\n' '#!/bin/sh' ${shellQuote(wrapper)} 'exec /usr/bin/find "$@"' > /usr/local/bin/find`,
+      'chmod 755 /usr/local/bin/find'] : []),
   ].join('\n'));
   assert.equal(made.code, 0, made.stderr);
   const store = await tempStore();
   t.after(() => store.cleanup());
   await writeRecord(store.dir, dockerRecord('alpha', box, { maxChannels: 1 }));
-  const dir = await tempDir(t);
-  const shim = await countingShim(dir, d.cli);
-
+  const shim = await countingShim(await tempDir(t), d.cli);
   const l = launcherFor(t, store, shim.argv);
   await l.hello();
   await warmChannel(l, shim);
-
   l.send({
     type: 'exec', id: 'big', remoteId: 'alpha', cwd: '/', stdin: 'ignore',
-    argv: readDirsArgv(...Array(16).fill('L/tmp/big')),
+    argv: readDirsArgv(...Array(BIG_REQUESTS).fill('L/tmp/big')),
   });
   for (const id of ['q1', 'q2', 'q3']) l.send(LSTAT(id, '/tmp'));
+  return {
+    l,
+    box,
+    async queuedAnswerCleanly() {
+      for (const id of ['q1', 'q2', 'q3']) {
+        const done = await l.waitFor(f => (f.type === 'exit' || f.type === 'error') && f.id === id, { timeoutMs: 30_000 });
+        assert.equal(done.code, 0, JSON.stringify(done));
+        assert.match(textOf(l.frames, id), /^d\t\d+\t\d+\t[\d.]+\t\n$/, `${id} answers exactly its own question`);
+      }
+    },
+  };
+}
+
+// PINS that a signal reaping a `readDirs` in the middle of its `find`, output already
+// written, leaves nothing of it to the ops queued behind it on the one channel. The
+// `find` says when it is that far, and waits there.
+live('a signalled `readDirs` leaves nothing of its output in the ops queued behind it', async (t, d) => {
+  const { l, box, queuedAnswerCleanly } = await bigListing(t, d,
+    'case "$*" in */tmp/big*) /usr/bin/find "$@"; : > /tmp/printed; sleep 60 ;; esac');
+  assert.equal(await settle(async () => (await inContainer(d.cli, box, '[ -e /tmp/printed ]')).code === 0, 30_000), true,
+    'the listing has printed and is still running');
+  l.send({ type: 'signal', id: 'big', signal: 'SIGKILL' });
+
+  const exit = await l.waitFor(f => f.type === 'exit' && f.id === 'big', { timeoutMs: 60_000 });
+  assert.equal(exit.descendantsMaySurvive, true);
+  await queuedAnswerCleanly();
+});
+
+// PINS cc's overflow path for `readDirs`: cc signals the op once 4 MiB of it have come
+// in, and by then a short listing has ended. It is whole, the signal changes nothing,
+// and the queued ops answer their own questions.
+live('a `readDirs` signalled past cc\'s 4 MiB fence is complete, and the ops behind it answer cleanly', async (t, d) => {
+  const { l, queuedAnswerCleanly } = await bigListing(t, d);
   const counted = new Set();
   let bytes = 0;
   await l.waitFor((f) => {
@@ -898,12 +932,11 @@ live('a signalled `readDirs` leaves nothing of its output in the ops queued behi
   l.send({ type: 'signal', id: 'big', signal: 'SIGKILL' });
 
   const exit = await l.waitFor(f => f.type === 'exit' && f.id === 'big', { timeoutMs: 60_000 });
-  assert.equal(exit.descendantsMaySurvive, true);
-  for (const id of ['q1', 'q2', 'q3']) {
-    const done = await l.waitFor(f => (f.type === 'exit' || f.type === 'error') && f.id === id, { timeoutMs: 30_000 });
-    assert.equal(done.code, 0, JSON.stringify(done));
-    assert.match(textOf(l.frames, id), /^d\t\d+\t\d+\t[\d.]+\t\n$/, `${id} answers exactly its own question`);
-  }
+  assert.deepEqual([exit.code, exit.descendantsMaySurvive], [0, undefined]);
+  const text = Buffer.concat(l.frames.filter(f => f.id === 'big' && f.type === 'stdout').map(f => Buffer.from(f.dataB64, 'base64'))).toString();
+  assert.equal(text.split('l\t777\t').length - 1, BIG_ENTRIES * BIG_REQUESTS, 'every entry');
+  assert.equal(text.split('#l0\0\0').length - 1, BIG_REQUESTS, 'every request closed');
+  await queuedAnswerCleanly();
 });
 
 // PINS "0 PROVIDERS LEFT IN BOX" for the channel itself. A `docker exec` child

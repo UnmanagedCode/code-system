@@ -43,6 +43,7 @@ an absolute path — which is what forces the store location below.
 | `src/launcher/run.mjs` | run one script on a target — shared by fileops and the probe |
 | `src/launcher/hostos.mjs` | what the target's OS answer means: the one script (`HOST_LINE`), which login shell answered (`loginShellFrom`), and the words for a login shell that cannot be used |
 | `src/launcher/fallback.mjs` | the base of every short form: the mark behind which today's command runs, and splitting an answer at it |
+| `src/launcher/listingforms.mjs` | the short forms of cc's listings: the script and the translation of its output (`docs/protocol.md` → "Short forms") |
 | `src/launcher/rootlisting.mjs` | cc's listing of `/`, completed with the drives of a Windows host (`docs/protocol.md` → "The listing of `/` on a Windows host") |
 | `src/launcher/remotes.mjs` | `RemoteSource`: store-backed (production) and flag-backed (conformance) — `lookup` resolves a named target, `list` answers its configured set (`listRemotes`), both from one configuration predicate |
 | `src/launcher/kinds/` | one file per kind, plus the registry, the kill-relay script (`reapscript.mjs`) shared by `docker`, `ssh` and `agent`, and the terminal trampoline (`ptyscript.mjs`) shared by every kind |
@@ -1273,7 +1274,7 @@ a killed shell is reported as 128+n:
   there after the script has ended;
 - **`readDirs`**: every `find` that writes to the channel runs inside `$(…)`
   with that substitution as its stderr, so the script cannot get past it while
-  the `find` lives.
+  the `find` lives. Its short form runs `find` in the foreground.
 
 A new row or script must therefore background nothing. **The cost of a
 retirement is one reopen** for the next op: about 55 ms on `docker` against
@@ -1340,8 +1341,9 @@ a wedged channel long before cc gives up and can never be the first to fail an o
 that is merely slow. It is constructor-injectable, so `tests/channel.test.mjs`
 sets it to milliseconds rather than sleeping.
 
-**`readDirs` has a silent step**: counting a directory's entries against cc's
-entry fence prints nothing. Each request prints its own record before the count,
+**`readDirs` has a silent step**: today's command (behind the short form, and on the
+op's own exec) counts a directory's entries against cc's entry fence and prints
+nothing meanwhile; the short form's glob is silent the same way. Each request prints its own record before the count,
 so the silence is bounded by one directory's count (about 120 ms for 200,000
 entries). A directory slow enough to exceed `CHANNEL_IDLE_MS` holds its channel
 until then; cc has stopped waiting long before.

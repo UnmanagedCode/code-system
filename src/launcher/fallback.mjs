@@ -19,3 +19,10 @@ export function splitAtMark(buffer, mark) {
   const at = buffer.indexOf(mark);
   return at === -1 ? { fellBack: false, out: buffer } : { fellBack: true, out: buffer.subarray(at + mark.length) };
 }
+
+/**
+ * Whether a path is absolute with no empty, `.` or `..` segment, no slash at its end
+ * and no newline: what a short form may be given, so that the host's reading of a path
+ * (its name, its folder) is the far side's.
+ */
+export const isPlainPath = (p) => /^(?:\/(?!\.{1,2}(?:\/|$))[^/\n\0]+)+$/.test(p);

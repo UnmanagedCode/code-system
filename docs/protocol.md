@@ -613,6 +613,30 @@ excluded because `rm -rf` recurses, so nothing in the frame bounds its runtime,
 and cc fences it with neither `maxBufferBytes` nor `timeoutMs`. `readDirs` output
 is fenced by cc (`maxBufferBytes`): past it cc sends `signal`.
 
+#### Short forms
+
+Some operations have a cheaper command, a **short form**, that a held channel is sent
+in place of the one described elsewhere in this document (**today's command**). It
+answers the same bytes, exit status and error text, or ends in today's command.
+
+| | |
+|---|---|
+| Where | a held channel only. The per-op exec (`CODE_SYSTEM_CHANNEL=0`, a released op, one over the channel's bounds) is always sent today's command |
+| Runs in | the operation's own process tree, which carries its `CC_EXEC_TOKEN`, so a reap ends it |
+| **Fallback** | today's command stands behind the form in the same script. When the form cannot answer, it prints `CCOLD-<nonce>` and today's command runs; only what follows the mark is the answer. The nonce is per call, so no file content or name can forge it |
+| Second dispatch | an answer that cannot be read as the form's is discarded, and today's command runs as an op of its own |
+| Seen in | the census field `fell_back` (`docs/architecture.md` → "The channel census line") |
+
+| Operation | Form | Not offered | Falls back when |
+|---|---|---|---|
+| `readDirs` | one `find` for every requested path, translated on the host (`src/launcher/listingforms.mjs`) | a path other than `/` and `/.` that has an empty, `.` or `..` segment, a slash at its end or a newline | a folder cannot be read or searched; `find` fails for any reason; for a listing of `/` with drives, `/proc/mounts` cannot be read |
+
+What cc can see of a short listing: its stdout arrives after the command has ended,
+in pieces of `CHUNK_BYTES`, so a killed one forwards none and cc's `maxBufferBytes`
+is reached only then. A folder's attributes and its entries come from one `find`, so
+they are of one moment; an automount folder answers with the mounted folder's
+attributes.
+
 #### The listing of `/` on a Windows host
 
 Git Bash resolves `/c` but does not name it in a listing of `/`, and cc reads a
@@ -624,7 +648,7 @@ provider completes cc's two listings of `/` (`completeRootListing`,
 |---|---|
 | Hosts | a kind with `Transport.mayBeWindows` (ssh) whose stored `baseline.loginShell` is not `posix`, an absent one included. Every other remote is sent cc's exact command |
 | Commands | `readDir` with the operand `/./.`; `readDirs` with a request `L/.`, one over the channel's bounds included. Any other command is sent as it came |
-| What is sent | the shell function `FIND_FUNCTION` in front: `env LC_ALL=C sh -c '<function>⏎find "$@"' sh <cc's find arguments>`, or cc's `readDirs` script with the function before it. The same on a channel and on the op's own exec |
+| What is sent | the shell function `FIND_FUNCTION` in front: `env LC_ALL=C sh -c '<function>⏎find "$@"' sh <cc's find arguments>`, or cc's `readDirs` script with the function before it. On a channel `readDirs` has a short form in front (above), which adds the same mounts in its one `find` |
 | What is added | each top-level mount in the host's `/proc/mounts` that the listing lacks, once, in the format cc asked for. cc's count (`-printf .`) includes them |
 | Left out | a mount that cannot be stat'd, such as a drive that is not ready; a mount below another folder; a name `/proc/mounts` escapes |
 | Failure | a failing `find` keeps its exit code and stderr; an unreadable `/proc/mounts` fails the listing. Neither answers without the drives |
