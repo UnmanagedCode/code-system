@@ -231,6 +231,8 @@ own exit code and with resizes. What differs from Linux:
 - **A command typed in the very moment you resize** may still see the old size. The
   next one sees the new size.
 - **Text sent in the same instant as `^C`** is dropped with it.
+- **An interactive `cmd` started in a terminal** puts the window title back after each
+  command, and that title is a line of code-system's own (`<random> STARTED …`).
 - **After changing the default ssh shell to PowerShell**, a terminal is refused with a
   message that says to Disconnect and Connect.
 - **When many commands and terminals share one connection**, a new terminal may log in
