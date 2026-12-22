@@ -47,7 +47,7 @@ an absolute path — which is what forces the store location below.
 | `src/launcher/fileforms.mjs` | the short forms of a file operation on a known Windows host (`docs/protocol.md` → "Short forms"). The session hands them to `fileops.mjs`, which does not import them |
 | `src/launcher/rootlisting.mjs` | cc's listing of `/`, completed with the drives of a Windows host (`docs/protocol.md` → "The listing of `/` on a Windows host") |
 | `src/launcher/remotes.mjs` | `RemoteSource`: store-backed (production) and flag-backed (conformance) — `lookup` resolves a named target, `list` answers its configured set (`listRemotes`), both from one configuration predicate |
-| `src/launcher/kinds/` | one file per kind, plus the registry, the kill-relay script (`reapscript.mjs`) shared by `docker`, `ssh` and `agent`, and the terminal trampoline (`ptyscript.mjs`) shared by every kind |
+| `src/launcher/kinds/` | one file per kind, plus the registry, the kill-relay script (`reapscript.mjs`) shared by `docker`, `ssh` and `agent`, the one for a Windows ssh host (`winreap.mjs`), and the terminal trampoline (`ptyscript.mjs`) shared by every kind |
 | `agent/agent.py` | the dial-in agent, one stdlib-only Python file; its `PROTOCOL` block is the agent wire's single source of truth |
 | `src/agent/protocol.mjs` | that block, read from `agent.py`; the codec, MACs, key ids, the timings seam, the build id, the bridge's outcome tags |
 | `src/agent/broker.mjs` | the broker process: bind order, signals, the tick ("The agent broker" below) |
@@ -118,7 +118,9 @@ kind that needs it puts it on the far side inside its own `spawnPlan`.
 
 `reap` may **throw**, and that is part of the contract: a kind that cannot prove
 its relay reached the far side must say so rather than return quietly. The core
-reports it and carries on.
+reports it and carries on. It resolves to how many processes it ended, which decides
+whether a later trigger sends another ("Shutdown and reaping"). `handle` also carries
+`startedAt` and, for a caller's own command, `anyProgram`; the typedef says who reads them.
 
 `connect(config)` / `disconnect(config)` are **required on every registered
 kind** — they are the operator gate's per-kind side effect, not a multiplexing
@@ -1627,6 +1629,18 @@ still running on the target. The reap cannot wait for the child's `close` event:
 an ssh master holds a copy of its client's stderr, so `close` may not fire until
 the remote command ends, and the reap is what ends it.
 
+**ONE REAP PER COMMAND** (`Session.#reap`). A deadline, a signal, `close`, a lost
+connection and shutdown can all ask for the same command's reap:
+
+| State of its last reap | What the next trigger does |
+|---|---|
+| under way | joins it, and shutdown waits for it. If it then fails or ends nothing, one more goes out for all who joined |
+| ended at least one process | nothing: a reap SIGKILLs everything there is |
+| failed, or ended nothing | sends another. The last one may not have connected, or have looked before the command had started, as the token exists only once `env` has run |
+
+A terminal ends once per id, so it sends one. Pinned by `tests/exec-termination.test.mjs`
+and `tests/channel-session.test.mjs`.
+
 **A target that never lets go is answered at a bound.** After SIGTERM or SIGKILL,
 if `close` has not fired within `killGraceMs` (`DEFAULT_KILL_GRACE_MS` unless the
 frame carries one) plus `REAP_DEADLINE_MS`, the exec gets its terminal frame
@@ -1682,7 +1696,8 @@ connection and a killed client end the channel without ending the command on the
 target. `ChannelPool` calls the op's `onLost` once, and `Session` reaps by that
 op's token: execs and file ops, but never a detached exec. Nothing is reported at
 `close()`, where `Session.shutdown()` has already reaped. The error frame is
-answered at once and the reap runs beside it: one bounded attempt, no retry. A
+answered at once and the reap runs beside it: one bounded attempt, repeated only if
+something else asks for it as well. A
 reap that lands late matches its own op's token only. The pool's handshake and
 the terminal's resize relay end by themselves and are not reaped.
 
@@ -1884,11 +1899,48 @@ remote command ends, so node's `close` on that child waits that long, while
 **How `ssh` reaps: the same token scan `docker` uses.** Extracted to
 `kinds/reapscript.mjs` when this kind landed — identical mechanism, identical
 reason (a far-side child is not the client's OS descendant), so it is shared
-rather than copied. The relay runs `/bin/sh -c <script>` over a new slave
-bounded at 1200 ms, carries **no** token in its own environment so it cannot
+rather than copied. A host known to be Windows gets a script of its own (below). The relay
+runs `/bin/sh -c <script>` over a new slave bounded at `REAP_TIMEOUT_MS`, carries **no** token in its own environment so it cannot
 kill itself, and must answer `CCREAP ok` or `Transport.reap` throws. Its one
 benign failure — the host being unreachable — is recognised through the same
-`classifyFailure` the exec path uses, so the two cannot drift.
+`classifyFailure` the exec path uses, so the two cannot drift. An answer that arrived
+counts even if the client was still open at the limit; without one, the warning says
+`no answer within <n> ms`.
+
+**How a Windows host is reaped** (`src/launcher/kinds/winreap.mjs`, when `isWindows`
+says so of the stored `loginShell`; a host not determined gets the shared script).
+
+| | First look | Second look |
+|---|---|---|
+| Finds | Git Bash's own processes and the native programs they started, in `/proc` | every native program of the same user |
+| When | always | only with `handle.anyProgram` (set in `Session.#spawnExec`) and on Git Bash, not WSL |
+| How | bash builtins; a background reader prints one line per entry | PowerShell compiles a small class (`NATIVE_CLASS`) |
+| Match | one entry of `/proc/<pid>/environ` equal to `CC_EXEC_TOKEN=<token>` | the same entry in the start-up environment block |
+| Ends it with | `kill -9`; a terminal's session gets HUP first | `TerminateProcess` through the handle it was read with, so a reused pid cannot be hit |
+
+- **The second look ended something:** the first is taken once more, as a native program
+  can have started a shell.
+- **An entry that does not answer within `READ_LIMIT_S`:** the reader is killed and a new
+  one goes on behind that entry. After `MAX_STOPS` of them the rest is given up.
+- **Such an entry is in doubt only if its process started after the command**, by its
+  `stat` and `handle.startedAt`. Age never decides whether a process is read: a wrong age
+  must not hide one of the command's.
+- **Limits:** `WINDOWS_REAP_TIMEOUT_MS` for the client, longer than the script takes by its
+  own (`READ_LIMIT_S`, `NATIVE_LIMIT_S`). Nothing waits for it except shutdown, which
+  stays at `REAP_DEADLINE_MS`; a script whose client has gone still finishes.
+- **The count may include a program's console host**, which has the same environment.
+
+| The script answers | Result |
+|---|---|
+| `CCREAP ok <ended> <read>` | success |
+| `CCREAP blind`, exit 3 | warning: no environment could be read |
+| `CCREAP partial … unread=<pids>` | warning: these started after the command and could not be checked |
+| `CCREAP partial … skipped=<n>` | warning: given up after too many that could not be read |
+| `CCREAP partial … native=none` | warning: PowerShell did not answer, or may not compile |
+| `CCREAP partial … left=<n>` | warning: found, but could not be ended |
+
+A `partial` counts as a failed reap for the rule above. Pinned by
+`tests/winreap.test.mjs`, and on a real host by `tests/ssh-windows-live.test.mjs`.
 
 ## Test patterns
 

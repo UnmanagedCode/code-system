@@ -91,7 +91,7 @@ function wireQuote(word) {
 // nothing, and may run what is left. `.length` counts at least as many.
 const WINDOWS_COMMAND_MAX = 8000;
 // The most bytes sent the other way, over stdin. A multi-megabyte argument can
-// leave a process on the target that nothing can kill and that blocks every reap.
+// leave a process on the target that `kill -9` does not end.
 const LONG_COMMAND_MAX = 1024 * 1024;
 // That shell's exit code when it could not read the whole command.
 const COMMAND_CUT_EXIT = 125;

@@ -210,7 +210,12 @@ folders and every drive, at `/c`, `/d` and so on:
 
 Known limits, found live:
 
-- A native Windows child may escape the `/proc`-based kill relay.
+- **Stopping a command ends everything it started**, native Windows programs included, also those started with `start /b`. Three kinds are out of reach, without a warning: a program that runs elevated or as another user, one started with a cleaned environment, and one started from WSL.
+- **A host whose card has not been checked yet** is cleaned up as a Linux host is, so a native program started by another native program may go on.
+- **A warning about a reap means "could not be checked", not "is running".** It is on the launcher's stderr, which cc shows only if the launcher dies. What cc is always told, on the `exit` of a command it had stopped, is that something may survive (`descendantsMaySurvive`).
+- **Looking for native programs needs PowerShell.** Where it is missing, or a policy or security product stops it from compiling, Git Bash programs and the native ones they started directly are still ended, and every stopped command warns that the others could not be looked for. A strict security product may also report the look itself, because it reads the environment of other processes.
+- **A stuck process that nobody can read is not ended.** It costs each stopped command about a second until somebody ends it with `Stop-Process`. If it started after that command, the warning names it.
+- **When cc shuts down** the launcher leaves after `REAP_DEADLINE_MS`. A clean-up that takes longer finishes on the target, but can no longer warn.
 - A forced `command=` in `authorized_keys` is broken under multiplexing, because Win32-OpenSSH keeps `SSH_ORIGINAL_COMMAND` stale across mux sessions.
 - Git Bash ignores a literal CR in **script text** (a shell command), as it does locally. Arguments, environment values, paths and file contents keep theirs.
 - Git Bash rewrites POSIX paths in the arguments of a **native Windows program** it starts (`git.exe` sees `/usr/bin` as `C:/…/Git/usr/bin`), as it does locally.

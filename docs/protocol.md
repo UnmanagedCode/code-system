@@ -490,7 +490,8 @@ up (ending the client), then the kind's `reap` runs with the handle's `sid`:
   every process carrying the token **whose session is `sid`**, then after
   `SESSION_GRACE_S` SIGKILL to what is left. A job that left the session with
   `setsid` survives; the program and its `&` jobs do not. Same `CCREAP ok|blind`
-  proof as the whole-token script.
+  proof as the whole-token script. A Windows ssh host gets the same meaning from
+  `buildWindowsReapScript` (`src/launcher/kinds/winreap.mjs`).
 - No `sid` (no marker yet, or no `/proc`): the whole-token `buildReapScript`.
 - `host`'s reap is a no-op: the helper's own hang-up and `killpg` are the close.
 
@@ -826,6 +827,12 @@ The login shell therefore needs single quotes, `"\\"` and `\'` outside quotes, a
 nothing else. bash, dash, BusyBox ash and fish are tested; fish was measured from
 2.7.1 to 4.0.2, and the CR form asks nothing of its version. The CR form costs one
 `/bin/sh` and one subshell on the target, for commands with a CR only.
+
+**The words of a `reap`:** `/bin/sh -c <script>` with `reapScriptFor`'s script
+(`kinds/reapscript.mjs`). To a host whose stored `loginShell` is `git-bash` or `cmd` they are
+`/bin/bash -c <script>` with `buildWindowsReapScript`'s (`kinds/winreap.mjs`), which needs
+bash and starts `%SYSTEMROOT%\System32\WindowsPowerShell\v1.0\powershell.exe` for a caller's
+own command. Its answers: `docs/architecture.md` → "How a Windows host is reaped".
 
 **How that string reaches the host** (`commandDelivery` in `kinds/ssh.mjs`) depends
 on the stored `baseline.loginShell`, which the baseline probe records for ssh:
