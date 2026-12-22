@@ -1,9 +1,10 @@
 // THE COMPLETED LISTING OF `/` (src/launcher/rootlisting.mjs), run by real shells.
 //
 // This machine's `/` lists every mount, so the runs that need one it lacks are given
-// three stand-ins: a mounts file, a `find` that hides names from the listing of `/`,
-// and the shell's own look at `/`, which must not see those names either. The rest of
-// the function, and cc's script behind it, run as sent.
+// stand-ins: a mounts file, a `find` that hides names from the listing of `/`, the
+// shell's own look at `/`, which must not see those names either, and one name in `/`
+// that only the stand-in `find` and the function's own check can see. The rest of the
+// function, and cc's script behind it, run as sent.
 // tests/ssh-windows-live.test.mjs asks a real Windows host.
 
 import { test } from 'node:test';
@@ -23,6 +24,12 @@ const readDirArgv = (operand) => [
 ];
 const HIDDEN = ['etc', 'usr'];
 const FENCE = '1000';
+
+// Two mounts that EXIST exactly as `/proc/mounts` spells them, so that only the rule
+// for their spelling keeps them out: a name with a real backslash in `/`, and a path
+// relative to the directory the script runs in.
+const ESCAPED = '/two\\040words';
+const RELATIVE = 'Files/Git';
 
 const names = () => readdirSync('/').sort();
 
@@ -59,15 +66,30 @@ async function standIn(t, { mounts, find = '' }) {
     '  a=$1; shift',
     `  exec ${real} "$a" -mindepth 1 -maxdepth 1 ${HIDDEN.map(n => `! -name ${n}`).join(' ')} "$@"`,
     'fi',
+    'for a do',
+    '  shift',
+    `  [ "$a" = '${ESCAPED}' ] && a='${dir}/root${ESCAPED}'`,
+    '  set -- "$@" "$a"',
+    'done',
     `exec ${real} "$@"`,
   ].join('\n'), { mode: 0o755 });
+  const cwd = path.join(dir, 'cwd');
+  await fs.mkdir(path.join(cwd, RELATIVE), { recursive: true });
+  await fs.mkdir(path.join(dir, 'root', ESCAPED), { recursive: true });
+  const exists = `{ [ -e "$m" ] || [ -e '${dir}/root'"$m" ]; }`;
+  const options = { cwd, encoding: 'utf8', env: { PATH: `${dir}:${process.env.PATH}` } };
+  // The fixture itself: the check and the `find` that follow the rules see both.
+  for (const m of [ESCAPED, RELATIVE]) {
+    const r = spawnSync('/bin/sh', ['-c', `m=$1; ${exists} && find "$m" -maxdepth 0 -printf %f`, 'sh', m], options);
+    assert.deepEqual([r.status, r.stdout, r.stderr], [0, path.basename(m), ''], m);
+  }
   const seen = names().filter(n => !HIDDEN.includes(n)).map(n => `'/${n}'`).join(' ');
   return (shell, op, argv) => {
     const sent = completeRootListing(op, argv);
     assert.ok(sent[4].startsWith(FIND_FUNCTION), 'the function is in front');
-    const script = replaceOnce(replaceOnce(sent[4], '/proc/mounts', file), '/* /.[!.]*', seen);
-    const r = spawnSync(sent[0], [sent[1], shell, sent[3], script, ...sent.slice(5)],
-      { encoding: 'utf8', env: { PATH: `${dir}:${process.env.PATH}` } });
+    const script = [['/proc/mounts', file], ['/* /.[!.]*', seen], ['[ -e "$m" ]', exists]]
+      .reduce((text, [from, to]) => replaceOnce(text, from, to), sent[4]);
+    const r = spawnSync(sent[0], [sent[1], shell, sent[3], script, ...sent.slice(5)], options);
     return { code: r.status, stdout: r.stdout, stderr: r.stderr };
   };
 }
@@ -75,12 +97,13 @@ async function standIn(t, { mounts, find = '' }) {
 const withFence = (argv, fence) => argv.map(a => (a === FENCE ? String(fence) : a));
 
 // `/etc` and `/usr` are the mounts the listing lacks; `/tmp` is one it has. The rest
-// must add nothing: `/`, nested, escaped, no path at all, and one that is not there.
-const MOUNTS = ['/tmp', '/', '/etc', '/usr', '/etc', '/usr/lib', '/two\\040words', 'Files/Git', '/no-such-drive'];
+// must add nothing: `/`, nested, escaped, not absolute, and one that is not there.
+const MOUNTS = ['/tmp', '/', '/etc', '/usr', '/etc', '/usr/lib', ESCAPED, RELATIVE, '/no-such-drive'];
 
 for (const shell of SHELLS) {
-  // PINS what is added and what is not, in both commands' own formats, and that a
-  // mount that cannot be stat'd is left out without failing the listing.
+  // PINS what is added and what is not, in both commands' own formats: a name
+  // `/proc/mounts` escapes and a word that is no absolute path are skipped although
+  // they exist, and a mount that cannot be stat'd is left out without failing the listing.
   test(`missing mounts are added once, and nothing else is (${shell})`, async (t) => {
     const run = await standIn(t, { mounts: MOUNTS });
     const one = run(shell, 'readDir', readDirArgv('/./.'));

@@ -595,7 +595,7 @@ derivation; only the marked operands are free):
 |---|---|---|
 | `stat` | `env LC_ALL=C stat -L -c '%f %s %.3Y' -- <p>` | `<p>` |
 | `lstat` | `env LC_ALL=C find <p> -maxdepth 0 -printf '%y\t%m\t%s\t%T@\t%l\n'` | `<p>` |
-| `readDir` | `env LC_ALL=C find <p>/. -mindepth 1 -maxdepth 1 -printf '%y\t%m\t%s\t%T@\t%l\t%f\n'` | `<p>/.` |
+| `readDir` | `env LC_ALL=C find <operand> -mindepth 1 -maxdepth 1 -printf '%y\t%m\t%s\t%T@\t%l\t%f\n'` | `<operand>`: `<p>/.`, and `/./.` for `/` |
 | `readlink` | `env LC_ALL=C readlink -v -- <p>` | `<p>` |
 | `realpath` | `env LC_ALL=C realpath -e -- <p>` | `<p>` |
 | `mkdir` | `env LC_ALL=C mkdir [-p] -- <p>` | `<p>` |
@@ -603,7 +603,7 @@ derivation; only the marked operands are free):
 | `unlink` | `env LC_ALL=C unlink -- <p>` | `<p>` |
 | `removeEntry` | `env LC_ALL=C rm -d -- <p>` | `<p>` |
 | `symlink` | `env LC_ALL=C ln -sfnT -- <target> <p>` | `<target>`, `<p>` |
-| `readDirs` | `env LC_ALL=C sh -c <READ_DIRS_SCRIPT> sh '%y\t%m\t%s\t%T@\0%l\0%f\0' 1000 <request>…` | one or more `<request>`: `L<abs path>` or `S<abs path>`. Over the operand-count or byte bound in `admission.mjs` the frame takes its own exec, with no drift line |
+| `readDirs` | `env LC_ALL=C sh -c <READ_DIRS_SCRIPT> sh '%y\t%m\t%s\t%T@\0%l\0%f\0' 1000 <request>…` | one or more `<request>`: `L<abs path>` or `S<abs path>`; the request to list `/` is `L/.`. Over the operand-count or byte bound in `admission.mjs` the frame takes its own exec, with no drift line |
 | liveness probe | `true` (no prefix, no operands) | — |
 | `removeTree` | `env LC_ALL=C rm -rf -- <p>` | **REFUSED — excluded by name** |
 
