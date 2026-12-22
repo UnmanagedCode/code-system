@@ -18,14 +18,19 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { controlPathFor, createSshTransport } from '../src/launcher/kinds/ssh.mjs';
 import { buildReapScript } from '../src/launcher/kinds/reapscript.mjs';
 import { PROBE_SCRIPT, parseProbeOutput } from '../src/baseline.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import { SCHEMA } from '../src/store.mjs';
+import { ChannelPool } from '../src/launcher/channel.mjs';
+import { readFileOp, writeFileOp } from '../src/launcher/fileops.mjs';
 import { assertCutWritesLeaveTarget } from './cutRows.mjs';
+import { LSTAT, bareShellCount, blockingFifo } from './liveChannel.mjs';
 import { cutOutputTransport, cutTransport } from './cutTransport.mjs';
 import { Launcher, tempStore, writeRecord } from './helpers.mjs';
 import { assertUnfinishedReadsRefused } from './readRows.mjs';
@@ -1043,6 +1048,252 @@ live('ALPINE: the baseline probe runs over ssh and names the four real gaps', as
   const parsed = parseProbeOutput(res);
   assert.equal(parsed.state, 'unsupported');
   assert.deepEqual(parsed.missing.map(m => m.capability).sort(), ['readDir', 'realpath', 'shell', 'stat']);
+});
+
+// ── the held-open channel ────────────────────────────────────────────
+
+// A target, its store, and a shipped launcher over them; `mux` opens the master
+// first.
+async function channelRig(t, g, { mux = true, target: opts = {} } = {}) {
+  const target = await withSshTarget(t, g, opts);
+  if (mux) await target.transport().connect(target.config);
+  const store = await storeFor(t, target);
+  const l = launcherFor(t, store, target.sshEnv);
+  await l.hello();
+  const logins = () => authCount(g.cli, target.name);
+  const shells = () => bareShellCount(g.cli, target.name);
+  const running = (marker) => markerCount(g.cli, target.name, marker);
+  return { target, store, l, logins, shells, running };
+}
+
+const answered = (l, id) => l.waitFor(f => f.id === id && ['exit', 'error', 'end', 'writeFileResult'].includes(f.type),
+  { timeoutMs: 30_000 });
+
+async function lstatOk(l, id) {
+  l.send(LSTAT(id, '/tmp'));
+  const f = await answered(l, id);
+  assert.deepEqual([f.type, f.code], ['exit', 0], JSON.stringify(f));
+}
+
+// Ten `lstat`, a write and a read of it, one at a time.
+async function fileWork(l) {
+  for (let i = 0; i < 10; i++) await lstatOk(l, `s${i}`);
+  l.send({ type: 'writeFile', id: 'w', remoteId: 'alpha', path: '/tmp/cc-work', atomic: true });
+  l.send({ type: 'data', id: 'w', seq: 0, dataB64: Buffer.from('held\n').toString('base64') });
+  l.send({ type: 'end', id: 'w' });
+  assert.equal((await answered(l, 'w')).type, 'writeFileResult');
+  l.send({ type: 'readFile', id: 'r', remoteId: 'alpha', path: '/tmp/cc-work' });
+  assert.equal((await answered(l, 'r')).type, 'end');
+  assert.equal(bytesOf(l.frames, 'r').toString(), 'held\n');
+}
+
+// A `readFile` blocked on a fresh FIFO, holding its channel.
+async function blockedRead(t, g, r, id) {
+  const marker = newMarker();
+  const fifo = await blockingFifo(t, g.cli, r.target.name, marker);
+  r.l.send({ type: 'readFile', id, remoteId: 'alpha', path: fifo, length: 1 });
+  assert.equal(await settle(async () => (await r.running(marker)) > 0, 20_000), true, `${id} must be running`);
+  return { marker, fifo };
+}
+
+const feed = async (g, r, fifo) => {
+  const res = await inTarget(g.cli, r.target.name, `printf x > ${fifo}`);
+  assert.equal(res.code, 0, res.stderr);
+};
+
+// PINS that admitted ops ride one connection: twelve ops cost one login.
+live('channel: with a master up, ten lstat, a write and a read cost exactly one login', async (t, g) => {
+  const r = await channelRig(t, g);
+  const before = await r.logins();
+  await fileWork(r.l);
+  assert.equal(await r.logins() - before, 1);
+});
+
+// PINS that a channel takes no session from execs: with every channel busy and
+// the server allowing two sessions per connection, two execs still run at once
+// on the master.
+live('channel: four busy channels take none of the master\'s MaxSessions 2 from two execs', async (t, g) => {
+  const r = await channelRig(t, g, { target: { maxSessions: 2 } });
+  const before = await r.logins();
+  const fifos = [];
+  for (let i = 0; i < 4; i++) {
+    const fifo = await blockingFifo(t, g.cli, r.target.name, newMarker());
+    fifos.push(fifo);
+    r.l.send({ type: 'readFile', id: `b${i}`, remoteId: 'alpha', path: fifo, length: 1 });
+  }
+  assert.equal(await settle(async () => (await r.shells()) === 4, 20_000), true, 'four channels');
+  assert.equal(await r.logins() - before, 4);
+  // Each waits, bounded, for the other's file: both must be running to answer.
+  const meet = (mine, other) => `touch /tmp/${mine}; i=0; while [ ! -e /tmp/${other} ] && [ $i -lt 200 ]; do`
+    + ` sleep 0.05; i=$((i+1)); done; [ -e /tmp/${other} ] && echo met`;
+  for (const [id, script] of [['x', meet('left', 'right')], ['y', meet('right', 'left')]]) {
+    r.l.send({ type: 'exec', id, remoteId: 'alpha', cwd: '/tmp', argv: ['/bin/sh', '-c', script] });
+  }
+  for (const id of ['x', 'y']) {
+    assert.equal((await answered(r.l, id)).code, 0, textOf(r.l.frames, id, 'stderr'));
+    assert.equal(textOf(r.l.frames, id), 'met\n');
+  }
+  assert.equal(await r.logins() - before, 4, 'both on the master');
+  for (const fifo of fifos) await feed(g, r, fifo);
+  for (let i = 0; i < 4; i++) assert.equal((await answered(r.l, `b${i}`)).type, 'end');
+});
+
+// PINS the same ops without a master: one login, and no control socket made.
+live('channel: with no master the same ops cost one login, and no control socket appears', async (t, g) => {
+  const r = await channelRig(t, g, { mux: false });
+  const before = await r.logins();
+  await fileWork(r.l);
+  assert.equal(await r.logins() - before, 1);
+  await assert.rejects(fs.stat(controlPathFor(r.target.config)), { code: 'ENOENT' });
+});
+
+// PINS that reaping one channel op leaves the others alive.
+live('channel: two blocked reads, one closed: its processes go and the other answers', async (t, g) => {
+  const r = await channelRig(t, g);
+  const a = await blockedRead(t, g, r, 'a');
+  const b = await blockedRead(t, g, r, 'b');
+  assert.equal(await r.shells(), 2, 'on two channels');
+  r.l.send({ type: 'close', id: 'a' });
+  assert.equal(await settle(async () => (await r.running(a.marker)) === 0, 20_000), true, 'reaped');
+  assert.ok(await r.running(b.marker) > 0, 'the other op is untouched');
+  await feed(g, r, b.fifo);
+  assert.equal((await answered(r.l, 'b')).type, 'end');
+  assert.equal(bytesOf(r.l.frames, 'b').toString(), 'x');
+});
+
+// PINS that a dropped connection fails only its own op and leaves nothing
+// running: the server does not end a command with its client, so the reap does.
+for (const [arm, mux] of [['mux', true], ['direct', false]]) {
+  live(`channel: its connection killed on the target, the op fails ETRANSPORT and is reaped [${arm}]`, async (t, g) => {
+    const r = await channelRig(t, g, { mux });
+    await lstatOk(r.l, 'warm');
+    const a = await blockedRead(t, g, r, 'a');
+    assert.equal(await r.shells(), 1, 'one channel');
+    const killed = await inTarget(g.cli, r.target.name, [
+      'for d in /proc/[0-9]*; do',
+      '  c=$(tr \'\\0\' \'|\' < "$d/cmdline" 2>/dev/null)',
+      '  [ "$c" = "/bin/sh|" ] || continue',
+      '  while read -r key value; do [ "$key" = PPid: ] && kill -9 "$value"; done < "$d/status"',
+      'done; true',
+    ].join('\n'));
+    assert.equal(killed.code, 0, killed.stderr);
+    const f = await answered(r.l, 'a');
+    assert.deepEqual([f.type, f.code], ['error', 'ETRANSPORT'], JSON.stringify(f));
+    assert.equal(await settle(async () => (await r.running(a.marker)) === 0, 20_000), true,
+      'the op\'s processes go');
+    await lstatOk(r.l, 'next');
+  });
+}
+
+// PINS today's classification: a host gone from under an open channel is
+// ENOREMOTE, not a channel failure.
+live('channel: a container stopped under an open channel answers ENOREMOTE', async (t, g) => {
+  const r = await channelRig(t, g);
+  await lstatOk(r.l, 'warm');
+  assert.equal(await r.shells(), 1, 'a channel is held');
+  assert.equal((await run([...g.cli, 'stop', '-t', '0', r.target.name])).code, 0);
+  r.l.send(LSTAT('gone', '/tmp'));
+  const f = await answered(r.l, 'gone');
+  assert.deepEqual([f.type, f.code], ['error', 'ENOREMOTE'], JSON.stringify(f));
+});
+
+// PINS that nothing is left behind by a launcher that ends, idle or mid-op.
+for (const busy of [false, true]) {
+  live(`channel: a launcher that ends ${busy ? 'with an op running' : 'idle'} leaves no held shell and no op`, async (t, g) => {
+    const r = await channelRig(t, g);
+    await lstatOk(r.l, 'warm');
+    const a = busy ? await blockedRead(t, g, r, 'a') : null;
+    assert.equal(await r.shells(), 1, 'a channel is held');
+    r.l.closeStdin();
+    assert.equal((await r.l.exited).code, 0);
+    assert.equal(await settle(async () => (await r.shells()) === 0, 20_000), true, 'no held shell');
+    if (a) assert.equal(await settle(async () => (await r.running(a.marker)) === 0, 20_000), true, 'no op');
+    assert.equal((await r.target.transport().reachability(r.target.config)).connected, true, 'the master answers');
+  });
+}
+
+// PINS that a connection lost during a write on a channel leaves the target
+// alone, over a real client.
+live('channel: a write whose payload is cut leaves the target alone', async (t, g) => {
+  const target = await withSshTarget(t, g);
+  const tr = target.transport();
+  await tr.connect(target.config);
+  const relay = path.join(path.dirname(fileURLToPath(import.meta.url)), 'cutRelay.mjs');
+  const pools = [];
+  t.after(() => { for (const p of pools) p.close(); });
+  const cut = (n) => {
+    const transport = {
+      ...tr,
+      channelPlan(config, opts) {
+        const plan = tr.channelPlan(config, opts);
+        return { ...plan, file: process.execPath, args: [relay, String(n), plan.file, ...plan.args] };
+      },
+    };
+    const pool = new ChannelPool({ transport });
+    pools.push(pool);
+    return makeRunner(cutTransport(transport, n), target.config, 'alpha', { channels: pool });
+  };
+  await assertCutWritesLeaveTarget(makeRunner(tr, target.config, 'alpha'), cut);
+  assert.ok(pools.length > 0);
+  for (const p of pools) assert.equal(p.stats().carried, 1, 'the write rode the channel');
+});
+
+// PINS that silent loss is bounded in both states: an idle channel is dropped by
+// its probe, with its op never sent, and an op in flight fails by the watchdog.
+live('channel: a paused host costs an idle channel its probe and an op in flight the watchdog', async (t, g) => {
+  const target = await withSshTarget(t, g);
+  const tr = target.transport();
+  await tr.connect(target.config);
+  let skew = 0;
+  const pool = new ChannelPool({
+    transport: tr, maxPerTarget: 1, idleMs: 3_000, probeAfterMs: 60_000, probeMs: 500,
+    now: () => Date.now() + skew,
+  });
+  t.after(() => pool.close());
+  const runner = makeRunner(tr, target.config, 'alpha', { channels: pool });
+  const docker = async (verb) => assert.equal((await run([...g.cli, verb, target.name])).code, 0, verb);
+
+  assert.equal((await runner({ script: ':' })).code, 0);
+  assert.equal(pool.stats().live, 1, 'a channel is held');
+  await docker('pause');
+  skew += 60_000;
+  const started = Date.now();
+  const idle = runner({ script: 'echo x >> /tmp/cc-ran; printf up' });
+  assert.equal(await settle(() => pool.stats().live === 0, 10_000), true, 'the probe closed it');
+  assert.ok(Date.now() - started < 2_500, `by the probe, not the watchdog: ${Date.now() - started} ms`);
+  await docker('unpause');
+  assert.equal((await idle).stdout.toString(), 'up');
+  assert.equal((await inTarget(g.cli, target.name, 'cat /tmp/cc-ran')).stdout, 'x\n', 'and it ran once');
+
+  assert.equal(await settle(async () => {
+    await runner({ script: ':' });
+    return pool.stats().live === 1;
+  }, 20_000), true, 'a channel again');
+  const marker = newMarker();
+  const carried = pool.stats().carried;
+  const inFlight = runner({ script: `sleep ${marker}` });
+  const failed = assert.rejects(inFlight, (e) => e.code === 'ETRANSPORT');
+  assert.equal(pool.stats().carried, carried + 1, 'on the channel');
+  assert.equal(await settle(async () => (await markerCount(g.cli, target.name, marker)) > 0), true);
+  await docker('pause');
+  await failed;
+  await docker('unpause');
+  assert.equal((await runner({ script: 'printf again' })).stdout.toString(), 'again');
+});
+
+// PINS a large write over a real client: it takes its own exec, and both it and
+// the read back are byte-exact.
+live('channel: a 1 MiB write takes its own exec, and it and the read are byte-exact', async (t, g) => {
+  const target = await withSshTarget(t, g);
+  const tr = target.transport();
+  await tr.connect(target.config);
+  const pool = new ChannelPool({ transport: tr });
+  t.after(() => pool.close());
+  const runner = makeRunner(tr, target.config, 'alpha', { channels: pool });
+  const data = randomBytes(1024 * 1024);
+  await writeFileOp(runner, { path: '/tmp/cc-big', data, atomic: true });
+  assert.equal(pool.stats().admitted, 0, 'the write was not put on a channel');
+  assert.deepEqual((await readFileOp(runner, { path: '/tmp/cc-big' })).data, data);
 });
 
 // ── registration, and the count proof ────────────────────────────────

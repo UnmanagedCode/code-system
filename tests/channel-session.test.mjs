@@ -17,6 +17,7 @@ import { constants, existsSync, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ChannelPool } from '../src/launcher/channel.mjs';
+import { buildReapScript } from '../src/launcher/kinds/reapscript.mjs';
 import { Session } from '../src/launcher/session.mjs';
 import { readDirsArgv } from './ccReadDirs.mjs';
 import { readLauncherDiagnostics } from './launcherDiagnostics.mjs';
@@ -57,6 +58,7 @@ async function rig(t, poolOpts = {}, sessionOpts = {}) {
     `#!/bin/sh\nwhile [ -e ${JSON.stringify(path.join(dir, 'slow'))} ]; do sleep 0.01; done\nexec /usr/bin/env "$@"\n`,
     { mode: 0o755 });
   const reaps = [];
+  const out = { reap: async (_config, handle) => { reaps.push(handle); } };
   const transport = {
     kind: 'fake',
     processGroupSignal: false,
@@ -77,7 +79,8 @@ async function rig(t, poolOpts = {}, sessionOpts = {}) {
       return code === 3 ? { code: 'ENOREMOTE', message: 'target is down' } : null;
     },
     async reachability() { return { connected: true, detail: 'fake', fingerprint: 'fake:1' }; },
-    async reap(_config, handle) { reaps.push(handle); },
+    // A test that needs the reap to do something replaces `rig().reap`.
+    async reap(config, handle) { await out.reap(config, handle); },
   };
   const pool = poolOpts === null ? null
     : new ChannelPool({ transport, maxPerTarget: 1, lingerMs: 60_000, ...poolOpts });
@@ -98,13 +101,14 @@ async function rig(t, poolOpts = {}, sessionOpts = {}) {
   });
   await session.deliver({ type: 'hello', protocol: 1 });
   const at = (name) => path.join(dir, name);
-  return {
+  Object.assign(out, {
     dir, at, pool, session, frames, warnings, reaps, fifos,
     set: (name) => fs.writeFile(at(name), ''),
     clear: (name) => fs.rm(at(name), { force: true }),
     send: (f) => session.deliver(f),
     of: (id) => frames.filter(f => f.id === id),
-  };
+  });
+  return out;
 }
 
 async function until(pred, ms = 5_000) {
@@ -341,4 +345,106 @@ test('a failed `lstat` keeps its channel', async (t) => {
   assert.equal((await terminal(r, 'next'))?.code, 0);
   assert.equal(r.pool.stats().carried, 2, 'both rode the channel');
   assert.equal(r.pool.stats().channels, 1, 'the same one');
+});
+
+// ── a lost op ────────────────────────────────────────────────────────
+
+// Put `tool` on the channel's PATH so that, while `<dir>/slow-<tag>` exists, a
+// run of it records its op's token and its pid and waits there, silent.
+async function stall(r, tool) {
+  const real = execFileSync('/bin/sh', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).trim();
+  const q = (name) => `${JSON.stringify(r.dir)}/${name}`;
+  await fs.writeFile(path.join(r.dir, 'bin', tool), [
+    '#!/bin/sh',
+    `for tag in a b; do if [ -e ${q('slow-$tag')} ] && [ ! -e ${q('running-$tag')} ]; then`,
+    `  printf '%s %s' "$CC_EXEC_TOKEN" $$ > ${q('tmp-$tag')}; mv ${q('tmp-$tag')} ${q('running-$tag')}`,
+    `  i=0; while [ -e ${q('slow-$tag')} ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done; break; fi; done`,
+    `exec ${real} "$@"`,
+    '',
+  ].join('\n'), { mode: 0o755 });
+}
+
+const running = async (r, tag) => {
+  const at = r.at(`running-${tag}`);
+  assert.ok(await until(() => existsSync(at)), `op ${tag} is running`);
+  const [token, pid] = (await fs.readFile(at, 'utf8')).split(' ');
+  return { token, pid: Number(pid) };
+};
+
+const writeFrames = (id, p) => [
+  { type: 'writeFile', id, remoteId: 'alpha', path: p, atomic: true },
+  { type: 'data', id, seq: 0, dataB64: Buffer.from('x').toString('base64') },
+  { type: 'end', id },
+];
+
+// PINS that an op whose channel dies under it is reaped, once, by its own token:
+// the far side does not end it by itself.
+for (const [what, tool, frames] of [
+  ['exec', 'env', (r) => [mkdirFrame('e', r.at('made'))]],
+  ['read', 'base64', (r) => [{ type: 'readFile', id: 'e', remoteId: 'alpha', path: r.at('file') }]],
+  ['write', 'base64', (r) => writeFrames('e', r.at('written'))],
+]) {
+  test(`a channel that dies under a ${what} fails it ETRANSPORT and reaps it by its token`, async (t) => {
+    const r = await rig(t, { idleMs: 800 });
+    // The shipped reap script, so the orphaned op is gone before the cleanup.
+    r.reap = async (_config, handle) => {
+      r.reaps.push(handle);
+      execFileSync('/bin/sh', ['-c', buildReapScript(handle.token)]);
+    };
+    await stall(r, tool);
+    await fs.writeFile(r.at('file'), 'content');
+    await r.set('slow-a');
+    for (const f of frames(r)) await r.send(f);
+    const op = await running(r, 'a');
+    const answer = await terminal(r, 'e');
+    await r.clear('slow-a');
+    assert.deepEqual([answer?.type, answer?.code], ['error', 'ETRANSPORT']);
+    assert.ok(await until(() => r.reaps.length >= 1), 'a reap was relayed');
+    assert.equal(await until(() => r.reaps.length > 1, 300), null, 'one');
+    assert.equal(r.reaps[0].token, op.token);
+  });
+}
+
+// PINS that a detached command is left alone when its channel dies.
+test('a detached channel exec whose channel dies is not reaped', async (t) => {
+  const r = await rig(t, { idleMs: 800 });
+  await stall(r, 'env');
+  await r.set('slow-a');
+  await r.send(mkdirFrame('e', r.at('made')));
+  await running(r, 'a');
+  await r.send({ type: 'detach', id: 'e' });
+  assert.ok(await until(() => r.pool.stats().live === 0), 'the watchdog took the channel');
+  assert.deepEqual(r.reaps, []);
+  await r.clear('slow-a');
+  assert.ok(await until(() => existsSync(r.at('made'))), 'and it ran to its end');
+});
+
+// PINS that the reap of a lost op, however late it lands, never hits the op that
+// followed it: here the real reap script runs while the next op is in flight.
+test('a lost op\'s late reap kills that op and spares the one running after it', async (t) => {
+  const r = await rig(t, { idleMs: 1_500 });
+  let land;
+  const landing = new Promise(res => { land = res; });
+  r.reap = async (_config, handle) => {
+    await landing;
+    execFileSync('/bin/sh', ['-c', buildReapScript(handle.token)]);
+    r.reaps.push(handle);
+  };
+  await stall(r, 'env');
+  await r.set('slow-a');
+  await r.send(mkdirFrame('a', r.at('made-a')));
+  const a = await running(r, 'a');
+  await r.set('slow-b');
+  await r.send(mkdirFrame('b', r.at('made-b')));
+  const b = await running(r, 'b');
+  assert.notEqual(a.token, b.token);
+  land();
+  assert.ok(await until(() => r.reaps.length >= 1), 'the reap landed');
+  const gone = (pid) => { try { process.kill(pid, 0); return false; } catch { return true; } };
+  assert.ok(await until(() => gone(a.pid)), 'the lost op is gone');
+  await r.clear('slow-b');
+  assert.equal((await terminal(r, 'b'))?.code, 0);
+  assert.ok(existsSync(r.at('made-b')));
+  await r.clear('slow-a');
+  assert.equal(existsSync(r.at('made-a')), false, 'and it never finished');
 });

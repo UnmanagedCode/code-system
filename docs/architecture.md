@@ -101,11 +101,10 @@ there rather than here.
 `channelPlan(config, {remoteId})` is **optional** and, like `spawnPlan`, **pure**
 — it builds the argv of **one long-lived shell** on the target which
 `src/launcher/channel.mjs` holds open and writes framed commands into, instead
-of paying a process + daemon + container-exec setup per frame. `docker` and
-`agent` implement it (for `agent` the saved cost is a bridge's node startup);
-`ssh` and `host` do not, and every call site treats its absence as
-"no channel offered", so those kinds are unchanged. See
-"The held-open channel" below.
+of paying a process + daemon + container-exec setup, or an ssh session, per
+frame. `docker`, `ssh` and `agent` implement it (for `agent` the saved cost is a
+bridge's node startup); `host` does not, and every call site treats its absence
+as "no channel offered". See "The held-open channel" below.
 
 `classifyFailure(config, {code, stdout, stderr, stderrTail})` is **optional** and reads the
 *transport's* own error vocabulary — a docker daemon response — turning a
@@ -796,7 +795,7 @@ stores and resets it exactly like any other config field.
 `tests/kindmeta.test.mjs` pins that last part, so the flag cannot become a
 second, weaker class of field.
 
-`KIND_META.channelPool: true` (docker, agent) says the kind's transport offers
+`KIND_META.channelPool: true` says the kind's transport offers
 `channelPlan`, so a record's `maxChannels` means something. `hasChannelPool(kind)`
 reads it — a flag rather than building a transport, because `kindDescriptors()`
 runs on every card poll and a transport factory may throw on a malformed host env.
@@ -993,21 +992,42 @@ relay (`ptyResizeRelay: false`). The agent is the program's far parent, so
 `PROTOCOL.ptyInputWindowBytes` of stdin in flight, not a full window, because cc
 credits terminal input as it reaches the host pty.
 
-## The held-open channel (`docker` and `agent`)
+## The held-open channel (`docker`, `ssh` and `agent`)
 
-Every frame used to cost one `docker exec`. Measured through the shipped
-launcher against a live container with `node tests/bench-channel.mjs`
-(15 samples/op after 6 warm-up frames, Docker Engine 29.7.2, `node:24-slim`):
+Without it every frame costs one `docker exec`, or one ssh session. Measured
+through the shipped launcher against a live container with
+`node tests/bench-channel.mjs` (the script's own sample counts, Docker Engine
+29.10.2, `node:24-slim`):
 
 | op | per-op spawn | held-open channel | speed-up |
 |---|---|---|---|
-| `stat` | 94.2 ms median (min 65.6, p90 100.2) | 5.9 ms (min 4.9, p90 7.0) | 16.1x |
-| `lstat` | 91.6 ms (min 73.3, p90 99.5) | 5.0 ms (min 4.6, p90 5.6) | 18.2x |
-| `readDir` | 94.6 ms (min 74.2, p90 100.7) | 5.8 ms (min 5.1, p90 6.7) | 16.4x |
-| `realpath` | 86.1 ms (min 67.5, p90 102.6) | 4.2 ms (min 2.7, p90 4.8) | 20.4x |
-| liveness probe | 84.3 ms (min 66.6, p90 97.7) | 2.0 ms (min 1.4, p90 3.2) | 43.0x |
-| `readFile` | 89.0 ms (min 73.0, p90 101.1) | 6.8 ms (min 5.4, p90 8.1) | 13.0x |
-| `readDirs`, six directories (Docker Engine 29.10.2) | 77.7 ms (min 72.3, p90 81.2) | 16.1 ms (min 14.4, p90 18.2) | 4.8x |
+| `stat` | 59.3 ms median (min 55.7, p90 62.8) | 1.8 ms (min 1.1, p90 2.4) | 33.3x |
+| `lstat` | 59.2 ms (min 54.1, p90 62.2) | 2.2 ms (min 1.6, p90 3.3) | 27.3x |
+| `readDir` | 59.9 ms (min 56.3, p90 72.6) | 1.6 ms (min 1.3, p90 2.9) | 36.9x |
+| `realpath` | 59.5 ms (min 56.0, p90 63.3) | 1.7 ms (min 1.2, p90 3.0) | 34.2x |
+| `readDirs` | 71.2 ms (min 68.4, p90 73.4) | 13.3 ms (min 12.1, p90 14.8) | 5.3x |
+| liveness probe | 58.3 ms (min 56.2, p90 60.4) | 1.3 ms (min 0.8, p90 2.0) | 45.9x |
+| `readFile` | 60.6 ms (min 54.5, p90 63.3) | 2.7 ms (min 1.6, p90 3.8) | 22.5x |
+| `readFile`, 1 KB | 60.6 ms (min 57.0, p90 65.8) | 2.3 ms (min 1.7, p90 3.6) | 26.1x |
+| `writeFile`, 1 KB | 62.9 ms (min 57.8, p90 72.5) | 3.7 ms (min 2.9, p90 5.0) | 17.1x |
+
+Over ssh, against the fixture sshd container on the same host (`--kind ssh`,
+medians), the per-op path both without and with a live ControlMaster:
+
+| op | no master | live master | held-open channel |
+|---|---|---|---|
+| `stat` | 81.9 ms | 6.6 ms | 2.3 ms |
+| `lstat` | 82.0 ms | 5.8 ms | 1.8 ms |
+| `readDir` | 82.0 ms | 6.9 ms | 2.8 ms |
+| `realpath` | 82.0 ms | 5.7 ms | 2.3 ms |
+| `readDirs` | 95.6 ms | 18.5 ms | 14.5 ms |
+| liveness probe | 82.5 ms | 5.3 ms | 0.7 ms |
+| `readFile` | 83.8 ms | 7.8 ms | 3.1 ms |
+| `readFile`, 1 KB | 83.7 ms | 8.0 ms | 3.0 ms |
+| `writeFile`, 1 KB | 84.4 ms | 8.8 ms | 3.7 ms |
+
+The first op of a launcher pays the channel's login (97.7 ms, against 10.6 ms on
+a live master).
 
 **The cost removed is the SPAWN, not the command** — `docker exec … true` costs
 the same as `docker exec … stat`. Nothing is deployed into the target: the
@@ -1021,14 +1041,15 @@ framing and the op state machine. The kind contributes only the pure
 specified in `docs/protocol.md` → "The held-open channel".
 
 **What rides it.** Admitted `exec` frames — cc's own derivations, by exact
-command vector — plus the launcher's own `readFile`/`writeFile` scripts, which
-reach it through `makeRunner` and are admitted by **provenance**: `fileops.mjs`
-authors them, nothing frame-supplied reaches them except as a quoted operand, and
-they background nothing. The backend's baseline probe passes no pool: it is a
+command vector — plus the launcher's own scripts (`readFile`/`writeFile`, the
+resize relay, ssh's host check), which reach it through `makeRunner` and are
+admitted by **provenance**: the launcher authors them, nothing frame-supplied
+reaches them except as a quoted operand, and they background nothing. The backend's baseline probe passes no pool: it is a
 one-off call with no shutdown path to close a channel on.
 
 **A bounded pool with a wait queue.** A single `sh` is strictly sequential. The
-pool is bucketed per (container, identity, remote) — the plan's own argv — and
+pool is bucketed per target, identity and remote — the plan's own argv and
+environment, hashed, the latter carrying a password — and
 each bucket holds at most the remote's cap: the record's `maxChannels`, else
 `CHANNEL_CAP.default` (`src/launcher/channel.mjs`). `ChannelPool.tryRun` answers:
 
@@ -1036,6 +1057,7 @@ each bucket holds at most the remote's cap: the record's `maxChannels`, else
 |---|---|---|
 | `null`, synchronously | pool off or closed, no plan, **or** the bucket has no live channel, no open in flight, and is backing off | takes its own exec now, with no handshake exec on top |
 | a promise of the result | the op was carried — at once on an idle channel, or after waiting | uses the result |
+| a promise of the failed open's exit status and stderr | a plan's `openFailed` found that an exec of the op's own would fail the same way | reads it as that exec's result |
 | a promise of `null` ("released") | the bucket can no longer serve it: no live channel and no open in flight (its open failed, or the last channel died and none can replace it) | takes its own exec now |
 | a rejection `ETIMEDOUT` | it waited `CHANNEL_WAIT_MS` and no channel came free; the op never ran | fails the op |
 | a rejection with `notStarted` | its `signal` aborted while queued (withdrawal); the op never ran | treats it as cancelled |
@@ -1048,17 +1070,55 @@ each bucket holds at most the remote's cap: the record's `maxChannels`, else
   same turn — so an idle channel never coexists with a non-empty queue.
   Dispatch is the **only** way out of the queue onto a channel; from then on the
   watchdog, `ETRANSPORT` on death and never-retried apply unchanged.
-- **First idle in array order**, always: the hot set stays compact and a
-  surplus channel ages out under steady load.
+- **First idle, fresh channel in array order**, always: the hot set stays
+  compact and a surplus channel ages out under steady load.
+- **Idle probe** (a plan with `probeIdle`; `ssh`): a lost network or a suspended
+  host leaves an idle connection looking healthy. A channel idle for
+  `CHANNEL_PROBE_AFTER_MS` is **stale**: before it is handed an op it answers one
+  shell-builtin round trip, and is closed if it does not within
+  `CHANNEL_PROBE_MS`. An op that finds no fresh idle channel, new or queued, has
+  every stale idle one of its bucket probed **at once** and takes the first to
+  answer; if none does, a new one is opened. So dead connections cost about one
+  probe limit and one open, whatever the cap, not a failed op. A channel that
+  died while idle for less than `CHANNEL_PROBE_AFTER_MS` is not probed, and
+  fails the op it is given. A probe is not a carried op, and an op that waited
+  behind one counts as `waited` in the census. Each channel being probed stands
+  for one waiter in `#grow`; only waiters beyond those open new channels.
 - **Demand growth** (`#grow`): one open per unserved waiter, up to the cap, so a
   burst of N reaches `min(N, cap)` channels in about one handshake. While the
   bucket is **unproven** (no live channel) only **one** open is in flight, so a
   dead target costs one failed exec, not `cap` of them. Host processes stay
-  bounded by the cap either way.
+  bounded by the cap either way. So a bucket has at most one open in progress
+  while it has no live channel, and at most `cap` less its live channels after
+  that. A plan with `serialOpen` (`ssh`, where each open is a login) has at most
+  **one** open in progress per **login**, at any cap and across every bucket of
+  that login: the live channels go on serving their queues, and a hung open holds
+  growth back until its watchdog ends it. When an open ends, whatever its result,
+  the other waiting buckets of the login get what it learnt, or else the login
+  **in turn** (`#passTurn`): those with no channel first, then the one longest
+  since its turn, and the bucket that just had it last. So no op waits on another
+  bucket's growth past its first channel. An op that is withdrawn does not stop an open already under way; the
+  channel it yields closes after the ordinary linger.
 - **Open backoff** (`CHANNEL_OPEN_BACKOFF`): after the n-th consecutive failed
   open (spawn error, exit or close before ready, non-zero handshake, handshake
   watchdog) no open is attempted for `min(firstMs·2^(n-1), maxMs)`; a successful
-  open resets it. A channel *death* sets no backoff.
+  open resets it. A channel *death* sets no backoff. The count and the time are
+  kept by bucket key, not in the bucket; a failed open drops those expired for
+  longer than `maxMs`.
+- **A failed open the plan can read** (`openFailed`, asked only about a client
+  that exited by itself). For `ssh`, exit 255 is a failure to connect, whatever
+  stderr says. With **no live master** (checked only now) it is the answer of
+  every op then waiting on a bucket with no channel, in every bucket of that
+  login: the client's exit status and stderr, classified by the caller as a
+  per-op exec's are, so no op dials twice to learn the same thing. With a live
+  master they are released to run over it, and so they are when the check does
+  not answer. A bucket with a live channel keeps its waiters for it either way.
+- **A refused login is held** for `CHANNEL_AUTH_HOLD_MS` in place of the
+  backoff, whose count for that key it clears: no channel is opened for that
+  `login`, and ops that find no channel open take the per-op path. A `login` is
+  how the account is dialled and with what credential, not the remote's id, so
+  cards on one account share the hold. Holds are the pool's, so they outlive
+  buckets, and setting one drops the expired.
 - **Release keeps `ENOREMOTE`.** A released op's own exec fails through
   `classifyFailure`, the operator-facing message the handshake exists to
   preserve: a channel is offered only after a handshake op has proved it alive,
@@ -1068,14 +1128,16 @@ each bucket holds at most the remote's cap: the record's `maxChannels`, else
   only at dispatch. A queued op is bounded by `CHANNEL_WAIT_MS`, a dispatched
   one by the watchdog.
 - **Idle close** (`CHANNEL_LINGER_MS`): a channel idle with no waiter closes
-  itself, with **no warm minimum**; a bucket left with no channel, no open, no
-  waiter and no active backoff is deleted from the pool. The launcher cannot
+  itself, with **no warm minimum**; a bucket left with no channel, no open and no
+  waiter is deleted from the pool at once, its plan and so any password with it
+  (`#sweep`), whatever backoff or hold its key or login is under. The launcher cannot
   tell a quiet bucket from a stale one (a recreated container or a changed
   `user` is a new key), so a warm minimum would keep every stale bucket's shell
   alive for ever.
 - **Ordering** is FIFO per bucket; nothing is promised across buckets.
 - **`close()`** rejects every waiter `ETRANSPORT` (`the launcher is shutting
-  down`), clears every wait and linger timer, and kills the channels.
+  down`), clears every wait and linger timer, kills the channels, those still in
+  their handshake included, and aborts what an `openFailed` started.
 
 The constants, each a symbol in `src/launcher/channel.mjs` (the comment beside
 it carries the full reasoning; none is an operator setting):
@@ -1083,12 +1145,15 @@ it carries the full reasoning; none is an operator setting):
 | Constant | Bounded by |
 |---|---|
 | `CHANNEL_WAIT_MS` | above `CHANNEL_IDLE_MS` plus one open, so waiters outlive a desynced channel's reclaim and replacement; well under cc's `DEFAULT_OP_TIMEOUT_MS`, so the launcher answers first |
-| `CHANNEL_LINGER_MS` | long enough to keep a turn's hot set warm across model gaps; a reopen costs one handshake exec, the price of one op on the spawn path |
+| `CHANNEL_LINGER_MS` | long enough to keep a turn's hot set warm across model gaps; a reopen costs one handshake, about the price of one op on the spawn path |
+| `CHANNEL_PROBE_AFTER_MS` | ops inside a burst skip the probe |
+| `CHANNEL_PROBE_MS` | far above a healthy round trip; it is what dead idle channels add to the op that finds them |
+| `CHANNEL_AUTH_HOLD_MS` | long enough that a login which cannot be repeated does not add up to a lockout; short enough that a fix outside the card (the operator's ssh config or agent, the server) is picked up without a restart |
 | `CHANNEL_OPEN_BACKOFF` | `firstMs` picks a restarting target up at once; `maxMs` caps a down target at one handshake exec per `maxMs` per bucket |
 | `CHANNEL_CENSUS_INTERVAL_MS` (`session.mjs`) | coarse enough to be noise-free; a line goes out only when the counters changed |
 
-`ChannelPool` takes `idleMs`, `waitMs`, `lingerMs`, `backoff` and `now` (the
-backoff clock) as constructor options, and `Session` takes `censusIntervalMs`:
+`ChannelPool` takes `idleMs`, `waitMs`, `lingerMs`, `probeAfterMs`, `probeMs`,
+`backoff` and `now` (the clock for backoff and staleness) as constructor options, and `Session` takes `censusIntervalMs`:
 the tests inject small values; `createChannelPool` passes the defaults.
 
 **Session side.** `Session.#routeToChannel` hands the pool an `AbortController`
@@ -1102,6 +1167,21 @@ frame takes. A withdrawal must not be a soft cancel: a closed queued op that
 dispatched later would run a command cc abandoned. `Terminals.#relay`'s
 `RELAY_TIMEOUT_MS` sits inside `CHANNEL_WAIT_MS`, so a queued resize relay is
 withdrawn by its own timeout and takes the existing warn-once path.
+
+**What a kind's plan adds.** Beside the argv, `channelPlan` may set
+`maxPayloadBytes` (a longer `writeFile` payload takes its own exec),
+`probeIdle`, `serialOpen`, `login` and `openFailed`. A changed credential that
+rides in `env` is another bucket, so its ops never wait on a login made with the
+old one; the old bucket's channels close as they idle out.
+
+**The `ssh` channel is a connection of its own**, never a session on the shared
+master: `MaxSessions` counts sessions per connection, so a channel on the master
+would take one from every exec and terminal. It therefore works with no live
+master, and each channel is one login on the server. The
+watchdog counts the payload bytes this side has handed over, and an ssh client
+accepts about 2 MiB ahead of the far side, so `CHANNEL_MAX_PAYLOAD_BYTES`
+(`kinds/ssh.mjs`) keeps a large upload on the per-op path, which has no
+watchdog.
 
 **The cap is per remote, and live.** `StoreRemoteSource.lookup` reads the record
 fresh on every request frame and hands its raw `maxChannels` to the session, and
@@ -1174,7 +1254,7 @@ a killed shell is reported as 128+n:
 A new row or script must therefore background nothing. **The cost of a
 retirement is one reopen** for the next op: about 55 ms on `docker` against
 1.5 ms on a warm channel, and 34 ms against 2.8 ms on `agent` (`node:24-slim`
-target, over 25 samples each).
+target, over 25 samples each). On `ssh` it is a login.
 
 **Failure asymmetry.** A channel that is dead or absent *before* an op starts is
 simply not offered, and the op takes the unchanged spawn path — including all of
@@ -1355,7 +1435,7 @@ code-system launcher: channel carried <carried> of <admitted> admitted ops on <c
 | `carried` | `carried` | ops dispatched to a channel (counted at dispatch) |
 | `admitted` | `admitted` | ops offered to the pool with a channel plan |
 | `channels` | `channels` | channels ever opened (handshake passed); 0 means every op took its own exec |
-| `released` | `released` | admitted ops that took their own exec — the overflow metric; only when the bucket had no live channel and could not open one |
+| `released` | `released` | admitted ops the pool gave back — the overflow metric; only when the bucket had no live channel and could not open one. They took their own exec, or were answered with the failed open's failure |
 | `waited` | `waited` | ops that queued before dispatch |
 | `expired` | `expired` | waits that hit `CHANNEL_WAIT_MS` (`ETIMEDOUT`) |
 | `withdrawn` | `withdrawn` | queued ops whose signal aborted (cc's `close`/`signal`, a relay timeout, shutdown) |
@@ -1376,7 +1456,8 @@ code-system launcher: channel carried <carried> of <admitted> admitted ops on <c
   dispatch). `ChannelPool.close()` rejects its remaining waiters `ETRANSPORT`
   uncounted; the `final` line is written before `close()`, after `shutdown()`
   has withdrawn every queued exec and file op, so it holds the identity.
-- `stats()` also reports `buckets` (bucket entries now), which the line omits.
+- `stats()` also reports `buckets` (bucket entries now) and `holds` (login holds
+  kept), which the line omits.
 - **Not measured:** the latency of `released` ops — they run outside the pool;
   only their count is recorded.
 - **Reading it on a live host:** the pool's share of host processes is
@@ -1513,6 +1594,15 @@ let a late reap kill the op now running on that channel. Pinned by
 `tests/docker-live.test.mjs` → *"an op on a shared channel is reaped by its own
 token, and no other op is touched"*.
 
+**An op whose channel dies under it is reaped too.** The watchdog, a dropped
+connection and a killed client end the channel without ending the command on the
+target. `ChannelPool` calls the op's `onLost` once, and `Session` reaps by that
+op's token: execs and file ops, but never a detached exec. Nothing is reported at
+`close()`, where `Session.shutdown()` has already reaped. The error frame is
+answered at once and the reap runs beside it: one bounded attempt, no retry. A
+reap that lands late matches its own op's token only. The pool's handshake and
+the terminal's resize relay end by themselves and are not reaped.
+
 **The CHANNEL itself needs no token and joins no reap set.** Measured: a shell
 blocked on a `docker exec`'s stdin dies with its host client — unlike a *running*
 command, which is the whole reason the per-op relay exists — and `shutdown()`
@@ -1584,7 +1674,8 @@ controlPathFor(config) → <os.tmpdir()>/code-system-ssh-<uid>/<sha256(user \0 h
   keeps every existing socket path.
 - **Credentials ride one funnel, `sshAuth(config, baseEnv)`.** It returns the
   extra argv and the child environment for a call; every ssh invocation
-  (`spawnPlan`, `checkMaster`, `connect`, `disconnect`, `reap`) takes both. The
+  (`spawnPlan`, `ptyPlan`, `channelPlan`, `checkMaster`, `connect`, `disconnect`,
+  `reap`) takes both. The
   password is carried by `SSH_ASKPASS` → `kinds/askpass.sh` (shipped, 0755,
   resolved from `import.meta.url`) reading `CODE_SYSTEM_SSH_PASSWORD` from the
   child environment. The factory takes `{cli, env}` so tests inject the base
@@ -1698,7 +1789,10 @@ launcher's ssh slaves — they are OS descendants, so `Session.shutdown`'s exist
 kill reaches them — and leaves the master running. That is the point of state
 living in the socket: cc restarts launchers, and tearing the connection down on
 every restart would make the multiplexing worthless. `ControlPersist=600` is
-what stops a master orphaned by a crashed launcher living for ever. `reap` still
+what stops a master orphaned by a crashed launcher living for ever. An op on a
+channel does not renew its persist timer, the channel being a connection of its
+own; whatever goes over the master does, a reap and a payload too large for a
+channel included. `reap` still
 has work to do, because killing the local slave does **not** kill the remote
 command (measured). The master also keeps a killed slave's stderr open until the
 remote command ends, so node's `close` on that child waits that long, while

@@ -859,15 +859,13 @@ test('channelPlan: the whole docker invocation comes from the same seam as every
   assert.deepEqual(p.args.slice(0, 3), ['-n', 'docker', 'exec']);
 });
 
-// PINS THAT THE OTHER KINDS ARE UNTOUCHED. The channel is an OPTIONAL transport
-// affordance; `ssh` and `host` must be byte-identical after card 2026-0021, and
-// the way that is guaranteed is that they expose no `channelPlan` for the pool
-// to find.
-test('only `docker` offers a channelPlan; `ssh` and `host` expose none', async () => {
+// PINS that `host` alone of these offers no channel: the channel is an OPTIONAL
+// transport affordance, and a kind without it keeps the per-op path.
+test('`docker` and `ssh` offer a channelPlan; `host` exposes none', async () => {
   const { createSshTransport } = await import('../src/launcher/kinds/ssh.mjs');
   const { createHostTransport } = await import('../src/launcher/kinds/host.mjs');
   assert.equal(typeof createDockerTransport({ cli: ['docker'] }).channelPlan, 'function');
-  assert.equal(createSshTransport({ cli: ['ssh'] }).channelPlan, undefined);
+  assert.equal(typeof createSshTransport({ cli: ['ssh'] }).channelPlan, 'function');
   assert.equal(createHostTransport({}).channelPlan, undefined);
 });
 

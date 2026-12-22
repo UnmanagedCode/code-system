@@ -30,10 +30,14 @@ const EDIT_NOTE_HINT = 'Including a password, a key file or Run as: a different 
   + ' the label, the mirror settings or Max parallel channels, does not.';
 
 /** Built from the SERVED bounds, so no value is restated here. */
-function maxChannelsHint(cap: { min: number; default: number; max: number }): string {
+function maxChannelsHint(kind: string, cap: { min: number; default: number; max: number }): string {
   return 'How many commands code-system runs at once on this remote over held-open channels — file reads'
-    + ' and writes, and code-conductor\'s own file lookups. An operation that finds every channel busy runs'
-    + ' as its own one-off command instead; it is never queued.'
+    + ' and writes, and code-conductor\'s own file lookups. An operation that finds every channel busy waits'
+    + ' for one to come free.'
+    + (kind === 'ssh'
+      ? ' Over SSH each channel is one login on the server, so a high cap can reach the server\'s limit on'
+        + ' logins at once.'
+      : '')
     + ` Empty means the default (${cap.default}); ${cap.min}–${cap.max}.`
     + ' Applies from the next operation without reconnecting; lowering it closes idle channels above the'
     + ' new cap. Changing it does not switch this remote off.';
@@ -237,7 +241,7 @@ export function RemoteForm({ mode, draft, kinds, mirrorDefaults, windowsHost = f
             {advancedFields.map(configField)}
             {cap && (
               <Field>
-                <FieldHead inputId="f-max-channels" label="Max parallel channels (optional)" hint={maxChannelsHint(cap)} />
+                <FieldHead inputId="f-max-channels" label="Max parallel channels (optional)" hint={maxChannelsHint(draft.kind, cap)} />
                 {/* `inputMode`, not `type="number"`: a native constraint bubble would pre-empt the
                     backend's refusal, which the form shows in its own error line. */}
                 <Input

@@ -53,7 +53,8 @@ function settleResult(transport, config, { code, stdout, stderr }, resolve, reje
  * @param {object} config      the remote's kind-specific config
  * @param {string|null} remoteId
  * @param {{token?:string|null, onSpawn?:Function|null,
- *          channels?:import('./channel.mjs').ChannelPool|null, maxChannels?:unknown}} opts
+ *          channels?:import('./channel.mjs').ChannelPool|null, maxChannels?:unknown,
+ *          onLost?:Function|null}} opts
  *   `channels` is the held-open channel pool, when the launcher has one. It is
  *   consulted FIRST: an op it carries may wait briefly in its bucket's queue for
  *   a free channel (a wait that expires rejects `ETIMEDOUT` and the op never
@@ -61,7 +62,8 @@ function settleResult(transport, config, { code, stdout, stderr }, resolve, reje
  *   spawn below, whose failure the transport classifies. The backend's baseline
  *   probe (src/baseline.mjs) passes none: it is a one-off call with no shutdown
  *   path to close a channel on. `maxChannels` is the remote's raw channel cap,
- *   forwarded to the pool, which sanitises it.
+ *   forwarded to the pool, which sanitises it, as is `onLost` (channel.mjs →
+ *   `tryRun`).
  * @returns {(req:{script:string, stdinData?:Buffer|null, signal?:AbortSignal|null})
  *            => Promise<{code:number, stdout:Buffer, stderr:string}>}
  *
@@ -72,7 +74,7 @@ function settleResult(transport, config, { code, stdout, stderr }, resolve, reje
  * process nobody reaps.
  */
 export function makeRunner(transport, config, remoteId = null, {
-  token = null, onSpawn = null, channels = null, maxChannels = undefined,
+  token = null, onSpawn = null, channels = null, maxChannels = undefined, onLost = null,
 } = {}) {
   return ({ script, stdinData = null, signal = null }) => {
     if (signal?.aborted) return Promise.reject(new Error('operation was closed by the client'));
@@ -80,7 +82,9 @@ export function makeRunner(transport, config, remoteId = null, {
     // the channel it becomes the far-side command's environment prefix, on the
     // spawn path the kind puts it there itself.
     const tok = token ?? randomBytes(12).toString('hex');
-    const viaChannel = channels?.tryRun({ config, remoteId, script, stdinData, token: tok, signal, maxChannels });
+    const viaChannel = channels?.tryRun({
+      config, remoteId, script, stdinData, token: tok, signal, maxChannels, onLost,
+    });
     if (viaChannel) {
       return viaChannel.then((res) => {
         if (res === null) {

@@ -276,6 +276,8 @@ test('advancedOpenOnEdit opens for a stored advanced value or a non-default mirr
 const KINDS = kindDescriptors();
 const DOCKER = KINDS.find(d => d.kind === 'docker');
 const SSH = KINDS.find(d => d.kind === 'ssh');
+// A descriptor with no channel pool, as the backend serves for a kind without.
+const NO_POOL = { ...SSH, channelCap: null };
 const DEFAULTS = { root: '/', exclude: ['/proc', '/dev', '/sys'] };
 
 // PINS the Add draft: the FIRST SERVED kind (never a hardcoded docker), its
@@ -385,7 +387,10 @@ test('submitRequest builds the exact POST and PATCH bodies', () => {
   const edit = submitRequest('edit', { ...draft, remoteId: 'box', label: ' Box ', config: { host: 'h' }, clear: { password: true } }, SSH);
   assert.deepEqual(edit, {
     method: 'PATCH', path: 'api/remotes/box',
-    body: { label: ' Box ', config: { host: 'h', password: null }, mirror: { root: '/', exclude: ['/proc', '/dev'] } },
+    body: {
+      label: ' Box ', config: { host: 'h', password: null }, mirror: { root: '/', exclude: ['/proc', '/dev'] },
+      maxChannels: null,
+    },
   });
   assert.equal('mirror' in submitRequest('edit', { ...draft, remoteId: 'box', mirror: null }, SSH).body, false);
 });
@@ -489,7 +494,7 @@ test('brokerLine says where the listener runs, or why not, with refusals', () =>
 // stored value opens Advanced, like any other stored advanced value.
 test('maxChannels drafts and payloads', () => {
   assert.ok(DOCKER.channelCap, 'docker serves a channel cap');
-  assert.equal(SSH.channelCap, null, 'ssh does not');
+  assert.ok(SSH.channelCap, 'so does ssh');
   const base = { remoteId: 'app', kind: 'docker', config: { container: 'c' }, mirror: null };
   assert.equal(editDraft(base, DOCKER, DEFAULTS).maxChannels, '', 'absent drafts as empty');
   assert.equal(editDraft({ ...base, maxChannels: 8 }, DOCKER, DEFAULTS).maxChannels, '8');
@@ -506,7 +511,7 @@ test('maxChannels drafts and payloads', () => {
     'edit with an empty field clears');
   assert.equal(submitRequest('edit', { ...draft, maxChannels: 'x' }, DOCKER).body.maxChannels, 'x');
   for (const mode of /** @type {const} */ (['create', 'edit'])) {
-    assert.equal('maxChannels' in submitRequest(mode, { ...draft, kind: 'ssh', maxChannels: '8' }, SSH).body, false,
+    assert.equal('maxChannels' in submitRequest(mode, { ...draft, kind: 'ssh', maxChannels: '8' }, NO_POOL).body, false,
       `a kind without a pool never sends it (${mode})`);
   }
   assert.equal(maxChannelsPayload(undefined, 'create'), undefined);

@@ -98,8 +98,12 @@ with `Transport.mayBeWindows`, a mirror that passes `rootHidesDrives`
 (`src/mirror.mjs`) and no stored `baseline.windowsHost`: one round trip per
 connection generation once answered (a failed check is not memoised, so each
 later ask checks again), run detached so no other frame waits on it, and ended by
-`close` like a file operation. An unreachable host costs up to ssh's
-`ConnectTimeout`.
+`close` like a file operation. Like one, it rides the held-open channel. An
+unreachable host costs it one ssh `ConnectTimeout`, plus `CHANNEL_PROBE_MS`
+when an idle channel has first to be found dead. If the control check after the
+failed open does not answer either, it costs `CHECK_TIMEOUT_MS`
+(`kinds/ssh.mjs`) more and a second `ConnectTimeout`, the check's own op then
+dialling for itself.
 
 **Cost of the always-`true` capability:** one extra request/response pair per
 target per connection generation for a remote that advertises nothing. Nothing
@@ -509,15 +513,16 @@ processes by (`docs/architecture.md` → Shutdown and reaping).
 
 ### The held-open channel
 
-Instead of one `docker exec` per frame, the provider holds **one shell per
-(container, identity, remote)** open and writes framed commands into it. Measured
-84–95 ms → 2–7 ms per op; the numbers, the pool's rules (the wait queue, demand
-growth, idle close, open backoff) and the idle watchdog are in
-`docs/architecture.md` → "The held-open channel". `docker` and `agent` do
-this; `ssh` and `host` are unchanged. `CODE_SYSTEM_CHANNEL=0` removes it entirely.
+Instead of one `docker exec` or ssh session per frame, the provider holds **one
+shell per (target, identity, remote)** open and writes framed commands into it.
+The timings, the pool's rules (the wait queue, demand growth, idle probe, idle
+close, open backoff) and the idle watchdog are in `docs/architecture.md` → "The
+held-open channel". `docker`, `ssh` and `agent` do this; `host` does not. `CODE_SYSTEM_CHANNEL=0` removes it entirely.
 How many shells one remote's pool may hold is the record's `maxChannels`, else
 `CHANNEL_CAP.default` (`src/launcher/channel.mjs`), read per request frame — see
-the architecture doc for raising, lowering and an out-of-range value.
+the architecture doc for raising, lowering and an out-of-range value. `ssh`'s
+argv is under "`ssh` — what goes on the wire", `agent`'s under its own section;
+`docker`'s is:
 
 ```
 <docker-cli> exec -i -w / [-u <user>] [-e CC_REMOTE=<id>] -- <container> /bin/sh
@@ -540,20 +545,24 @@ shell cannot execute any of it before it has parsed all of it, which is what
 makes the ready marker's guarantee independent of the shell's input-buffer size:
 
 ```sh
-{ printf '\nCCRDY-<nonce>\n'; head -c <n> | CC_EXEC_TOKEN=<tok> /bin/sh -c '<script>'; rc=$?; printf '\nCCEND-<nonce> %s\n' "$rc"; printf '\nCCEND-<nonce>\n' >&2; }
+{ printf '\nCCRDY-<nonce>\n'; { head -c <n> 2>&3 3>&- | CC_EXEC_TOKEN=<tok> /bin/sh -c '<script>' 2>&3 3>&-; rc=$?; } 3>&2 2>/dev/null; printf '\nCCEND-<nonce> %s\n' "$rc"; printf '\nCCEND-<nonce>\n' >&2; }
 ```
 
-With no stdin payload the first two clauses collapse to
-`CC_EXEC_TOKEN=<tok> /bin/sh -c '<script>' < /dev/null` — matching the spawn
-path's `stdin: 'ignore'`, and keeping the channel's own command stream out of
-reach of the op.
+The idle probe (`ssh`) is the same framing with `:` as the whole op: no token, no
+script, no payload.
+
+With no stdin payload there is no `CCRDY` clause, and the inner group is
+`{ CC_EXEC_TOKEN=<tok> /bin/sh -c '<script>' < /dev/null 2>&3 3>&-; rc=$?; }` —
+matching the spawn path's `stdin: 'ignore'`, and keeping the channel's own
+command stream out of reach of the op.
 
 | Element | Rule |
 |---|---|
 | `<nonce>` | **per call**, from `fileops.mjs`'s `makeNonce`. Never a fixed string: a command that echoed one could otherwise settle its own call early |
-| leading `\n` on every marker | so "start of line" is free and the scanner never has to remember whether it sits at a line boundary — cc's own `ClosingLineScan` idiom |
+| leading `\n` on every marker | puts the marker at the start of a line. The scanner matches the marker **without** it and drops at most one newline directly in front: bash writes that newline on its own, so a leftover writer can land between the two. Bytes that land there stay part of the op's output |
 | `CCRDY` | emitted **only** when a payload follows. The payload is released when it comes back, and not before — see below |
 | `head -c <n>` | the payload is framed by **exact byte count**, known host-side, unspoofable by content. No delimiter anywhere |
+| `3>&2 2>/dev/null` with `2>&3 3>&-` | the held shell's own stderr is discarded while the op runs; the op (and `head`) write to the real one, and never see fd 3. A message that a command cannot start still reaches the op's stderr. When an op is killed, bash would otherwise write the whole command there, token and script included, and its "No such file or directory" text would classify the op as `ENOENT`. `dash` writes only `Killed` |
 | `CC_EXEC_TOKEN=<tok>` | a **command prefix**, so it reaches that op's whole process tree and nothing else. `reap` and `reapscript.mjs` are unmodified |
 | stdout sentinel | carries the exit code; the call settles on the **AND** of both streams' sentinels |
 | stderr sentinel | bare |
@@ -688,7 +697,7 @@ card's credentials add, before `--`:
 is **never** in argv. `kinds/askpass.sh` answers only a prompt matching
 `*[Pp]assword*`; every other prompt gets exit 1, so ssh fails instead of
 hanging. Every invocation (`connect`, `reachability`, `disconnect`, `reap`,
-`spawnPlan`) takes both halves from `sshAuth` in `kinds/ssh.mjs`. A password
+`spawnPlan`, `ptyPlan`, `channelPlan`) takes both halves from `sshAuth` in `kinds/ssh.mjs`. A password
 remote's `connect` first runs `<cli> -V` and refuses below OpenSSH 8.4; a key
 remote's `connect` refuses a missing, unreadable or group/world-accessible file.
 The ControlPath hash appends `\0password` or `\0key:<path>` when a credential is
@@ -759,6 +768,54 @@ trampoline, which `shift`s it off before `env` runs, and never begins with `-`.
 | `<command…>` | `argv` form: the argv verbatim. `shell` form: `/bin/bash -lc <shell>` — the same interpreter the baseline probe requires |
 | stdin | nothing in argv. `stdin:'ignore'` already gives ssh a closed stdin, and `'pipe'` is how `writeFile`'s payload arrives and EOF propagates |
 | `detached` | never. The remote command is not an OS descendant of the client, so a group kill does not reach it |
+
+**The held-open channel** ("The held-open channel" above) is one more dial, on a
+**connection of its own**:
+
+```
+<ssh-cli> -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5
+          -o ControlPath=none -o ControlMaster=no -o ControlPersist=600 [-p <port>]
+          [<credential options>] -- <user>@<host> "<ONE quoted remote command>"
+```
+
+The remote command is built as above, from the words
+`/bin/sh -c <CHDIR_SCRIPT> sh / -- [CC_REMOTE=<id>] /bin/sh`.
+
+| Element | Rule |
+|---|---|
+| `ControlPath=none` | the channel is never a session on the shared master, so it takes none from the server's `MaxSessions` for that connection, and needs no live master. Each channel authenticates once |
+| `<dir>` | `/`, the only cwd an admitted frame may carry |
+| `CC_REMOTE` | on the channel, not per op; absent when the channel is unrouted |
+| `CC_EXEC_TOKEN` | never here; each op carries its own |
+| payload | a `writeFile` payload over `CHANNEL_MAX_PAYLOAD_BYTES` (`kinds/ssh.mjs`) takes its own session instead |
+| opening | one at a time per login in a launcher, at any cap, whichever remotes share it; remotes waiting for a channel take turns, one with none first |
+| refused login | see below: not repeated for `CHANNEL_AUTH_HOLD_MS` |
+| client still opening, control check | killed when the launcher ends |
+| idle probe | an idle channel unused for `CHANNEL_PROBE_AFTER_MS` answers a round trip within `CHANNEL_PROBE_MS` before it is given an op, else it is closed. All such channels of a remote are probed at once; the op takes the first to answer, or a new channel |
+
+**A channel whose client exits without opening.** Exit 255 is a failure to
+connect, whatever stderr says; any other exit is the ordinary failed open
+(backoff, per-op path). Where a live channel serves the same remote with the same
+credential, waiting ops are served by it. With none:
+
+| Master (`-O check`, asked only now) | Waiting ops |
+|---|---|
+| live | run over the master |
+| none | get this failure: the client's exit status and stderr, classified as a per-op exec's are, so the same code and message |
+| the check does not answer in `CHECK_TIMEOUT_MS` | take the per-op path |
+
+- **Held**, in addition, when stderr has a refusal on **any** line:
+  `Permission denied (…)`, or `Received disconnect from …: Too many
+  authentication failures`. No channel is opened for that login for
+  `CHANNEL_AUTH_HOLD_MS` (`src/launcher/channel.mjs`) in this launcher; meanwhile
+  ops that find no channel open take the per-op path. No other failure holds.
+- **A login** is the channel's argv up to the remote command (the ssh
+  invocation, its options, port, key file, `<user>@<host>`) and the password,
+  hashed. The remote's id is no part of it, so cards on one account share the
+  hold.
+- A changed connection setting or card password is another login, tried at once.
+  A change outside the card (ssh config, agent, key file contents, the server)
+  waits the hold out, or a launcher restart.
 
 **`connect` is four steps, in this order, and it is idempotent.** Steps 1, 3 and
 4 each spawn ssh — **three spawns**, in two invocation shapes (`-O check` twice,
@@ -1222,9 +1279,9 @@ only and re-derived at every start.
 | `GET /api/registration` | `{state, rows:[{id,state,httpStatus,message}], checkedAt}` — `blocked`/`unreachable` messages are rendered verbatim |
 | `POST /api/registration/retry` | the only retry; user-driven |
 | `GET /api/agent/broker` | the agent listener: `{listen, dialDefault, running, pid?, address?, error?, refusals:[{remoteId, reason, peer, at}]}`. `listen` is `CODE_SYSTEM_AGENT_LISTEN` (or its default); `dialDefault` is `127.0.0.1:<port>`, the port the broker actually holds when it runs; `error` is why it does not (its `broker-error.json`, or no agent remote exists); `refusals` are agents refused for a remote id no agent card has (`unknown-remote`, `not-an-agent-remote`), the last few. Never a secret |
-| `GET /api/kinds` | `{kinds:[{kind,label,configFields,mirrorByDefault,channelCap}], mirrorDefaults:{root,exclude}}` — the card UI's form definition, per registered kind, plus the Advanced group's prefill from `src/mirror.mjs`'s `DEFAULT_MIRROR`. **`mirrorByDefault`** is always a boolean, read from the kind's `KIND_META` (`true` for docker, ssh and agent): whether a new remote's create form starts with the mirror box ticked. **`channelCap`** is `CHANNEL_CAP` (`{min, default, max}`, `src/launcher/channel.mjs`) for a kind with a channel pool (`KIND_META.channelPool`: docker, agent) and `null` otherwise; the cap field's bounds and placeholder come from it. A `configFields` entry may carry **`advanced: true`** (docker's `user`; ssh's `port`, `password`, `identityFile`): render it in the card's Advanced group instead of the connection block. A field may also carry **`credential: true`** (ssh's `identityFile`, additive on the descriptor): REST still serves it, but the MCP views withhold it. It is otherwise an ordinary config field — same validator, same store, same reset-on-change. `GET /api/health` keeps a **plain** kind-name list: a liveness probe has no use for descriptors or defaults |
+| `GET /api/kinds` | `{kinds:[{kind,label,configFields,mirrorByDefault,channelCap}], mirrorDefaults:{root,exclude}}` — the card UI's form definition, per registered kind, plus the Advanced group's prefill from `src/mirror.mjs`'s `DEFAULT_MIRROR`. **`mirrorByDefault`** is always a boolean, read from the kind's `KIND_META` (`true` for docker, ssh and agent): whether a new remote's create form starts with the mirror box ticked. **`channelCap`** is `CHANNEL_CAP` (`{min, default, max}`, `src/launcher/channel.mjs`) for a kind with a channel pool (`KIND_META.channelPool`) and `null` otherwise; the cap field's bounds and placeholder come from it. A `configFields` entry may carry **`advanced: true`** (docker's `user`; ssh's `port`, `password`, `identityFile`): render it in the card's Advanced group instead of the connection block. A field may also carry **`credential: true`** (ssh's `identityFile`, additive on the descriptor): REST still serves it, but the MCP views withhold it. It is otherwise an ordinary config field — same validator, same store, same reset-on-change. `GET /api/health` keeps a **plain** kind-name list: a liveness probe has no use for descriptors or defaults |
 | `GET /api/remotes` | every stored remote, each with a live `reachability`, a `baseline` and its `mirror`; A `baseline` from a probe that answered the host question carries `windowsHost` (boolean; absent means not determined). A remote with `windowsHost: true` and a mirror rooted at `/` carries **`mirrorWithheld: true`** (absent otherwise, derived, never stored) on every response that returns a remote; a record `readRemote` refuses appears as `{remoteId, broken:{reason,message}}` under its **filename stem**, rather than being hidden; `reason` is one of `unreadable`, `malformed`, `too-deep` (nested past `MAX_RECORD_DEPTH` in `src/store.mjs`), `schema` or `id-mismatch` (the record's `remoteId` is not its filename). A record whose `kind` names no registered kind — including a name inherited from `Object.prototype` such as `constructor` or `__proto__`, which the lookup never falls through to — is listed with `reachability: {connected: false, detail: "unknown kind '<kind>'", fingerprint: null}`, never a 500. Its `kinds` field is the **descriptor array**, the same shape `GET /api/kinds` serves, and it carries the same `mirrorDefaults` |
-| `POST /api/remotes` | create — validates the `remoteId` charset, delegates `config` to the kind, and validates `mirror` with `src/mirror.mjs` (**400**, message quoting the offending value and an exclude entry's index). An **absent** `mirror` stores `DEFAULT_MIRROR` for a kind with `mirrorByDefault` (docker, ssh, agent) and `null` otherwise; an explicit `mirror: null` stores `null`. The default applies at creation only: a `PATCH` that omits `mirror` keeps the stored value, and no stored record is re-defaulted. Optional **`maxChannels`**, the remote's channel cap: absent or `null` stores no key (the default applies); otherwise a whole number inside `CHANNEL_CAP`, else **400** quoting the value (`validateMaxChannels`; a numeric string is refused). A non-null value on a kind with no channel pool (ssh) is **400** `kind '<k>' has no channel pool, so maxChannels does not apply`. Checked before any write. Created **`enabled: false`**. 400 / 409 |
+| `POST /api/remotes` | create — validates the `remoteId` charset, delegates `config` to the kind, and validates `mirror` with `src/mirror.mjs` (**400**, message quoting the offending value and an exclude entry's index). An **absent** `mirror` stores `DEFAULT_MIRROR` for a kind with `mirrorByDefault` (docker, ssh, agent) and `null` otherwise; an explicit `mirror: null` stores `null`. The default applies at creation only: a `PATCH` that omits `mirror` keeps the stored value, and no stored record is re-defaulted. Optional **`maxChannels`**, the remote's channel cap: absent or `null` stores no key (the default applies); otherwise a whole number inside `CHANNEL_CAP`, else **400** quoting the value (`validateMaxChannels`; a numeric string is refused). A non-null value on a kind with no channel pool is **400** `kind '<k>' has no channel pool, so maxChannels does not apply`. Checked before any write. Created **`enabled: false`**. 400 / 409 |
 | `PATCH /api/remotes/:id` | edit everything **except** `remoteId`; a changed `config` resets `baseline` to `unknown` **and `enabled` to `false`**; a label-only edit preserves both. **A `mirror` change resets neither** — it names the same target — and an omitted `mirror` preserves the stored one. An invalid `mirror` is a 400 and writes nothing. **`maxChannels`**: absent keeps the stored value, `null` removes the key, a value is checked as on POST (400, writes nothing); it **resets neither the gate nor the baseline**. A `config` on a record whose stored kind no transport answers to is **409** `{error: "unknown kind '<k>'"}` and writes nothing. The Advanced group is **not** uniformly reset-free: an Advanced-rendered *config* field (docker `user`) is a config change and resets both |
 | `POST /api/remotes/:id/connect` | 200 `{remote}` — the kind's `connect` **first**, then the gate. 404 absent / 409 unreadable / **409** `{error: "unknown kind '<k>'"}` for a stored kind no transport answers to (gate left off) / **502** `{error, remote}` on a transport refusal |
 | `POST /api/remotes/:id/disconnect` | 200 `{remote, warning?}` — the gate **first**, then the kind's `disconnect`. 404 / 409 as above. An unknown stored kind still switches the gate off, with `warning: "unknown kind '<k>'"` |

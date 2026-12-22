@@ -30,6 +30,7 @@ import { makeRunner } from '../src/launcher/run.mjs';
 import { SCHEMA } from '../src/store.mjs';
 import { readDirsArgv } from './ccReadDirs.mjs';
 import { assertCutWritesLeaveTarget } from './cutRows.mjs';
+import { DERIVE, LSTAT, bareShellCount, blockingFifo } from './liveChannel.mjs';
 import { cutOutputTransport, cutTransport } from './cutTransport.mjs';
 import { Launcher, tempStore, writeRecord } from './helpers.mjs';
 import { assertUnfinishedReadsRefused } from './readRows.mjs';
@@ -789,27 +790,9 @@ live('a container stopped out of band reads as not running, and the provider nev
 
 // ── L13: the held-open channel, against a real container (card 2026-0021) ──
 
-// cc's derivation envelope on the wire, and two of its rows.
-const DERIVE = (id, argv) => ({ type: 'exec', id, remoteId: 'alpha', cwd: '/', stdin: 'ignore', argv });
-const LSTAT = (id, p) => DERIVE(id, ['env', 'LC_ALL=C', 'find', p, '-maxdepth', '0', '-printf', '%y\\t%m\\t%s\\t%T@\\t%l\\n']);
-
 // The channel's own invocation, as the counting shim records it: the only
 // `docker exec` this provider ever makes with `-i -w /` and no per-op token.
 const isChannelCall = (c) => /^exec -i -w \/ /.test(c) && c.endsWith('/bin/sh');
-
-/** Every BARE `/bin/sh` in the container — i.e. every held-open channel. */
-async function bareShellCount(cli, container) {
-  const res = await inContainer(cli, container, [
-    'n=0',
-    'for d in /proc/[0-9]*; do',
-    '  c=$(tr \'\\0\' \'|\' < "$d/cmdline" 2>/dev/null)',
-    '  [ "$c" = "/bin/sh|" ] && n=$((n+1))',
-    'done',
-    'printf %s "$n"',
-  ].join('\n'));
-  if (res.code !== 0) throw new Error(`bareShellCount failed: ${res.stderr || res.stdout}`);
-  return Number(res.stdout.trim());
-}
 
 /**
  * Drive admitted derivations until the channel is OPEN and idle, and answer how
@@ -827,15 +810,6 @@ async function warmChannel(l, shim) {
     if (calls.some(isChannelCall) && i > 0) return calls.length;
   }
   throw new Error(`the channel never opened: ${JSON.stringify(await shim.calls())}`);
-}
-
-/** A named FIFO in the container, and a `readFile` that blocks for ever on it. */
-async function blockingFifo(t, cli, box, marker) {
-  const p = `/tmp/ccfifo-${marker}`;
-  const res = await inContainer(cli, box, `mkfifo ${p}`);
-  assert.equal(res.code, 0, `mkfifo failed: ${res.stderr}`);
-  t.after(() => inContainer(cli, box, `rm -f ${p}`));
-  return p;
 }
 
 // PINS TOKEN GRANULARITY on a SHARED channel: the token rides as the far-side

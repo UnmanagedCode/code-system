@@ -65,6 +65,9 @@ export const KIND_META = {
   // A mirror of the whole host is the useful default, as for a container. Applied AT
   // REGISTRATION ONLY (`mirrorsByDefault`).
   mirrorByDefault: true,
+  // THIS KIND OFFERS `channelPlan`, so its card carries a channel cap
+  // (`hasChannelPool`). tests/kindmeta.test.mjs pins the flag to the method.
+  channelPool: true,
   configFields: [
     {
       name: 'host',
@@ -204,6 +207,16 @@ const CHDIR_EXIT = 125;
 const CHDIR_REFUSED = 'code-system: cannot change directory to ';
 // `env`'s own exit for a command it could not exec (a missing binary).
 const ENV_EXEC_EXIT = 127;
+
+// THE HELD SHELL. The one shell every op already needs: `dash` is no faster and
+// the tooling baseline does not guarantee it.
+const CHANNEL_SHELL = '/bin/sh';
+
+// THE LARGEST PAYLOAD A CHANNEL CARRIES. The channel's watchdog counts the bytes
+// this side has handed over, and an ssh client takes about 2 MiB before the far
+// side reads them: the rest of a large upload then looks silent and a healthy
+// write is killed. This much stays inside the watchdog down to about 26 kB/s.
+const CHANNEL_MAX_PAYLOAD_BYTES = 256 * 1024;
 
 // The positional parameters are `<dir> [-i] -- <assignments…> <command…>`.
 // - `-P`: physical resolution, as chdir(2) does through `symlink/..`.
@@ -450,10 +463,12 @@ function destFor(config) {
  * `connect` is the one caller that must not collapse it at all, and it is the
  * only one that reads `signal`.
  *
+ * `abort` kills it as the timeout does: its caller is going away.
+ *
  * @returns {Promise<{code:number|null, signal:string|null, stdout:string,
  *   stderr:string, error:Error|null}>}
  */
-function runSsh(cli, args, { timeoutMs, env }) {
+function runSsh(cli, args, { timeoutMs, env, abort }) {
   return new Promise((resolve) => {
     let child;
     try {
@@ -466,7 +481,7 @@ function runSsh(cli, args, { timeoutMs, env }) {
     let settled = false;
     // The bound settles the call itself: `close` may not fire until the remote
     // command ends, because a master holds a copy of this client's stderr.
-    const timer = setTimeout(() => {
+    const kill = () => {
       if (child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } }
       done({
         code: 1,
@@ -475,12 +490,15 @@ function runSsh(cli, args, { timeoutMs, env }) {
         stderr: Buffer.concat(err).toString('utf8'),
         error: null,
       });
-    }, timeoutMs);
+    };
+    const timer = setTimeout(kill, timeoutMs);
     timer.unref?.();
+    abort?.addEventListener('abort', kill, { once: true });
     const done = (v) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      abort?.removeEventListener('abort', kill);
       resolve(v);
     };
     child.stdout?.on('data', b => out.push(b));
@@ -505,10 +523,10 @@ function runSsh(cli, args, { timeoutMs, env }) {
  * Returns the RAW result: each caller owns its own interpretation of a non-zero
  * exit (`reachability` words it for a card, `connect` reads it as "no master").
  */
-function checkMaster(cli, controlPath, config, env) {
+function checkMaster(cli, controlPath, config, env, { timeoutMs = CHECK_TIMEOUT_MS, abort } = {}) {
   const auth = sshAuth(config, env);
   return runSsh(cli, [...sshBaseArgs(controlPath, { master: 'no', config }), ...auth.args, '-O', 'check', '--', destFor(config)],
-    { timeoutMs: CHECK_TIMEOUT_MS, env: auth.env });
+    { timeoutMs, env: auth.env, abort });
 }
 
 /**
@@ -662,6 +680,14 @@ function sshOwnLine(stderr, pattern) {
   }
   return null;
 }
+// A LOGIN REFUSED, on any line of a failed channel open's stderr: a server's own
+// banner may come first there, and no command of a caller's has run, so no
+// nested ssh can be speaking. The second is measured against OpenSSH_10.0p2 with
+// `MaxAuthTries` exceeded, which `classifyFailure` does not name.
+const LOGIN_REFUSED = [
+  /^(\S+: )?Permission denied \([a-z,-]+\)/m,
+  /^Received disconnect from .*: Too many authentication failures/m,
+];
 // `env` failing to exec the command opens stderr with this (GNU `env: 'x': No
 // such file or directory`, BusyBox `env: can't execute 'x': …`).
 const ENV_PREFIX = 'env: ';
@@ -680,7 +706,7 @@ function authAdvice(config) {
   return `Fix it in the operator's own ~/.ssh/config or ssh agent (${SSH_ENV} sets the whole ssh invocation)`;
 }
 
-export function createSshTransport({ cli, env = process.env } = {}) {
+export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = {}) {
   // No I/O here, deliberately: the factory runs on the handshake path and, in
   // the backend, once per remote per card render (src/api.mjs).
   const argv0 = cli ?? sshCliArgv();
@@ -856,6 +882,60 @@ export function createSshTransport({ cli, env = process.env } = {}) {
       // spawn's stdio[0], so 'ignore' already gives ssh a closed stdin (it
       // cannot eat the launcher's frame stream) and 'pipe' is how writeFile's
       // base64 payload arrives and how EOF propagates. No `-n` and no `-i`.
+    },
+
+    // PURE, like `spawnPlan`. THE HELD SHELL OF src/launcher/channel.mjs, on a
+    // CONNECTION OF ITS OWN and never a session on the shared master:
+    // `MaxSessions` counts sessions per connection, so a channel can take none
+    // from an exec or terminal, and it works with no live master. An op sees the
+    // environment the per-op path gives it, at `/`. No `CC_EXEC_TOKEN` here: it
+    // rides on each op.
+    channelPlan(config, { remoteId = null } = {}) {
+      const auth = sshAuth(config, env);
+      const remote = remoteCommand([
+        CHDIR_SHELL, '-c', CHDIR_SCRIPT, 'sh', '/', '--',
+        ...(remoteId !== null ? [`CC_REMOTE=${remoteId}`] : []),
+        CHANNEL_SHELL,
+      ]);
+      const dial = [
+        ...argv0.slice(1),
+        ...sshBaseArgs('none', { master: 'no', config }),
+        ...auth.args,
+        '--', destFor(config),
+      ];
+      return {
+        file: argv0[0],
+        args: [...dial, remote],
+        env: auth.env,
+        // WHAT A REFUSAL IS OF: how this account is dialled and with what
+        // credential, whichever card asks. No remote id, and no password in
+        // clear.
+        login: createHash('sha256')
+          .update(JSON.stringify([argv0[0], dial, config?.password ?? null])).digest('hex'),
+        maxPayloadBytes: CHANNEL_MAX_PAYLOAD_BYTES,
+        // A lost network or a suspended host leaves an idle connection looking
+        // healthy.
+        probeIdle: true,
+        // Each open is a login: one at a time.
+        serialOpen: true,
+        // WHAT A FAILED OPEN MEANS. Exit 255 is ssh failing to connect, whatever
+        // it says. `hold`: the login was refused, so it is not tried again for a
+        // while. `final`: there is no master to carry a call of this remote's
+        // own, which would fail the same way, so the ops waiting are answered
+        // with this failure. A check that does not answer is not "no master".
+        // Null: any other exit.
+        openFailed: async ({ code, stderr, signal }) => {
+          if (code !== 255) return null;
+          const hold = LOGIN_REFUSED.some(p => p.test(stderr));
+          let final = false;
+          try {
+            const check = await checkMaster(argv0, controlPathFor(config), config, env,
+              { timeoutMs: checkTimeoutMs, abort: signal });
+            final = !check.error && !check.signal && check.code !== 0;
+          } catch { /* no control path: the per-op path says why */ }
+          return { hold, final };
+        },
+      };
     },
 
     // A TERMINAL (systems-protocol.md §5, "pty exec"). `child`, because a far

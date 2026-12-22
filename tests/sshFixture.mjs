@@ -138,6 +138,8 @@ export async function withSshTarget(t, gate, {
   ports,
   // sshd's `PermitTTY` (default: sshd's own, yes).
   permitTty,
+  // sshd's `MaxSessions`, per connection (default: sshd's own, 10).
+  maxSessions,
 } = {}) {
   // THE ALIAS IS UNIQUE PER TARGET BY DEFAULT, and that is not cosmetic:
   // `controlPathFor` keys on (user, host), so two targets sharing an alias
@@ -158,7 +160,8 @@ export async function withSshTarget(t, gate, {
     // Lets sshd accept passwords (the image's entrypoint writes the drop-in).
     ...(allowPassword ? ['-e', 'ALLOW_PASSWORD=1'] : []),
     ...(ports ? ['-e', `SSHD_PORTS=${ports.join(' ')}`] : []),
-    ...(permitTty ? ['-e', `SSHD_PERMIT_TTY=${permitTty}`] : []), imageTag]);
+    ...(permitTty ? ['-e', `SSHD_PERMIT_TTY=${permitTty}`] : []),
+    ...(maxSessions ? ['-e', `SSHD_MAX_SESSIONS=${maxSessions}`] : []), imageTag]);
   const config = { host: alias, user: 'root', ...(ports ? { port: ports[0] } : {}) };
 
   // Registered BEFORE the started-ok check, so a container that came up and
