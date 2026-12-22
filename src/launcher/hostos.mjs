@@ -1,11 +1,7 @@
 // WHAT A TARGET IS, as far as reaching it goes: the one script that asks for its OS,
-// the parsers that read the answer, and the words for a login shell that cannot be
-// used. Shared by the backend's baseline probe (src/baseline.mjs), the launcher's
-// live check (session.mjs) and the ssh kind, so none can disagree about a host.
-//
-// TWO QUESTIONS, answered from one line. `windowsHostFrom`: is it Git Bash on
-// Windows, where listing `/` does not show the drives? `loginShellFrom`: may a
-// command string be sent as to any Linux host, or must it be safe for cmd.exe?
+// the parser that reads the answer, and the words for a login shell that cannot be
+// used. Shared by the backend's baseline probe (src/baseline.mjs) and the ssh kind,
+// so the two cannot disagree about a host.
 
 export const HOST_LINE = `printf 'HOST\\t%s\\n' "$(uname -sr 2>/dev/null)"`;
 
@@ -22,22 +18,12 @@ function hostValue(stdout) {
 }
 
 /**
- * @param {Buffer|string} stdout  output carrying `HOST_LINE`'s line
- * @returns {boolean|undefined} undefined when there is no HOST line: nothing was
- *   determined. A host with no `uname` answers an empty value, which reads as not
- *   Windows.
- */
-export function windowsHostFrom(stdout) {
-  const value = hostValue(stdout);
-  return value === undefined ? undefined : /^(MINGW|MSYS)/.test(value);
-}
-
-/**
  * Which kind of login shell a POSIX shell's answer came through.
  * `posix` LIFTS EVERY PROTECTION against cmd.exe, so it is said only of a machine
  * that is not Windows. Cygwin and WSL (a Linux whose release names Microsoft) are
  * Windows machines: their sshd may answer with cmd.exe tomorrow. An empty answer
- * says nothing.
+ * says nothing, and neither does output with no HOST line.
+ * @param {Buffer|string} stdout  output carrying `HOST_LINE`'s line
  * @returns {'posix'|'git-bash'|undefined}
  */
 export function loginShellFrom(stdout) {

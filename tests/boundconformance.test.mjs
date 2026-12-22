@@ -217,7 +217,7 @@ const DRIFT_LINE = `code-system launcher: ${ADMISSION_DRIFT_WARNING} — the tab
 const STATS = {
   carried: 0, admitted: 0, channels: 0, released: 0, waited: 0, expired: 0, withdrawn: 0, openFailed: 0,
   idleClosed: 0, live: 0, peak: 0, queued: 0, buckets: 0, waitP50Ms: 0, waitP95Ms: 0, waitMaxMs: 0,
-  opP50Ms: 0, opP95Ms: 0,
+  opP50Ms: 0, opP95Ms: 0, fellBack: 0,
 };
 const censusLine = (c, a, k, phase = 'final', more = {}) =>
   composeCensus({ ...STATS, carried: c, admitted: a, channels: k, ...more }, phase);
@@ -251,26 +251,26 @@ test('the census sums every session, including identical ones', () => {
 
 // PINS that only a FINAL line is a session: the periodic `interim` lines are the
 // same launcher reporting again, so summing them would multiply every figure.
-// The tail's `released` and `expired` are summed beside the head, and an
+// The tail's `released`, `expired` and `fell_back` are summed beside the head, and an
 // Infinity percentile (`inf`) still parses.
 test('interim census lines are parsed but not summed, and the tail is read', () => {
   const d = readLauncherDiagnostics([
     censusLine(1, 2, 1, 'interim', { released: 1 }),
-    censusLine(3, 4, 1, 'final', { released: 1, expired: 2, opP95Ms: Infinity }),
-    censusLine(2, 2, 1, 'final', { released: 0, expired: 1 }),
+    censusLine(3, 4, 1, 'final', { released: 1, expired: 2, fellBack: 3, opP95Ms: Infinity }),
+    censusLine(2, 2, 1, 'final', { released: 0, expired: 1, fellBack: 1 }),
   ].join('\n'));
   assert.deepEqual(d.problems, []);
   assert.deepEqual(d.other, [], 'an interim line is neither a session nor an other line');
   assert.deepEqual(
-    { sessions: d.sessions, carried: d.carried, admitted: d.admitted, released: d.released, expired: d.expired },
-    { sessions: 2, carried: 5, admitted: 6, released: 1, expired: 3 });
+    { sessions: d.sessions, carried: d.carried, admitted: d.admitted, released: d.released, expired: d.expired, fellBack: d.fellBack },
+    { sessions: 2, carried: 5, admitted: 6, released: 1, expired: 3, fellBack: 4 });
 });
 
 // PINS that a tail field the reader SUMS cannot silently vanish: a final line
-// without `released=` or `expired=` would otherwise read as zero, exactly like a
-// run that released and expired nothing.
+// without one of them would otherwise read as zero, exactly like a run that
+// released, expired and fell back on nothing.
 test('a final census line missing a summed tail field is a problem', () => {
-  for (const key of ['released', 'expired']) {
+  for (const key of ['released', 'expired', 'fell_back']) {
     const line = censusLine(3, 4, 1).replace(new RegExp(` ${key}=\\d+`), '');
     assert.equal(line.includes(`${key}=`), false, 'the fixture really dropped the field');
     const d = readLauncherDiagnostics(line);

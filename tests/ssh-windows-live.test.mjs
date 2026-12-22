@@ -27,10 +27,12 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { probeBaseline } from '../src/baseline.mjs';
-import { shellQuote } from '../src/launcher/fileops.mjs';
+import { shortRead, shortWrite } from '../src/launcher/fileforms.mjs';
+import { readFileOp, shellQuote, writeFileOp } from '../src/launcher/fileops.mjs';
 import { ChannelPool } from '../src/launcher/channel.mjs';
 import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
+import { readDirsArgv } from './ccReadDirs.mjs';
 import { settle, tempDir } from './dockerFixture.mjs';
 import { HOSTILE, batches, randomWords, tracingWords } from './hostileWords.mjs';
 import { Launcher, record, tempStore, writeRecord } from './helpers.mjs';
@@ -174,13 +176,80 @@ for (const channel of ['1', '0']) {
           });
           assert.equal(res?.stdout.toString(), remoteId);
         }
+        // Both forms of a write and of a read, side by side.
+        const run = makeRunner(rig.tr, CONFIG, 'known', { channels: pool, loginShell: rig.baseline.loginShell });
+        const data = Buffer.from(Array.from({ length: 1_000 }, (_, i) => i % 256));
+        const onFellBack = () => assert.fail('a short form fell back');
+        for (const [name, short] of [['short', shortWrite], ['today', null]]) {
+          await writeFileOp(run, { path: `${repo}/it's ${name}`, data, mode: 0o755, atomic: true, short, onFellBack });
+        }
+        const about = (name) => seen(`cd ${q} && stat -c %a "it's ${name}" && sha256sum < "it's ${name}"`);
+        assert.equal(await about('short'), await about('today'));
+        assert.equal(await seen(`cd ${q} && ls -A | grep -c '\\.tmp$'; :`), '0\n', 'no temp file stays');
+        for (const name of ['short', 'b in.dat']) {
+          const file = `${repo}/${name === 'short' ? "it's short" : name}`;
+          const [a, b] = [await readFileOp(run, { path: file, short: shortRead, onFellBack }), await readFileOp(run, { path: file })];
+          assert.deepEqual(a, b, name);
+        }
       } finally { pool.close(); }
     }
     l.closeStdin();
     await l.exited;
-    if (channel === '1') assert.match(l.stderr, /channel carried 5 of 5 admitted ops/);
+    if (channel === '1') assert.match(l.stderr, /channel carried 5 of 5 admitted ops.* fell_back=0/);
     else assert.doesNotMatch(l.stderr, /channel carried/);
     assert.doesNotMatch(l.stderr, /reap failed/);
+  });
+}
+
+// The names `/` must list: every top-level folder something is mounted on.
+const MOUNTED = `while read -r _ m _; do case $m in /|/*/*) ;; *) printf '%s\\n' "\${m#/}" ;; esac; done < /proc/mounts`;
+
+for (const channel of ['1', '0']) {
+  test(`/ is advertised, and both listings of it name every drive (channel ${channel === '1' ? 'on' : 'off'})`, { skip: SKIP || (EXPECT === 'none' && NOT('cmd')), timeout: 60_000 }, async (t) => {
+    const rig = await probed(t);
+    const mirror = { root: '/', exclude: ['/proc'] };
+    await writeRecord(rig.store.dir, record('known', { kind: 'ssh', config: CONFIG, baseline: rig.baseline, mirror }));
+    const l = launch(t, rig, channel);
+    await l.hello();
+    l.send({ type: 'describeRemote', id: 'd', remoteId: 'known' });
+    assert.deepEqual(await l.waitFor(f => f.id === 'd'), { type: 'remoteDescriptor', id: 'd', mirrorRoot: '/', exclude: ['/proc'] });
+
+    const out = async (id, argv, from = l) => {
+      from.send({ type: 'exec', id, remoteId: 'known', cwd: '/', argv, stdin: 'ignore' });
+      const end = await from.waitFor(f => f.id === id && ['exit', 'error'].includes(f.type), { timeoutMs: 20_000 });
+      const of = (type) => Buffer.concat(from.frames.filter(f => f.id === id && f.type === type).map(f => Buffer.from(f.dataB64, 'base64'))).toString();
+      assert.deepEqual([end.type, end.code, of('stderr')], ['exit', 0, ''], JSON.stringify(end));
+      return of('stdout');
+    };
+    const mounted = (await out('m', ['/bin/sh', '-c', MOUNTED])).split('\n').filter(Boolean);
+    assert.ok(mounted.includes('c'), JSON.stringify(mounted));
+
+    const readDir = ['env', 'LC_ALL=C', 'find', '/./.', '-mindepth', '1', '-maxdepth', '1', '-printf', '%y\\t%m\\t%s\\t%T@\\t%l\\t%f\\n'];
+    const one = (await out('one', readDir))
+      .split('\n').filter(Boolean).map(line => line.split('\t')).map(f => [f[0], f.at(-1)]);
+    // `#r`, the folder itself, `#s0` and its text, then three records an entry.
+    const records = (await out('many', readDirsArgv('L/.'))).split('\0');
+    const end = records.indexOf('#l0');
+    assert.ok(end > 6, JSON.stringify(records));
+    if (channel === '1') {
+      // Today's commands, which a launcher with no channel is left with. Without size
+      // and time, which are another moment's.
+      const today = launch(t, rig, '0');
+      await today.hello();
+      const kept = (text) => text.split('\n').map(line => line.split('\t')).map(f => [f[0], f[1], ...f.slice(4)].join('\t')).sort();
+      assert.deepEqual(kept(await out('one-more', readDir)), kept(await out('one', readDir, today)));
+      const keptRecords = (all) => all.map(r => (/^[a-z]\t/.test(r) ? r.split('\t').slice(0, 2).join('\t') : r)).sort();
+      assert.deepEqual(keptRecords(records), keptRecords((await out('many', readDirsArgv('L/.'), today)).split('\0')));
+    }
+    const many = [];
+    for (let i = 6; i < end; i += 3) many.push([records[i][0], records[i + 2]]);
+    assert.deepEqual(many.sort(), one.sort(), 'the two commands agree');
+    const names = many.map(([, name]) => name);
+    assert.equal(new Set(names).size, names.length, 'no name twice');
+    for (const name of mounted) assert.ok(many.some(([kind, n]) => kind === 'd' && n === name), `${name} in ${names}`);
+    l.closeStdin();
+    await l.exited;
+    if (channel === '1') assert.match(l.stderr, /channel carried .* fell_back=0/);
   });
 }
 

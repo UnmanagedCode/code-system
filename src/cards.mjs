@@ -13,19 +13,15 @@
 
 import { refreshBaseline } from './baseline.mjs';
 import { createTransport, redactConfig, unknownKindMessage } from './launcher/kinds/index.mjs';
-import { rootHidesDrives } from './mirror.mjs';
 import { listRemotes, writeRemote } from './store.mjs';
 
 /**
  * A record as an API response carries it: its config redacted and the names of
  * the stored secrets alongside. Internal writes keep the full record.
- * `mirrorWithheld` is derived, never stored: the launcher advertises nothing for
- * this remote although its record holds a mirror.
  */
 export function publicRecord(record) {
   const { config, storedSecrets } = redactConfig(record.kind, record.config);
-  const withheld = record.baseline?.windowsHost === true && rootHidesDrives(record.mirror);
-  return { ...record, config, storedSecrets, ...(withheld ? { mirrorWithheld: true } : {}) };
+  return { ...record, config, storedSecrets };
 }
 
 /**

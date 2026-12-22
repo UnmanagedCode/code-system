@@ -92,22 +92,7 @@ fed by `StoreRemoteSource.mirrorFor` (`src/launcher/remotes.mjs`), which reads
 |---|---|
 | enabled, `record.mirror` set | `{"type":"remoteDescriptor","id":…,"mirrorRoot":<mirror.root>,"exclude":[…]}` — the stored entries, in the stored order |
 | enabled, `record.mirror` null | `{"type":"remoteDescriptor","id":…}` — **neither field**, §2.1's valid "I advertise nothing"; cc takes the `NO_ADVERTISEMENT` → `noMirror(systemPath)` path, identical geometry to before this existed |
-| a valid mirror rooted at `/`, host is Windows: a stored `baseline.windowsHost: true` (**every kind**), or the live check's answer (ssh only) | `{"type":"remoteDescriptor","id":…}` — **neither field**; the stored record is not rewritten |
-| ssh, a valid mirror rooted at `/`, no `baseline.windowsHost` and the live check could not run or answered no `HOST` line | id-addressed `error` with the thrown code, else `EUNKNOWN` (never `EUNSUPPORTED`): `remote '<id>': could not check whether this host runs Windows, which decides whether mirror root '/' can be advertised: <reason>. …`. cc memoises no error, so the next ask checks again |
 | switched **off**, or unknown id | id-addressed `ENOREMOTE` — `lookup` runs before the frame's own handler, for all four request frames |
-
-**The host check** (`src/launcher/hostos.mjs`: `HOST_LINE`, `windowsHostFrom`;
-Windows means a `uname -sr` answer matching `^(MINGW|MSYS)`) runs only for a kind
-with `Transport.mayBeWindows`, a mirror that passes `rootHidesDrives`
-(`src/mirror.mjs`) and no stored `baseline.windowsHost`: one round trip per
-connection generation once answered (a failed check is not memoised, so each
-later ask checks again), run detached so no other frame waits on it, and ended by
-`close` like a file operation. Like one, it rides the held-open channel. An
-unreachable host costs it one ssh `ConnectTimeout`, plus `CHANNEL_PROBE_MS`
-when an idle channel has first to be found dead. If the control check after the
-failed open does not answer either, it costs `CHECK_TIMEOUT_MS`
-(`kinds/ssh.mjs`) more and a second `ConnectTimeout`, the check's own op then
-dialling for itself.
 
 **Cost of the always-`true` capability:** one extra request/response pair per
 target per connection generation for a remote that advertises nothing. Nothing
@@ -122,8 +107,7 @@ entries, are ordinary config and take effect on the next operation).
 (`validateMirror`, bounded by `MIRROR_EXCLUDE_MAX` / `MIRROR_PATH_MAX` from
 `src/launcher/protocol.mjs`) refuses a bad advertisement with a **400** on
 `POST`/`PATCH`, where the operator can see it. The launcher passes what is stored
-through unvalidated (apart from the Windows row above, which applies only to a
-mirror that validates), exactly as it does `config`, so cc's
+through unvalidated, exactly as it does `config`, so cc's
 `MIRROR_ADVERTISEMENT_INVALID` (502) is reachable only by hand-editing a store
 file.
 
@@ -560,6 +544,17 @@ With no stdin payload there is no `CCRDY` clause, and the inner group is
 matching the spawn path's `stdin: 'ignore'`, and keeping the channel's own
 command stream out of reach of the op.
 
+**An admitted `exec` frame is sent without that `sh`, and without cc's `env`**: behind
+`env LC_ALL=C` its argv is the program itself, so the shell starts it with both
+variables as its prefix, `CC_EXEC_TOKEN=<tok> LC_ALL=C '<word>' … < /dev/null 2>&3 3>&-`.
+The scripts of `readFile` and `writeFile`, and the liveness probe `true`, which is a
+builtin, keep the `/bin/sh -c` form. cc can tell the difference in two cases:
+
+| Case | On a channel | On its own exec |
+|---|---|---|
+| the target lacks the program | exit 127 with the shell's `<program>: not found` (or `command not found`), which cc reads as `EUNKNOWN` | exit 127, `env: … No such file or directory`: `ENOENT` |
+| one word is longer than the target's limit for an argument, or for a path | the tool's own `File name too long` as long as the word fits an argument | the same words, or exit 126 with `Argument list too long`, because quoting makes the script one longer argument |
+
 | Element | Rule |
 |---|---|
 | `<nonce>` | **per call**, from `fileops.mjs`'s `makeNonce`. Never a fixed string: a command that echoed one could otherwise settle its own call early |
@@ -584,7 +579,7 @@ parsed as script text while `head` gets nothing
 stdin, where the shell reads it as script text. So **a channel whose payload op
 exits non-zero is retired** rather than returned to the pool. A successful
 payload op provably drained, so exit 0 is the whole condition; no byte threshold
-is involved. A payload that arrives short is caught by the write script's own
+is involved. (A short write has no payload: the line it reads is always read.) A payload that arrives short is caught by the write script's own
 size check ("`readFile` / `writeFile`" below).
 
 **A channel whose op exits 128 or more is retired too**, whatever the op: it, or
@@ -611,7 +606,7 @@ derivation; only the marked operands are free):
 |---|---|---|
 | `stat` | `env LC_ALL=C stat -L -c '%f %s %.3Y' -- <p>` | `<p>` |
 | `lstat` | `env LC_ALL=C find <p> -maxdepth 0 -printf '%y\t%m\t%s\t%T@\t%l\n'` | `<p>` |
-| `readDir` | `env LC_ALL=C find <p>/. -mindepth 1 -maxdepth 1 -printf '%y\t%m\t%s\t%T@\t%l\t%f\n'` | `<p>/.` |
+| `readDir` | `env LC_ALL=C find <operand> -mindepth 1 -maxdepth 1 -printf '%y\t%m\t%s\t%T@\t%l\t%f\n'` | `<operand>`: `<p>/.`, and `/./.` for `/` |
 | `readlink` | `env LC_ALL=C readlink -v -- <p>` | `<p>` |
 | `realpath` | `env LC_ALL=C realpath -e -- <p>` | `<p>` |
 | `mkdir` | `env LC_ALL=C mkdir [-p] -- <p>` | `<p>` |
@@ -619,7 +614,7 @@ derivation; only the marked operands are free):
 | `unlink` | `env LC_ALL=C unlink -- <p>` | `<p>` |
 | `removeEntry` | `env LC_ALL=C rm -d -- <p>` | `<p>` |
 | `symlink` | `env LC_ALL=C ln -sfnT -- <target> <p>` | `<target>`, `<p>` |
-| `readDirs` | `env LC_ALL=C sh -c <READ_DIRS_SCRIPT> sh '%y\t%m\t%s\t%T@\0%l\0%f\0' 1000 <request>…` | one or more `<request>`: `L<abs path>` or `S<abs path>`. Over the operand-count or byte bound in `admission.mjs` the frame takes its own exec, with no drift line |
+| `readDirs` | `env LC_ALL=C sh -c <READ_DIRS_SCRIPT> sh '%y\t%m\t%s\t%T@\0%l\0%f\0' 1000 <request>…` | one or more `<request>`: `L<abs path>` or `S<abs path>`; the request to list `/` is `L/.`. Over the operand-count or byte bound in `admission.mjs` the frame takes its own exec, with no drift line |
 | liveness probe | `true` (no prefix, no operands) | — |
 | `removeTree` | `env LC_ALL=C rm -rf -- <p>` | **REFUSED — excluded by name** |
 
@@ -628,6 +623,74 @@ them), compared byte-for-byte, as is the `readDirs` script. `removeTree` is
 excluded because `rm -rf` recurses, so nothing in the frame bounds its runtime,
 and cc fences it with neither `maxBufferBytes` nor `timeoutMs`. `readDirs` output
 is fenced by cc (`maxBufferBytes`): past it cc sends `signal`.
+
+#### Short forms
+
+Some operations have a cheaper command, a **short form**, that a held channel is sent
+in place of the one described elsewhere in this document (**today's command**). It
+answers the same bytes, exit status and error text, or ends in today's command.
+
+| | |
+|---|---|
+| Where | a held channel only. The per-op exec (`CODE_SYSTEM_CHANNEL=0`, a released op, one over the channel's bounds) is always sent today's command |
+| Runs in | the operation's own process tree, which carries its `CC_EXEC_TOKEN`, so a reap ends it. The atomic write alone runs in the held shell, behind a commit step (below) |
+| **Fallback** | today's command stands behind the form in the same script. When the form cannot answer, it prints `CCOLD-<nonce>` and today's command runs; only what follows the mark is the answer. The nonce is per call, so no file content or name can forge it |
+| Second dispatch | an answer that cannot be read as the form's is discarded, and today's command runs as an op of its own |
+| Seen in | the census field `fell_back` (`docs/architecture.md` → "The channel census line") |
+
+| Operation | Form | Not offered | Falls back when |
+|---|---|---|---|
+| `readDirs` | one `find` for every requested path, translated on the host (`src/launcher/listingforms.mjs`) | a path other than `/` and `/.` that has an empty, `.` or `..` segment, a slash at its end or a newline | a folder cannot be read or searched; `find` fails for any reason; for a listing of `/` with drives, `/proc/mounts` cannot be read |
+| `readDir` of `/` on a host whose drives are added | one `find` over `/` and those drives | every other `readDir` | `find` fails for any reason; `/proc/mounts` cannot be read |
+| `readFile` of a whole file | one `tar` of that file, unpacked on the host (`src/launcher/fileforms.mjs`, `shortRead`) | a remote whose stored `baseline.loginShell` is not `git-bash` or `cmd`; a frame with a `length`, or an `offset` other than 0 | the path is not a readable regular file; `tar` is missing or fails for any reason, a file that changed while it was read and one whose archive is over `SHORT_READ_ARCHIVE_KIB` included |
+| `writeFile` with `atomic` | `printf` to the temp file by the held shell, then `chmod` and `mv` (`src/launcher/fileforms.mjs`, `shortWrite`) | a remote whose stored `baseline.loginShell` is not `git-bash` or `cmd`; `exclusive` and plain writes; a path as in the first row; a body over `SHORT_WRITE_MAX_BYTES` as the shell reads it | always by second dispatch: the parent is missing or not writable, the target is a folder, `printf`, `chmod` or `mv` fails, or the shell is not Git Bash (`NOT_GIT_BASH`; that remote is then not offered it again for the life of the launcher) |
+
+**The short read** answers only from an archive that is whole: a header whose checksum
+holds, all of the data, the zero block behind it and exit status 0. The mode is the
+archive's, with the type bits of a regular file. `tar` is not a requirement on any host.
+The bound is the archive's: the file padded to whole
+blocks, its header, the end blocks and a long name's own entry. So the largest file read
+this way is a little smaller than the bound. One that does not fit costs the bound
+extra, then goes as today. One that was killed is
+refused as today's read is, and is not dispatched again.
+
+**The commit step.** The held shell carries no token, so nothing can kill what it runs
+itself. A short write is therefore one command in which that shell
+
+1. checks the folder and the target, writes `<path>.<pid>.<seq>.tmp` and sets its mode;
+2. prints `CCRDY-<nonce>` and reads one line, whatever came of step 1;
+3. only when that line is `go`, runs `mv -f`; otherwise deletes the temp file;
+4. prints `CCDONE-<nonce>` when the `mv` succeeded.
+
+The provider answers the marker with `go`, or with `no` when cc has closed the
+operation; a lost channel is an end of input. So a write that was given up before its
+commit cannot land later, however long a step hung. `chmod`, `mv` and `rm` carry the
+token. The body is part of a command that the shell parses whole or not at all, so a
+cut connection cannot shorten it, and it needs no size check. A `chmod` or `mv` ended
+by a signal fails the write as today's command does, and is not dispatched again.
+
+What cc can see of a short listing: its stdout arrives after the command has ended,
+in pieces of `CHUNK_BYTES`, so a killed one forwards none and cc's `maxBufferBytes`
+is reached only then. A folder's attributes and its entries come from one `find`, so
+they are of one moment; an automount folder answers with the mounted folder's
+attributes.
+
+#### The listing of `/` on a Windows host
+
+Git Bash resolves `/c` but does not name it in a listing of `/`, and cc reads a
+listing as complete (systems-protocol.md §7). So on a host that may be Windows the
+provider completes cc's two listings of `/` (`completeRootListing`,
+`src/launcher/rootlisting.mjs`).
+
+| | |
+|---|---|
+| Hosts | a kind with `Transport.mayBeWindows` (ssh) whose stored `baseline.loginShell` is not `posix`, an absent one included. Every other remote is sent cc's exact command |
+| Commands | `readDir` with the operand `/./.`; `readDirs` with a request `L/.`, one over the channel's bounds included. Any other command is sent as it came |
+| What is sent | the shell function `FIND_FUNCTION` in front: `env LC_ALL=C sh -c '<function>⏎find "$@"' sh <cc's find arguments>`, or cc's `readDirs` script with the function before it. On a channel both have a short form in front (above), which adds the same mounts in its one `find` |
+| What is added | each top-level mount in the host's `/proc/mounts` that the listing lacks, once, in the format cc asked for. cc's count (`-printf .`) includes them |
+| Left out | a mount that cannot be stat'd, such as a drive that is not ready; a mount below another folder; a name `/proc/mounts` escapes |
+| Failure | a failing `find` keeps its exit code and stderr; an unreadable `/proc/mounts` fails the listing. Neither answers without the drives |
+| A command of cc's that lists `/` (an `/./.` or `L/.` word behind `env LC_ALL=C`) and matches no row of the table | `error` `EUNKNOWN`; nothing is run |
 
 `readFile` and `writeFile` ride the channel too, admitted by **provenance**: they
 reach it through `makeRunner`, whose only callers are `fileops.mjs` and the
@@ -748,8 +811,8 @@ on the stored `baseline.loginShell`, which the baseline probe records for ssh:
 | `cmd` | any | **the starter**; the string on stdin |
 | any but `posix` | over `LONG_COMMAND_MAX` bytes on stdin | nothing: `error` `EUNKNOWN` naming the size and the limit |
 
-Execs, file operations, held channels, the host check and the kill relay all go
-this way. A **terminal's** stdin is its keyboard, so its string is never sent on it:
+Execs, file operations, held channels and the kill relay all go this way. A
+**terminal's** stdin is its keyboard, so its string is never sent on it:
 with `cmd`, or when it is too long with the guard, the terminal is refused
 (`error` `EUNKNOWN`).
 
@@ -1159,7 +1222,8 @@ Each script runs under `/bin/sh -c` through the **argv** form, not the `shell`
 form: `bash -lc` is a *login* shell whose profile output would arrive before the
 script's own, and the reads parse the first line.
 
-**read** — one round trip:
+**read** — one round trip, which on a known Windows host has a short form in front
+("Short forms" above):
 
 1. exists? (`-e`, which follows symlinks, so a broken link is `ENOENT`) → dir?
    → readable?
@@ -1213,7 +1277,8 @@ of the file. The payload is then chunked at `CHUNK_BYTES` into `data` frames —
 both ends MUST chunk — followed by `end`.
 
 **write** — payload buffered from `data` frames, then one round trip on `end`,
-with the base64 riding on the command's **stdin** (never argv):
+with the base64 riding on the command's **stdin** (never argv). A small atomic write on
+a known Windows host has a short form ("Short forms" above):
 
 | Mode | Script |
 |---|---|
@@ -1354,6 +1419,10 @@ cannot.
   Adding a SIGTERM grace so a trap could clean up would weaken `close` from a
   hard kill to tidy a file, and a kind's `reap` SIGKILLs processes without
   removing files.
+- **A short write** ("Short forms" above) that is cancelled or loses its channel before
+  its commit leaves the target unchanged, and its temp file only if the held shell or
+  its `rm` is killed. A step stuck on a drive that does not answer keeps that one shell
+  on the host until the drive does.
 - **An abort landing after the far-side publish completed** reports the write as
   failed although the target was fully written. cc treats `close` as *abandon*,
   so no caller reads that answer.
@@ -1413,7 +1482,7 @@ only and re-derived at every start.
 | `POST /api/registration/retry` | the only retry; user-driven |
 | `GET /api/agent/broker` | the agent listener: `{listen, dialDefault, running, pid?, address?, error?, refusals:[{remoteId, reason, peer, at}]}`. `listen` is `CODE_SYSTEM_AGENT_LISTEN` (or its default); `dialDefault` is `127.0.0.1:<port>`, the port the broker actually holds when it runs; `error` is why it does not (its `broker-error.json`, or no agent remote exists); `refusals` are agents refused for a remote id no agent card has (`unknown-remote`, `not-an-agent-remote`), the last few. Never a secret |
 | `GET /api/kinds` | `{kinds:[{kind,label,configFields,mirrorByDefault,channelCap}], mirrorDefaults:{root,exclude}}` — the card UI's form definition, per registered kind, plus the Advanced group's prefill from `src/mirror.mjs`'s `DEFAULT_MIRROR`. **`mirrorByDefault`** is always a boolean, read from the kind's `KIND_META` (`true` for docker, ssh and agent): whether a new remote's create form starts with the mirror box ticked. **`channelCap`** is `CHANNEL_CAP` (`{min, default, max}`, `src/launcher/channel.mjs`) for a kind with a channel pool (`KIND_META.channelPool`) and `null` otherwise; the cap field's bounds and placeholder come from it. A `configFields` entry may carry **`advanced: true`** (docker's `user`; ssh's `port`, `password`, `identityFile`): render it in the card's Advanced group instead of the connection block. A field may also carry **`credential: true`** (ssh's `identityFile`, additive on the descriptor): REST still serves it, but the MCP views withhold it. It is otherwise an ordinary config field — same validator, same store, same reset-on-change. `GET /api/health` keeps a **plain** kind-name list: a liveness probe has no use for descriptors or defaults |
-| `GET /api/remotes` | every stored remote, each with a live `reachability`, a `baseline` and its `mirror`; A `baseline` from a probe that answered the host question carries `windowsHost` (boolean; absent means not determined). An ssh remote's also carries `loginShell` (`posix`, `git-bash` or `cmd`; absent means not determined), which decides how a command string is sent. A remote with `windowsHost: true` and a mirror rooted at `/` carries **`mirrorWithheld: true`** (absent otherwise, derived, never stored) on every response that returns a remote; a record `readRemote` refuses appears as `{remoteId, broken:{reason,message}}` under its **filename stem**, rather than being hidden; `reason` is one of `unreadable`, `malformed`, `too-deep` (nested past `MAX_RECORD_DEPTH` in `src/store.mjs`), `schema` or `id-mismatch` (the record's `remoteId` is not its filename). A record whose `kind` names no registered kind — including a name inherited from `Object.prototype` such as `constructor` or `__proto__`, which the lookup never falls through to — is listed with `reachability: {connected: false, detail: "unknown kind '<kind>'", fingerprint: null}`, never a 500. Its `kinds` field is the **descriptor array**, the same shape `GET /api/kinds` serves, and it carries the same `mirrorDefaults` |
+| `GET /api/remotes` | every stored remote, each with a live `reachability`, a `baseline` and its `mirror`. An ssh remote's `baseline` also carries `loginShell` (`posix`, `git-bash` or `cmd`; absent means not determined), which decides how a command string is sent. A record `readRemote` refuses appears as `{remoteId, broken:{reason,message}}` under its **filename stem**, rather than being hidden; `reason` is one of `unreadable`, `malformed`, `too-deep` (nested past `MAX_RECORD_DEPTH` in `src/store.mjs`), `schema` or `id-mismatch` (the record's `remoteId` is not its filename). A record whose `kind` names no registered kind — including a name inherited from `Object.prototype` such as `constructor` or `__proto__`, which the lookup never falls through to — is listed with `reachability: {connected: false, detail: "unknown kind '<kind>'", fingerprint: null}`, never a 500. Its `kinds` field is the **descriptor array**, the same shape `GET /api/kinds` serves, and it carries the same `mirrorDefaults` |
 | `POST /api/remotes` | create — validates the `remoteId` charset, delegates `config` to the kind, and validates `mirror` with `src/mirror.mjs` (**400**, message quoting the offending value and an exclude entry's index). An **absent** `mirror` stores `DEFAULT_MIRROR` for a kind with `mirrorByDefault` (docker, ssh, agent) and `null` otherwise; an explicit `mirror: null` stores `null`. The default applies at creation only: a `PATCH` that omits `mirror` keeps the stored value, and no stored record is re-defaulted. Optional **`maxChannels`**, the remote's channel cap: absent or `null` stores no key (the default applies); otherwise a whole number inside `CHANNEL_CAP`, else **400** quoting the value (`validateMaxChannels`; a numeric string is refused). A non-null value on a kind with no channel pool is **400** `kind '<k>' has no channel pool, so maxChannels does not apply`. Checked before any write. Created **`enabled: false`**. 400 / 409 |
 | `PATCH /api/remotes/:id` | edit everything **except** `remoteId`; a changed `config` resets `baseline` to `unknown` **and `enabled` to `false`**; a label-only edit preserves both. **A `mirror` change resets neither** — it names the same target — and an omitted `mirror` preserves the stored one. An invalid `mirror` is a 400 and writes nothing. **`maxChannels`**: absent keeps the stored value, `null` removes the key, a value is checked as on POST (400, writes nothing); it **resets neither the gate nor the baseline**. A `config` on a record whose stored kind no transport answers to is **409** `{error: "unknown kind '<k>'"}` and writes nothing. The Advanced group is **not** uniformly reset-free: an Advanced-rendered *config* field (docker `user`) is a config change and resets both |
 | `POST /api/remotes/:id/connect` | 200 `{remote}` — the kind's `connect` **first**, then the gate. 404 absent / 409 unreadable / **409** `{error: "unknown kind '<k>'"}` for a stored kind no transport answers to (gate left off) / **502** `{error, remote}` on a transport refusal |

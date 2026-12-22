@@ -41,7 +41,11 @@ an absolute path — which is what forces the store location below.
 | `src/launcher/ptyhost.mjs` | the host pty: the python3 probe and a driver for the vendored `ptyHelper.py` (a byte-for-byte copy of cc's) |
 | `src/launcher/fileops.mjs` | `readFile`/`writeFile`, derived over `exec`, once for every kind |
 | `src/launcher/run.mjs` | run one script on a target — shared by fileops and the probe |
-| `src/launcher/hostos.mjs` | what the target's OS answer means: the one script (`HOST_LINE`), whether it is Git Bash on Windows (`windowsHostFrom`, shared by the probe and the launcher's `describeRemote` check), which login shell answered (`loginShellFrom`), and the words for a login shell that cannot be used |
+| `src/launcher/hostos.mjs` | what the target's OS answer means: the one script (`HOST_LINE`), which login shell answered (`loginShellFrom`), and the words for a login shell that cannot be used |
+| `src/launcher/fallback.mjs` | the base of every short form: the mark behind which today's command runs, and splitting an answer at it |
+| `src/launcher/listingforms.mjs` | the short forms of cc's listings: the script and the translation of its output (`docs/protocol.md` → "Short forms") |
+| `src/launcher/fileforms.mjs` | the short forms of a file operation on a known Windows host (`docs/protocol.md` → "Short forms"). The session hands them to `fileops.mjs`, which does not import them |
+| `src/launcher/rootlisting.mjs` | cc's listing of `/`, completed with the drives of a Windows host (`docs/protocol.md` → "The listing of `/` on a Windows host") |
 | `src/launcher/remotes.mjs` | `RemoteSource`: store-backed (production) and flag-backed (conformance) — `lookup` resolves a named target, `list` answers its configured set (`listRemotes`), both from one configuration predicate |
 | `src/launcher/kinds/` | one file per kind, plus the registry, the kill-relay script (`reapscript.mjs`) shared by `docker`, `ssh` and `agent`, and the terminal trampoline (`ptyscript.mjs`) shared by every kind |
 | `agent/agent.py` | the dial-in agent, one stdlib-only Python file; its `PROTOCOL` block is the agent wire's single source of truth |
@@ -89,8 +93,9 @@ It is in the `ExecRequest`, in `channelPlan`'s and `ptyPlan`'s request and in
 Wire form: `docs/protocol.md` →
 "`ssh` — what goes on the wire".
 
-`mayBeWindows` (ssh only) lets `describeRemote` ask the host its OS before
-advertising a mirror rooted at `/`; absent means no check.
+`mayBeWindows` (ssh only) has the baseline probe record `loginShell`, and has the
+session complete cc's listing of `/` unless that is `posix`
+(`src/launcher/rootlisting.mjs`).
 
 **Adding a kind is one file under `kinds/` plus one line in `kinds/index.mjs`.**
 Nothing in `registration.mjs` or `store.mjs` changes.
@@ -547,17 +552,12 @@ it out of `sameConfig` (`src/api.mjs`), so editing a mirror — which names the
 same target — does not reset the gate and the baseline the way a config change
 does. Validated once, at the API's front door, by `src/mirror.mjs`.
 
-**`baseline.windowsHost`** is the probe's answer to the host question. Absent is
-the one spelling of "not determined", so no record needs migrating. It is reset
-with the rest of the baseline by a config change.
-
 **`baseline.loginShell`** (ssh only) is how a command string has to be sent to
 this host; its values are the `LoginShell` typedef in
-`src/launcher/kinds/index.mjs`. Absent is "not determined" here too, and a record
-without it is served, so none needs migrating. The two fields differ on purpose:
-`windowsHost` decides the mirror, for every kind, and only `posix` lifts the
-protections against `cmd.exe`, so a host that merely is not Git Bash does not
-get it.
+`src/launcher/kinds/index.mjs`. Absent is the one spelling of "not determined", and
+a record without it is served, so none needs migrating. It is reset with the rest of
+the baseline by a config change. Only `posix` lifts the protections against
+`cmd.exe` and has cc's listing of `/` sent as it came.
 
 **`maxChannels` sits beside `mirror`**, for the same reasons: the remote's
 channel cap (see "The held-open channel") is kind-agnostic operator policy, and
@@ -1067,7 +1067,7 @@ specified in `docs/protocol.md` → "The held-open channel".
 
 **What rides it.** Admitted `exec` frames — cc's own derivations, by exact
 command vector — plus the launcher's own scripts (`readFile`/`writeFile`, the
-resize relay, ssh's host check), which reach it through `makeRunner` and are
+resize relay), which reach it through `makeRunner` and are
 admitted by **provenance**: the launcher authors them, nothing frame-supplied
 reaches them except as a quoted operand, and they background nothing. The backend's baseline probe passes no pool: it is a
 one-off call with no shutdown path to close a channel on.
@@ -1249,8 +1249,19 @@ provably drained (`base64 -d` reads to EOF), so **exit 0 is the whole condition*
 no threshold is involved. Retiring costs one lazy reopen, which is already the
 status quo for a channel death. See `.wiki/gotchas/docker-channel.md`.
 
+**What the held shell may run itself.** Everything an op does belongs to a program with
+the op's token, because that is all a reap can find: a check or a listing in the held
+shell would sit on a hung drive with nothing to end it. The one exception is an op of
+`steps` (`buildOpCommand`), a short write, where doing the work in that shell is the
+gain. It is safe because of its commit: `#decide` answers the ready marker with `go`,
+or `no` for an orphaned op, and nothing before `go` touches the target
+(`docs/protocol.md` → "Short forms"). What remains of a hang is one idle shell per lost
+channel, which reads the end of its input when the drive answers, and ends. An op of
+`steps` that fails keeps its channel: the ready marker is printed on every path, so the
+one line it is sent is always read.
+
 **A channel whose op ended by signal is retired too**: an exit status of
-`SIGNAL_EXIT_BASE` or more (`src/launcher/channel.mjs`), for every op. The reap
+`SIGNAL_EXIT_BASE` or more (`src/launcher/run.mjs`), for every op. The reap
 kills from one snapshot of `/proc`, so it can kill the op's shell while a child
 it has not reached, or one forked afterwards, goes on to write into the next op's
 output. The rule reads how the op ended, not whether a reap was sent, so a kill
@@ -1262,8 +1273,8 @@ script's own refusal 2, a missing binary 126 or 127) costs no reopen. It is safe
 because a shell that exits by itself has waited for its foreground children, and
 a killed shell is reported as 128+n:
 
-- **single-command rows**: the shell forks one process (`env`, which execs the
-  tool), so the shell exiting means the tool is gone;
+- **single-command rows**: the held shell starts the tool itself and waits for it, so
+  the end marker means the tool is gone;
 - **`writeFile`, the resize relay**: only foreground commands, pipelines and
   `$(…)`, so a killed stage under a surviving shell still leaves the script
   waiting for its last writer;
@@ -1273,9 +1284,12 @@ a killed shell is reported as 128+n:
   waiting for `tail`'s output. Its stderr is not covered: once `head` has all its
   bytes, a `tail` that has outlived the subshell can still write a diagnostic
   there after the script has ended;
+- **a short read**: `tar` in the foreground, then the script above;
+- **a short write**: the held shell runs it itself, and waits for `chmod`, `mv` and
+  `rm` in turn;
 - **`readDirs`**: every `find` that writes to the channel runs inside `$(…)`
   with that substitution as its stderr, so the script cannot get past it while
-  the `find` lives.
+  the `find` lives. Its short form runs `find` in the foreground.
 
 A new row or script must therefore background nothing. **The cost of a
 retirement is one reopen** for the next op: about 55 ms on `docker` against
@@ -1342,9 +1356,11 @@ a wedged channel long before cc gives up and can never be the first to fail an o
 that is merely slow. It is constructor-injectable, so `tests/channel.test.mjs`
 sets it to milliseconds rather than sleeping.
 
-**`readDirs` has a silent step**: counting a directory's entries against cc's
-entry fence prints nothing. Each request prints its own record before the count,
-so the silence is bounded by one directory's count (about 120 ms for 200,000
+**`readDirs` has a silent step**: today's command (behind the short form, and on the
+op's own exec) counts a directory's entries against cc's entry fence and prints
+nothing meanwhile; the short form's glob is silent the same way. Between two such steps a record is printed,
+the request's own ahead of its count in today's command and behind its glob in the short
+form, so the silence is bounded by one directory (about 120 ms for a count of 200,000
 entries). A directory slow enough to exceed `CHANNEL_IDLE_MS` holds its channel
 until then; cc has stopped waiting long before.
 
@@ -1411,7 +1427,7 @@ addresses are unchanged) and reads it back with
 2. **The census line** — `final` once in `shutdown()`, `interim` periodically
    while the counters change; the format is in "The channel census line" below.
    The bound run sums the `final` lines across every launcher session of an arm
-   and prints the totals, `released` and `expired` included; it is a
+   and prints the totals, `released`, `expired` and `fell_back` included; it is a
    measurement, not a gate, and the channel-off arm correctly reports none at
    all.
 
@@ -1428,7 +1444,8 @@ admitted, or excluded by name. It also reds when:
   `REVIEWED_TYPES` (a new input can reshape an argv with no branch), or those
   parameters name a type `REVIEWED_TYPES` does not list;
 - `#derive` or `#deriveOk` is used other than by calling it, or a command is sent
-  around `#derive`.
+  around `#derive`;
+- a listing of `/` is spelled in a way `completeRootListing` does not complete.
 
 It covers commands built inside `ProviderSystem`, not frames cc sends through the
 public `exec`, and not an argv shaped by the handle's own state.
@@ -1452,7 +1469,7 @@ only by `readLauncherDiagnostics` in `tests/launcherDiagnostics.mjs`. Written to
 the launcher's stderr (which cc discards on a clean exit — see above).
 
 ```
-code-system launcher: channel carried <carried> of <admitted> admitted ops on <channels> channels | <phase> released=<n> waited=<n> expired=<n> withdrawn=<n> open_failed=<n> idle_closed=<n> live=<n> peak=<n> queued=<n> wait_p50_ms=<n> wait_p95_ms=<n> wait_max_ms=<n> op_p50_ms=<n> op_p95_ms=<n>
+code-system launcher: channel carried <carried> of <admitted> admitted ops on <channels> channels | <phase> released=<n> waited=<n> expired=<n> withdrawn=<n> open_failed=<n> idle_closed=<n> live=<n> peak=<n> queued=<n> wait_p50_ms=<n> wait_p95_ms=<n> wait_max_ms=<n> op_p50_ms=<n> op_p95_ms=<n> fell_back=<n>
 ```
 
 | Field | `stats()` key | Meaning |
@@ -1472,6 +1489,7 @@ code-system launcher: channel carried <carried> of <admitted> admitted ops on <c
 | `queued` | `queued` | waiters now |
 | `wait_p50_ms` / `wait_p95_ms` / `wait_max_ms` | `waitP50Ms` / `waitP95Ms` / `waitMaxMs` | over ops that waited; max is exact |
 | `op_p50_ms` / `op_p95_ms` | `opP50Ms` / `opP95Ms` | over carried ops, from the `tryRun` call to settle (wait included) |
+| `fell_back` | — (`Session`'s own count) | short forms (`src/launcher/fallback.mjs`) that ended in today's command, in the same dispatch or a second one. The second dispatch of a file operation is also one more `admitted` op; that of a listing goes to its own exec, past the pool, and is not |
 
 - **Percentiles** come from the fixed histogram `LATENCY_BUCKETS_MS`
   (`src/launcher/channel.mjs`) and are reported as the **upper bound** of the
@@ -1610,7 +1628,7 @@ own timeout.
 op has no host-side child at all — it is a command inside a shell that is already
 running — so `#terminate` cannot signal anything and the reap relay *is* its
 kill. That works because the token rides as the far-side **command's environment
-prefix** (`CC_EXEC_TOKEN=<tok> /bin/sh -c …`), never on the channel's own
+prefix** (`CC_EXEC_TOKEN=<tok> …`), never on the channel's own
 `docker exec -e`: measured, the channel shell's `/proc/<pid>/environ` carries
 zero tokens, the unmodified `buildReapScript` answers `CCREAP ok` having killed
 the op's tree alone, the relay spares the channel shell, and the reaped op still
@@ -1903,6 +1921,9 @@ global.
   assertable. They live in `helpers.mjs` because the kind suites and the API
   suite all drive them; a second copy would be a second place for the argv
   contract to drift.
+- **A stand-in for a held-open Git Bash** (`tests/gitBash.mjs`): this machine's bash
+  with `OSTYPE` set, which it keeps from its environment and the short forms of a file
+  operation ask. It shows their logic, not Cygwin's file semantics.
 - **A stand-in Windows ssh host** (`tests/windowsSsh.mjs`): `windowsReceives` is
   the measured rule for what Git Bash behind Win32-OpenSSH does to a command
   string, and `stubWindowsSsh` is an `ssh` that applies it and runs the result in

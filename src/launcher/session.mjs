@@ -12,12 +12,14 @@ import {
   CHUNK_BYTES, DEFAULT_KILL_GRACE_MS, MAX_FILE_BYTES, PROTOCOL_VERSION,
   REQUEST_FRAMES, classifySpawnError,
 } from './protocol.mjs';
-import { admits } from './admission.mjs';
+import { admits, derivedCommand } from './admission.mjs';
 import { readFileOp, shellQuote, writeFileOp } from './fileops.mjs';
-import { HOST_LINE, windowsHostFrom } from './hostos.mjs';
 import { feedStdin, makeRunner, stdinFor } from './run.mjs';
 import { Terminals } from './terminal.mjs';
 import { withinRoot } from './remotes.mjs';
+import { completeRootListing } from './rootlisting.mjs';
+import { NOT_GIT_BASH, shortRead, shortWrite } from './fileforms.mjs';
+import { shortReadDirs, shortRootReadDir } from './listingforms.mjs';
 
 // THE ONE CWD A FENCE MUST NOT REFUSE, and it is cc's placeholder, not a
 // location: every derived operation (`stat`, `readDir`, `realpath`, `mkdir`,
@@ -60,7 +62,7 @@ export const CHANNEL_CENSUS_INTERVAL_MS = 60_000;
  * docs/architecture.md → "The channel census line", and read back by
  * tests/launcherDiagnostics.mjs.
  *
- * @param {ReturnType<import('./channel.mjs').ChannelPool['stats']>} c
+ * @param {ReturnType<import('./channel.mjs').ChannelPool['stats']> & {fellBack:number}} c
  * @param {'interim'|'final'} phase
  */
 export function censusLine(c, phase) {
@@ -70,12 +72,17 @@ export function censusLine(c, phase) {
     + ` released=${n(c.released)} waited=${n(c.waited)} expired=${n(c.expired)} withdrawn=${n(c.withdrawn)}`
     + ` open_failed=${n(c.openFailed)} idle_closed=${n(c.idleClosed)} live=${n(c.live)} peak=${n(c.peak)}`
     + ` queued=${n(c.queued)} wait_p50_ms=${n(c.waitP50Ms)} wait_p95_ms=${n(c.waitP95Ms)}`
-    + ` wait_max_ms=${n(c.waitMaxMs)} op_p50_ms=${n(c.opP50Ms)} op_p95_ms=${n(c.opP95Ms)}`;
+    + ` wait_max_ms=${n(c.waitMaxMs)} op_p50_ms=${n(c.opP50Ms)} op_p95_ms=${n(c.opP95Ms)}`
+    + ` fell_back=${n(c.fellBack)}`;
 }
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms).unref?.());
 
 function errMsg(e) { return e instanceof Error ? e.message : String(e); }
+
+// A remote known to be a Windows machine (kinds/index.mjs → `LoginShell`), whose file
+// operations are offered a short form.
+const onWindows = (remote) => remote?.loginShell === 'git-bash' || remote?.loginShell === 'cmd';
 
 export class Session {
   #transport;
@@ -102,6 +109,10 @@ export class Session {
   // The periodic census timer, and the snapshot its last line reported.
   #censusTimer = null;
   #censusLast = null;
+  // Short forms that ended in today's command (fallback.mjs).
+  #fellBack = 0;
+  // The remotes whose shell turned out not to be Git Bash, by id.
+  #notGitBash = new Set();
 
   #execs = new Map();
   #writes = new Map();
@@ -142,9 +153,9 @@ export class Session {
       reap: (config, handle) => this.#reap({ config, handle }),
     });
     if (channels) {
-      this.#censusLast = JSON.stringify(channels.stats());
+      this.#censusLast = JSON.stringify(this.#census());
       this.#censusTimer = setInterval(() => {
-        const c = channels.stats();
+        const c = this.#census();
         const key = JSON.stringify(c);
         if (key === this.#censusLast) return;
         this.#censusLast = key;
@@ -153,6 +164,8 @@ export class Session {
       this.#censusTimer.unref?.();
     }
   }
+
+  #census() { return { ...this.#channels.stats(), fellBack: this.#fellBack }; }
 
   // Frames are handled STRICTLY IN ARRIVAL ORDER. Resolving a remote is an
   // await (the store is read fresh from disk), and a `signal` for an id can
@@ -279,12 +292,24 @@ export class Session {
       remoteId: remote?.remoteId ?? null,
       token,
       loginShell: remote?.loginShell,
+      // Whether `argv` is cc's listing of `/` with the drives added.
+      drives: false,
     };
+    const verdict = admits(f);
+    // Before the routing, so a channel and the per-op spawn send the same command.
+    // Any host not known to be something else: a host that is not Windows has
+    // nothing to add.
+    if (req.argv && this.#transport.mayBeWindows === true && req.loginShell !== 'posix') {
+      const asked = req.argv;
+      try { req.argv = completeRootListing(verdict.op, asked); }
+      catch (e) { this.#fail(id, e?.code ?? 'EUNKNOWN', errMsg(e)); return; }
+      req.drives = req.argv !== asked;
+    }
 
     // THE HELD-OPEN CHANNEL, when this frame is one of cc's own derivations.
     // Everything else — every user command, every frame carrying a deadline or a
     // real cwd, and `removeTree` — falls through to the per-op spawn, unchanged.
-    if (this.#channels && this.#routeToChannel(f, id, remote, req)) return;
+    if (this.#channels && this.#routeToChannel(f, id, remote, req, verdict)) return;
     this.#spawnExec(f, id, remote, req);
   }
 
@@ -416,8 +441,7 @@ export class Session {
    * `state.ac` — it never reaches a channel, so a command cc abandoned can never
    * run later. Once dispatched, it is a channel op like any other.
    */
-  #routeToChannel(f, id, remote, req) {
-    const verdict = admits(f);
+  #routeToChannel(f, id, remote, req, verdict) {
     if (!verdict.ok) {
       if (verdict.drift) this.#warnDrift(f.argv);
       return false;
@@ -455,23 +479,25 @@ export class Session {
       signalName: null,
       release: () => this.#spawnExec(f, id, remote, req),
     };
-    // The argv becomes a script through the same quoter fileops.mjs uses, so the
-    // channel runner has ONE input shape — identical to `makeRunner`'s
-    // `['/bin/sh','-c',script]`. A path containing a quote or a newline is safe:
-    // it sits inside the quoted operand.
-    const script = verdict.argv.map(shellQuote).join(' ');
+    // A listing may go as its short form; `req` keeps today's command, for the
+    // op's own exec.
+    const short = verdict.op === 'readDirs' ? shortReadDirs(req.argv, { drives: req.drives })
+      : verdict.op === 'readDir' && req.drives ? shortRootReadDir(req.argv) : null;
+    const argv = short?.argv ?? req.argv;
+    // The liveness probe alone has no command of its own behind `env LC_ALL=C`.
+    const command = derivedCommand(argv);
     const run = this.#channels.tryRun({
       config: state.config,
       remoteId: state.handle.remoteId,
       maxChannels: remote?.maxChannels,
       loginShell: remote?.loginShell,
-      script,
+      ...(command ? { argv: command } : { script: argv.map(shellQuote).join(' ') }),
       token: req.token,
       // STREAMED, not collected: the frames go out as the bytes arrive, exactly
       // as the spawn path's stream handlers do, so a large `readDir` is not
-      // materialised here.
-      collect: false,
-      onStdout: (b) => this.#channelChunk(id, state, 'stdout', b),
+      // materialised here. A short form's stdout is: it has to be translated.
+      collect: short !== null,
+      onStdout: short ? null : (b) => this.#channelChunk(id, state, 'stdout', b),
       onStderr: (b) => this.#channelChunk(id, state, 'stderr', b),
       signal: state.ac.signal,
       onDispatch: () => { state.dispatched = true; },
@@ -479,7 +505,7 @@ export class Session {
     });
     if (!run) return false;
     this.#execs.set(id, state);
-    void this.#channelSettle(id, state, run);
+    void this.#channelSettle(id, state, run, short);
     return true;
   }
 
@@ -495,7 +521,7 @@ export class Session {
   // The channel's equivalent of the spawn path's `close` handler, and it answers
   // the same three questions in the same order: is the id still ours, is this
   // the TRANSPORT's failure or the command's, and does the far side need reaping.
-  async #channelSettle(id, state, run) {
+  async #channelSettle(id, state, run, short) {
     let res = null;
     let err = null;
     try { res = await run; }
@@ -505,11 +531,16 @@ export class Session {
       return;
     }
     this.#execs.delete(id);
-    if (!err && res === null) {
-      // RELEASED: the pool could not serve it, so it runs on the spawn path,
-      // which registers it under the same id.
+    const answer = !err && res !== null && short ? this.#shortAnswer(res, short) : undefined;
+    if ((!err && res === null) || answer === null) {
+      // RELEASED: the pool could not serve it, or its short form answered nothing
+      // readable, so it runs on the spawn path, which registers it under the same id.
       state.release();
       return;
+    }
+    // In pieces, for `MAX_LINE_BYTES`.
+    for (let at = 0; at < (answer?.length ?? 0); at += CHUNK_BYTES) {
+      this.#channelChunk(id, state, 'stdout', answer.subarray(at, at + CHUNK_BYTES));
     }
     state.closed = true;
     if (err?.notStarted && state.terminated) {
@@ -549,6 +580,15 @@ export class Session {
         ...(state.orphaned ? { descendantsMaySurvive: true } : {}),
       });
     }
+  }
+
+  // A listing's stdout as cc knows it, or null when it has to be asked again. One that
+  // failed without falling back, killed or never started, answers its status alone.
+  #shortAnswer(res, short) {
+    const { fellBack, out } = short.parse(res.stdout);
+    if (!fellBack && res.code !== 0) return Buffer.alloc(0);
+    if (fellBack || out === null) this.#fellBack += 1;
+    return out;
   }
 
   // ONE LINE, ONCE PER SESSION. A frame that passes the envelope AND opens
@@ -746,16 +786,18 @@ export class Session {
     const { op, runner } = this.#openFileOp(id, remote);
     // Detached on purpose: a round trip to a container must not serialise every
     // other id behind it.
-    void this.#readFileBody(f, id, runner, op.ac.signal);
+    void this.#readFileBody(f, id, remote, runner, op.ac.signal);
   }
 
-  async #readFileBody(f, id, runner, signal) {
+  async #readFileBody(f, id, remote, runner, signal) {
     try {
       const res = await readFileOp(runner, {
         path: String(f.path),
         offset: typeof f.offset === 'number' ? f.offset : 0,
         length: typeof f.length === 'number' ? f.length : null,
         signal,
+        short: onWindows(remote) ? shortRead : null,
+        onFellBack: () => { this.#fellBack += 1; },
       });
       if (!this.#fileOps.has(id)) return; // cc closed it while we were away
       this.#write({ type: 'readFileResult', id, size: res.size, mode: res.mode, isBinary: res.isBinary });
@@ -826,6 +868,11 @@ export class Session {
         atomic: w.atomic,
         exclusive: w.exclusive,
         signal,
+        short: onWindows(w.remote) && !this.#notGitBash.has(w.remote.remoteId) ? shortWrite : null,
+        onFellBack: (code) => {
+          this.#fellBack += 1;
+          if (code === NOT_GIT_BASH) this.#notGitBash.add(w.remote.remoteId);
+        },
       });
       if (!this.#fileOps.has(id)) return;
       this.#write({ type: 'writeFileResult', id, ok: true });
@@ -852,40 +899,7 @@ export class Session {
       this.#fail(id, 'EUNSUPPORTED', 'this provider advertises no mirror descriptors');
       return;
     }
-    const m = await this.#source.mirrorFor(remote?.remoteId ?? null);
-    if (m.hostUnknown && this.#transport.mayBeWindows === true) {
-      // Detached, like a file operation: the round trip must not serialise every
-      // other id behind it.
-      const { op, runner } = this.#openFileOp(id, remote);
-      void this.#describeAfterCheck(id, remote.remoteId, m, runner, op.ac.signal);
-      return;
-    }
-    this.#writeDescriptor(id, m);
-  }
-
-  // Asks the host its OS before advertising a root that hides a Windows host's
-  // drives. A check that determined nothing is an ERROR, never a descriptor: cc
-  // memoises a descriptor for the whole connection, and asks again after an
-  // error. No timer of our own: cc's backstop sends `close`.
-  async #describeAfterCheck(id, remoteId, m, runner, signal) {
-    let windowsHost;
-    let failure = null;
-    try {
-      const res = await runner({ script: HOST_LINE, signal });
-      windowsHost = windowsHostFrom(res.stdout);
-      if (windowsHost === undefined) {
-        failure = { message: res.stderr.trim() || `the check exited ${res.code} with no answer` };
-      }
-    } catch (e) { failure = e; }
-    if (!this.#fileOps.has(id)) return; // cc closed it while we were away
-    this.#fileOps.delete(id);
-    if (failure) {
-      this.#fail(id, failure.code ?? 'EUNKNOWN', `remote '${remoteId}': could not check whether this host`
-        + " runs Windows, which decides whether mirror root '/' can be advertised:"
-        + ` ${errMsg(failure.message)}. Retry when the host answers, or set the mirror on the remote's card.`);
-      return;
-    }
-    this.#writeDescriptor(id, windowsHost ? { mirrorRoot: null, exclude: [] } : m);
+    this.#writeDescriptor(id, await this.#source.mirrorFor(remote?.remoteId ?? null));
   }
 
   // THE SINGLE PLACE A DESCRIPTOR IS SHAPED: a source that advertises nothing
@@ -978,7 +992,7 @@ export class Session {
       // THE FINAL CENSUS LINE: beside the reap warnings already emitted here,
       // answering "was the channel carrying ops" for any session that ended
       // cleanly. Queued ops were withdrawn above, so they count as withdrawn.
-      this.#warn(censusLine(this.#channels.stats(), 'final'));
+      this.#warn(censusLine(this.#census(), 'final'));
       // The channels themselves need no reap token: a shell blocked on a
       // `docker exec`'s stdin dies with its host client (measured), and closing
       // stdin ends it cleanly. In-flight channel OPS are reaped above, by their

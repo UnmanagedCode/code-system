@@ -121,14 +121,13 @@ export function App() {
     }
   };
 
-  const form = (mode: FormMode, windowsHost = false) => draft && (
+  const form = (mode: FormMode) => draft && (
     <RemoteForm
       key={draftGen}
       mode={mode}
       draft={draft}
       kinds={data.kinds}
       mirrorDefaults={data.mirrorDefaults}
-      windowsHost={windowsHost}
       submitting={busy.has(mode === 'create' ? NEW_KEY : draft.remoteId)}
       error={formError}
       onChange={setDraft}
@@ -231,7 +230,7 @@ export function App() {
                             onDismiss={() => setRevealed(null)}
                           />
                         )}
-                        {editingThis && form('edit', r.baseline?.windowsHost === true)}
+                        {editingThis && form('edit')}
                       </RemoteCard>
                     )}
                 </CardBoundary>
