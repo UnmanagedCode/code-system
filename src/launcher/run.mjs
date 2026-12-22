@@ -15,6 +15,9 @@ import { ProtocolError } from './protocol.mjs';
 
 const PLACEHOLDER_CWD = '/';
 
+// A POSIX shell reports a child killed by signal n as 128+n.
+export const SIGNAL_EXIT_BASE = 128;
+
 // Bytes of each stream shown to a kind's `classifyFailure`. Same bound
 // session.mjs uses, for the same reason.
 const CLASSIFY_HEAD_BYTES = 512;
@@ -65,8 +68,13 @@ function settleResult(transport, config, { code, stdout, stderr }, resolve, reje
  *   forwarded to the pool, which sanitises it, as is `onLost` (channel.mjs →
  *   `tryRun`). `loginShell` is the remote's stored fact, for `spawnPlan` and
  *   `channelPlan`; one on the request beats it.
- * @returns {(req:{script:string, stdinData?:Buffer|null, signal?:AbortSignal|null, loginShell?:string})
- *            => Promise<{code:number, stdout:Buffer, stderr:string}>}
+ * @returns {(req:{script:string, stdinData?:Buffer|null, signal?:AbortSignal|null, loginShell?:string, short?:object|null})
+ *            => Promise<{code:number, stdout:Buffer, stderr:string, short?:true}>}
+ *
+ * `short` is a short form of `script` (fallback.mjs), as the op `tryRun` is to carry
+ * instead of `script` and `stdinData`. Only a channel carries it: an op the pool does
+ * not take, or releases, runs `script`. `short: true` on the result says it is the
+ * short form's.
  *
  * `signal` is how `close` reaches a derived operation. §5 says close means "cc
  * has stopped listening: kill the command (hard)", and cc's readFile/writeFile
@@ -78,14 +86,14 @@ export function makeRunner(transport, config, remoteId = null, {
   token = null, onSpawn = null, channels = null, maxChannels = undefined, onLost = null,
   loginShell: stored = undefined,
 } = {}) {
-  return ({ script, stdinData = null, signal = null, loginShell = stored }) => {
+  return ({ script, stdinData = null, signal = null, loginShell = stored, short = null }) => {
     if (signal?.aborted) return Promise.reject(new Error('operation was closed by the client'));
     // ONE TOKEN PER CALL, minted here so BOTH paths reap by the same handle: on
     // the channel it becomes the far-side command's environment prefix, on the
     // spawn path the kind puts it there itself.
     const tok = token ?? randomBytes(12).toString('hex');
     const viaChannel = channels?.tryRun({
-      config, remoteId, script, stdinData, token: tok, signal, maxChannels, onLost, loginShell,
+      config, remoteId, ...(short ?? { script, stdinData }), token: tok, signal, maxChannels, onLost, loginShell,
     });
     if (viaChannel) {
       return viaChannel.then((res) => {
@@ -93,7 +101,12 @@ export function makeRunner(transport, config, remoteId = null, {
           if (signal?.aborted) throw new Error('operation was closed by the client');
           return spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData, signal, loginShell });
         }
-        return new Promise((resolve, reject) => { settleResult(transport, config, res, resolve, reject); });
+        const answer = short ? { ...res, short: true } : res;
+        // A short form's own status, which says nothing of the transport.
+        if (short && res.code < SIGNAL_EXIT_BASE) return answer;
+        return new Promise((resolve, reject) => {
+          settleResult(transport, config, res, () => resolve(answer), reject);
+        });
       });
     }
     return spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData, signal, loginShell });

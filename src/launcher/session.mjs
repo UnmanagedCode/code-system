@@ -60,7 +60,7 @@ export const CHANNEL_CENSUS_INTERVAL_MS = 60_000;
  * docs/architecture.md → "The channel census line", and read back by
  * tests/launcherDiagnostics.mjs.
  *
- * @param {ReturnType<import('./channel.mjs').ChannelPool['stats']>} c
+ * @param {ReturnType<import('./channel.mjs').ChannelPool['stats']> & {fellBack:number}} c
  * @param {'interim'|'final'} phase
  */
 export function censusLine(c, phase) {
@@ -70,7 +70,8 @@ export function censusLine(c, phase) {
     + ` released=${n(c.released)} waited=${n(c.waited)} expired=${n(c.expired)} withdrawn=${n(c.withdrawn)}`
     + ` open_failed=${n(c.openFailed)} idle_closed=${n(c.idleClosed)} live=${n(c.live)} peak=${n(c.peak)}`
     + ` queued=${n(c.queued)} wait_p50_ms=${n(c.waitP50Ms)} wait_p95_ms=${n(c.waitP95Ms)}`
-    + ` wait_max_ms=${n(c.waitMaxMs)} op_p50_ms=${n(c.opP50Ms)} op_p95_ms=${n(c.opP95Ms)}`;
+    + ` wait_max_ms=${n(c.waitMaxMs)} op_p50_ms=${n(c.opP50Ms)} op_p95_ms=${n(c.opP95Ms)}`
+    + ` fell_back=${n(c.fellBack)}`;
 }
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms).unref?.());
@@ -102,6 +103,8 @@ export class Session {
   // The periodic census timer, and the snapshot its last line reported.
   #censusTimer = null;
   #censusLast = null;
+  // Short forms that ended in today's command (fallback.mjs).
+  #fellBack = 0;
 
   #execs = new Map();
   #writes = new Map();
@@ -142,9 +145,9 @@ export class Session {
       reap: (config, handle) => this.#reap({ config, handle }),
     });
     if (channels) {
-      this.#censusLast = JSON.stringify(channels.stats());
+      this.#censusLast = JSON.stringify(this.#census());
       this.#censusTimer = setInterval(() => {
-        const c = channels.stats();
+        const c = this.#census();
         const key = JSON.stringify(c);
         if (key === this.#censusLast) return;
         this.#censusLast = key;
@@ -153,6 +156,8 @@ export class Session {
       this.#censusTimer.unref?.();
     }
   }
+
+  #census() { return { ...this.#channels.stats(), fellBack: this.#fellBack }; }
 
   // Frames are handled STRICTLY IN ARRIVAL ORDER. Resolving a remote is an
   // await (the store is read fresh from disk), and a `signal` for an id can
@@ -952,7 +957,7 @@ export class Session {
       // THE FINAL CENSUS LINE: beside the reap warnings already emitted here,
       // answering "was the channel carrying ops" for any session that ended
       // cleanly. Queued ops were withdrawn above, so they count as withdrawn.
-      this.#warn(censusLine(this.#channels.stats(), 'final'));
+      this.#warn(censusLine(this.#census(), 'final'));
       // The channels themselves need no reap token: a shell blocked on a
       // `docker exec`'s stdin dies with its host client (measured), and closing
       // stdin ends it cleanly. In-flight channel OPS are reaped above, by their

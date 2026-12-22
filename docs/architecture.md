@@ -42,6 +42,7 @@ an absolute path — which is what forces the store location below.
 | `src/launcher/fileops.mjs` | `readFile`/`writeFile`, derived over `exec`, once for every kind |
 | `src/launcher/run.mjs` | run one script on a target — shared by fileops and the probe |
 | `src/launcher/hostos.mjs` | what the target's OS answer means: the one script (`HOST_LINE`), which login shell answered (`loginShellFrom`), and the words for a login shell that cannot be used |
+| `src/launcher/fallback.mjs` | the base of every short form: the mark behind which today's command runs, and splitting an answer at it |
 | `src/launcher/rootlisting.mjs` | cc's listing of `/`, completed with the drives of a Windows host (`docs/protocol.md` → "The listing of `/` on a Windows host") |
 | `src/launcher/remotes.mjs` | `RemoteSource`: store-backed (production) and flag-backed (conformance) — `lookup` resolves a named target, `list` answers its configured set (`listRemotes`), both from one configuration predicate |
 | `src/launcher/kinds/` | one file per kind, plus the registry, the kill-relay script (`reapscript.mjs`) shared by `docker`, `ssh` and `agent`, and the terminal trampoline (`ptyscript.mjs`) shared by every kind |
@@ -1247,7 +1248,7 @@ no threshold is involved. Retiring costs one lazy reopen, which is already the
 status quo for a channel death. See `.wiki/gotchas/docker-channel.md`.
 
 **A channel whose op ended by signal is retired too**: an exit status of
-`SIGNAL_EXIT_BASE` or more (`src/launcher/channel.mjs`), for every op. The reap
+`SIGNAL_EXIT_BASE` or more (`src/launcher/run.mjs`), for every op. The reap
 kills from one snapshot of `/proc`, so it can kill the op's shell while a child
 it has not reached, or one forked afterwards, goes on to write into the next op's
 output. The rule reads how the op ended, not whether a reap was sent, so a kill
@@ -1408,7 +1409,7 @@ addresses are unchanged) and reads it back with
 2. **The census line** — `final` once in `shutdown()`, `interim` periodically
    while the counters change; the format is in "The channel census line" below.
    The bound run sums the `final` lines across every launcher session of an arm
-   and prints the totals, `released` and `expired` included; it is a
+   and prints the totals, `released`, `expired` and `fell_back` included; it is a
    measurement, not a gate, and the channel-off arm correctly reports none at
    all.
 
@@ -1450,7 +1451,7 @@ only by `readLauncherDiagnostics` in `tests/launcherDiagnostics.mjs`. Written to
 the launcher's stderr (which cc discards on a clean exit — see above).
 
 ```
-code-system launcher: channel carried <carried> of <admitted> admitted ops on <channels> channels | <phase> released=<n> waited=<n> expired=<n> withdrawn=<n> open_failed=<n> idle_closed=<n> live=<n> peak=<n> queued=<n> wait_p50_ms=<n> wait_p95_ms=<n> wait_max_ms=<n> op_p50_ms=<n> op_p95_ms=<n>
+code-system launcher: channel carried <carried> of <admitted> admitted ops on <channels> channels | <phase> released=<n> waited=<n> expired=<n> withdrawn=<n> open_failed=<n> idle_closed=<n> live=<n> peak=<n> queued=<n> wait_p50_ms=<n> wait_p95_ms=<n> wait_max_ms=<n> op_p50_ms=<n> op_p95_ms=<n> fell_back=<n>
 ```
 
 | Field | `stats()` key | Meaning |
@@ -1470,6 +1471,7 @@ code-system launcher: channel carried <carried> of <admitted> admitted ops on <c
 | `queued` | `queued` | waiters now |
 | `wait_p50_ms` / `wait_p95_ms` / `wait_max_ms` | `waitP50Ms` / `waitP95Ms` / `waitMaxMs` | over ops that waited; max is exact |
 | `op_p50_ms` / `op_p95_ms` | `opP50Ms` / `opP95Ms` | over carried ops, from the `tryRun` call to settle (wait included) |
+| `fell_back` | — (`Session`'s own count) | short forms (`src/launcher/fallback.mjs`) that ended in today's command, in the same dispatch or a second one. A second dispatch is also one more `admitted` and `carried` op |
 
 - **Percentiles** come from the fixed histogram `LATENCY_BUCKETS_MS`
   (`src/launcher/channel.mjs`) and are reported as the **upper bound** of the

@@ -23,6 +23,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { makeNonce, shellQuote } from './fileops.mjs';
 import { TOKEN_VAR } from './kinds/reapscript.mjs';
 import { ProtocolError } from './protocol.mjs';
+import { SIGNAL_EXIT_BASE } from './run.mjs';
 
 // THE OPERATOR'S ESCAPE HATCH AND THE CONFORMANCE SUITE'S OFF ARM. `=0` removes
 // the pool entirely rather than discouraging it, so the off arm really is
@@ -173,9 +174,6 @@ export function channelCapOf(raw, fallback) {
   const v = validateMaxChannels(raw ?? null);
   return v.ok && v.value !== null ? v.value : fallback;
 }
-
-// A POSIX shell reports a child killed by signal n as 128+n.
-const SIGNAL_EXIT_BASE = 128;
 
 // How much of a stdin payload is handed to the channel at a time. It is not a
 // throughput knob — the whole payload could be written in one call — it is the
