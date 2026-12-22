@@ -515,3 +515,119 @@ test('a card left with no channel while another logs in waits its turn and is se
   assert.equal((await queued).stdout.toString(), 'b');
   assert.deepEqual(await r.logins(), ['own', 'own', 'own']);
 });
+
+// PINS that a failure count is forgotten once its key has rested longer than the
+// longest wait past its backoff, so the next failure waits `firstMs` again,
+// whether or not another key failed in between.
+for (const between of [false, true]) {
+  test(`a rested key backs off from the start again (another key failed in between: ${between})`, async (t) => {
+    const r = await rig(t, { backoff: { firstMs: 1_000, maxMs: 8_000 } });
+    await r.set('master');
+    await r.set('fail', UNREACHABLE);
+    for (const wait of [1_000, 2_000, 4_000, 8_000]) {
+      await r.run('true');
+      r.step(wait);
+    }
+    r.step(8_000);
+    if (between) await r.run('true', { host: 'other' });
+    await r.run('true');
+    const tried = (await r.logins()).length;
+    r.step(999);
+    await r.run('true');
+    assert.equal((await r.logins()).length, tried, 'still backing off');
+    r.step(1);
+    await r.run('true');
+    assert.equal((await r.logins()).length, tried + 1);
+  });
+}
+
+// PINS that a refusal's hold replaces the key's backoff, count and all.
+test('a held key starts its backoff over', async (t) => {
+  const r = await rig(t, { backoff: { firstMs: 1_000, maxMs: 60 * MINUTE } });
+  await r.set('master');
+  await r.set('fail', UNREACHABLE);
+  await r.run('true');
+  r.step(1_000);
+  await r.set('fail', DENIED);
+  await r.run('true');
+  r.step(30 * MINUTE);
+  await r.set('fail', UNREACHABLE);
+  await r.run('true');
+  r.step(1_000);
+  await r.run('true');
+  assert.equal((await r.logins()).length, 4);
+});
+
+// PINS that a card with no channel goes first even when its own turn was the
+// latest.
+test('a card that lost its channel opens before one that has a channel and waited longer', async (t) => {
+  const r = await rig(t);
+  await r.set('gate');
+  await r.set('busy');
+  await r.as('beta', 'true');
+  const dies = r.as('alpha', `${gated(r)}; kill -9 $PPID; exec cat`).then(() => 'ran', e => e.code);
+  assert.ok(await until(() => r.pool.stats().carried === 2), 'alpha holds its channel');
+  const holds = r.as('beta', `while [ -e '${r.at('busy')}' ]; do sleep 0.02; done`);
+  await r.set('slow');
+  const gamma = r.as('gamma', 'true');
+  assert.ok(await until(async () => (await r.logins()).length === 3), 'gamma is logging in');
+  const beta = r.as('beta', 'printf b');
+  const alpha = r.as('alpha', 'printf a');
+  await r.clear('gate');
+  assert.equal(await dies, 'ETRANSPORT');
+  await r.clear('slow');
+  assert.equal((await alpha).stdout.toString(), 'a');
+  assert.equal((await beta).stdout.toString(), 'b');
+  await gamma;
+  assert.deepEqual(await r.lines('opened'), ['beta', 'alpha', 'gamma', 'alpha', 'beta']);
+  await r.clear('busy');
+  await holds;
+});
+
+// PINS that no bucket is left behind by ops that end without a channel.
+for (const [name, master, stderr] of [['answered by one failed open', false, UNREACHABLE], ['released by a refusal', true, DENIED]]) {
+  test(`three cards ${name} leave no bucket`, async (t) => {
+    const r = await rig(t);
+    if (master) await r.set('master');
+    await r.set('fail', stderr);
+    await Promise.all(CARDS.map(id => r.as(id, 'true').catch(() => {})));
+    assert.equal(r.pool.stats().buckets, 0);
+    assert.deepEqual(await r.logins(), ['own']);
+  });
+}
+
+test('a waiter cancelled while waiting for a turn leaves no bucket', async (t) => {
+  const r = await rig(t);
+  await r.set('slow');
+  const first = r.as('alpha', 'true');
+  const ac = new AbortController();
+  const second = r.as('beta', 'true', {}, ac.signal).then(() => 'ran', () => 'cancelled');
+  assert.equal(r.pool.stats().buckets, 2);
+  ac.abort();
+  assert.equal(await second, 'cancelled');
+  assert.equal(r.pool.stats().buckets, 1);
+  await r.clear('slow');
+  await first;
+});
+
+test('a waiter expired while waiting for a turn leaves no bucket', async (t) => {
+  const r = await rig(t, { waitMs: 300 });
+  await r.set('slow');
+  const run = (id) => r.as(id, 'true').then(() => 'ran', e => e.code);
+  assert.deepEqual(await Promise.all([run('alpha'), run('beta')]), ['ETIMEDOUT', 'ETIMEDOUT']);
+  assert.equal(r.pool.stats().buckets, 1, 'the one still logging in');
+});
+
+// PINS that an op turned away by a backoff or a hold leaves no bucket either.
+for (const [name, stderr, card] of [['a backoff', UNREACHABLE, 'alpha'], ['a hold', DENIED, 'beta']]) {
+  test(`an op that finds ${name} leaves no bucket`, async (t) => {
+    const r = await rig(t);
+    await r.set('master');
+    await r.set('fail', stderr);
+    await r.run('true');
+    assert.equal(r.pool.stats().buckets, 0);
+    await r.as(card, 'true');
+    assert.equal(r.pool.stats().buckets, 0);
+    assert.deepEqual(await r.logins(), ['own']);
+  });
+}

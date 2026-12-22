@@ -1114,10 +1114,11 @@ each bucket holds at most the remote's cap: the record's `maxChannels`, else
   master they are released to run over it, and so they are when the check does
   not answer. A bucket with a live channel keeps its waiters for it either way.
 - **A refused login is held** for `CHANNEL_AUTH_HOLD_MS` in place of the
-  backoff: no channel is opened for that `login`, and ops that find no channel
-  open take the per-op path. A `login` is how the account is dialled and with what credential, not the
-  remote's id, so cards on one account share the hold. Holds are the pool's, so
-  they outlive buckets, and setting one drops the expired.
+  backoff, whose count for that key it clears: no channel is opened for that
+  `login`, and ops that find no channel open take the per-op path. A `login` is
+  how the account is dialled and with what credential, not the remote's id, so
+  cards on one account share the hold. Holds are the pool's, so they outlive
+  buckets, and setting one drops the expired.
 - **Release keeps `ENOREMOTE`.** A released op's own exec fails through
   `classifyFailure`, the operator-facing message the handshake exists to
   preserve: a channel is offered only after a handshake op has proved it alive,

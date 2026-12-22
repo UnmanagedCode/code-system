@@ -651,9 +651,9 @@ export class ChannelPool {
 
   #backOff(key) {
     const { firstMs, maxMs } = this.#backoff;
-    const failures = (this.#backoffs.get(key)?.failures ?? 0) + 1;
     // A count left alone for longer than the longest wait is forgotten.
     for (const [other, b] of this.#backoffs) if (this.#now() >= b.until + maxMs) this.#backoffs.delete(other);
+    const failures = (this.#backoffs.get(key)?.failures ?? 0) + 1;
     this.#backoffs.set(key, { failures, until: this.#now() + Math.min(firstMs * 2 ** (failures - 1), maxMs) });
   }
 
@@ -734,6 +734,7 @@ export class ChannelPool {
     if (failure?.hold) {
       // The hold stands in for the backoff.
       this.#hold(bucket.login);
+      this.#backoffs.delete(bucket.key);
     } else {
       this.#backOff(bucket.key);
     }
