@@ -280,12 +280,18 @@ function readTag(stderr, nonce) {
   return { code, stderr: kept.join('\n') };
 }
 
+// The codes a caller acts on as facts about the path: "absent", and it may create the
+// file, or "already there". The scripts test for each and tag it, so without a tag the
+// words came from something else: a login profile, the transport, a killed tool.
+const TAGGED_ONLY = new Set(['ENOENT', 'ENOTDIR', 'EEXIST']);
+
 function refuse(stderr, exitCode, nonce, fallbackMessage) {
   const { code: tagged, stderr: text } = readTag(stderr, nonce);
   const detail = text.trim() || fallbackMessage;
   // A tagged line is OUR script speaking, and it is authoritative. Untagged
   // text is the far side's own tool, which is what classifyStderr is for.
-  const code = tagged ?? classifyStderr(text);
+  const said = classifyStderr(text);
+  const code = tagged ?? (TAGGED_ONLY.has(said) ? 'EUNKNOWN' : said);
   return new ProtocolError(code, detail, { exitCode, stderr: text });
 }
 

@@ -1426,7 +1426,15 @@ Two sources, and they are read differently:
 | Source | Read by |
 |---|---|
 | **Our own script's refusals** | a **per-call nonce tag**, `CCERR-<nonce> <CODE>`, on stderr |
-| Anything else the far side's tools printed | `classifyStderr`, matching the POSIX `strerror` tail |
+| Anything else the far side's tools printed | `classifyStderr`, matching the POSIX `strerror` tail. `ENOENT`, `ENOTDIR` and `EEXIST` are **not** taken from it (`TAGGED_ONLY`, `src/launcher/fileops.mjs`): the answer is `EUNKNOWN` with the text |
+
+**"Absent" and "already there" come from a tag only.** The scripts test for all three
+conditions and tag them, so the same words without a tag are something else's: a login
+profile's, the transport's, a killed tool's. cc creates a file it is told is absent.
+
+**An operation whose client is killed by a signal the launcher did not send** (`docker`,
+`ssh`, the agent bridge) is `ETRANSPORT`, whatever is on stderr: nobody knows how far the
+script got.
 
 **A read that printed its header and then did not finish** is classified by
 what is on stderr:

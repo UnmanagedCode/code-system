@@ -18,6 +18,9 @@ const PLACEHOLDER_CWD = '/';
 // A POSIX shell reports a child killed by signal n as 128+n.
 export const SIGNAL_EXIT_BASE = 128;
 
+const connectionLost = () => new ProtocolError('ETRANSPORT',
+  'the connection to the target ended before the command reported how it ended; it may have run in part');
+
 // Bytes of each stream shown to a kind's `classifyFailure`. Same bound
 // session.mjs uses, for the same reason.
 const CLASSIFY_HEAD_BYTES = 512;
@@ -186,8 +189,11 @@ function spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData
     child.stdout?.on('data', b => out.push(b));
     child.stderr?.on('data', b => err.push(b));
     child.on('error', settle(reject));
-    child.on('close', settle((code) => {
+    child.on('close', settle((code, killedBy) => {
       if (signal?.aborted) { reject(new Error('operation was closed by the client')); return; }
+      // Only our abort signals this child, so somebody else ended it and nobody
+      // knows how far the script got.
+      if (killedBy) { reject(connectionLost()); return; }
       // The SAME funnel the channel path resolves through, so a stopped
       // container reads identically whichever path the op took.
       settleResult(transport, config, {

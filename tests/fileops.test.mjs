@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { CHUNK_BYTES, MAX_FILE_BYTES } from '../src/launcher/protocol.mjs';
+import { CHUNK_BYTES, MAX_FILE_BYTES, classifyStderr } from '../src/launcher/protocol.mjs';
 import { buildReadScript, buildWriteScript, makeNonce, readFileOp, writeFileOp } from '../src/launcher/fileops.mjs';
 import { PROBE_SCRIPT } from '../src/baseline.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
@@ -168,12 +168,46 @@ test('a plain write PRESERVES an existing file\'s mode, matching fs.writeFile', 
     'routing a plain write through temp+rename would silently reset this');
 });
 
-test('every strerror tail maps to its code, and an unmatched one is EUNKNOWN carrying the raw stderr', async () => {
-  const table = [
+test('classifyStderr maps the tails a file operation does not take from it', () => {
+  for (const [stderr, code] of [
     ['stat: cannot statx: No such file or directory', 'ENOENT'],
-    ["open '/x': Permission denied", 'EACCES'],
     ['/x: File exists', 'EEXIST'],
     ["find: '/p/.': Not a directory", 'ENOTDIR'],
+  ]) assert.equal(classifyStderr(stderr), code, stderr);
+});
+
+const WRITES = { atomic: { atomic: true }, exclusive: { exclusive: true }, plain: {} };
+
+// PINS that a file operation never says "absent" or "already there" on words that are
+// not its script's own: cc creates the file on the one and gives up on the other. A
+// refusal the script tagged keeps its code.
+test('noise on stderr never makes a file absent or present', async () => {
+  const ops = {
+    read: (run) => readFileOp(run, { path: '/x' }),
+    ...Object.fromEntries(Object.entries(WRITES).map(([mode, flags]) =>
+      [mode, (run) => writeFileOp(run, { path: '/x', data: Buffer.from('d'), ...flags })])),
+  };
+  for (const [name, op] of Object.entries(ops)) {
+    for (const [code, tail] of [['ENOENT', 'No such file or directory'], ['ENOTDIR', 'Not a directory'], ['EEXIST', 'File exists']]) {
+      const noise = `/etc/profile.d/x.sh: line 3: /opt/y: ${tail}`;
+      for (const status of [1, 137]) {
+        await assert.rejects(() => op(canned(status, noise)), (e) => {
+          assert.deepEqual([e.code, e.stderr], ['EUNKNOWN', noise], `${name}, exit ${status}`);
+          return true;
+        });
+      }
+      const tagging = async ({ script }) => {
+        const nonce = /CC(?:ERR|DONE)-([0-9a-f]+)/.exec(script)[1];
+        return { code: 2, stdout: Buffer.alloc(0), stderr: `${noise}\nCCERR-${nonce} ${code}\n/x: ${tail}\n` };
+      };
+      await assert.rejects(() => op(tagging), { code }, `${name}, tagged`);
+    }
+  }
+});
+
+test('every other strerror tail maps to its code, and an unmatched one is EUNKNOWN carrying the raw stderr', async () => {
+  const table = [
+    ["open '/x': Permission denied", 'EACCES'],
     ['read /x: Is a directory', 'EISDIR'],
     ['write: No space left on device', 'ENOSPC'],
     ['something nobody has a table row for', 'EUNKNOWN'],

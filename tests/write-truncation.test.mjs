@@ -195,6 +195,22 @@ for (const [name, tool, body, modes] of SHIMS) {
   }
 }
 
+// ── the client itself is killed ──────────────────────────────────────
+
+// INVARIANT: a client ended by a signal we did not send leaves the outcome unknown, so
+// the write is a lost connection whatever is on stderr, and never a code about the path.
+for (const mode of Object.keys(MODES)) {
+  test(`${mode} write whose client is killed is a lost connection`, async (t) => {
+    const killed = makeRunner({
+      ...host,
+      spawnPlan: () => ({ file: '/bin/sh', args: ['-c', 'echo "x: No such file or directory" >&2; kill -9 $$'] }),
+    }, {}, null);
+    const res = await attempt(t, mode, killed);
+    assert.equal(res.error?.code, 'ETRANSPORT', String(res.error?.message));
+    await assertUntouched(res, mode);
+  });
+}
+
 // ── a kill between the steps ─────────────────────────────────────────
 
 const size = (p) => fs.stat(p).then(s => s.size, () => 0);
