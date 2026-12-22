@@ -19,8 +19,10 @@
 // `/bin/sh -c 'pwd; echo $CC_REMOTE'` as separate argv elements ran
 // `/bin/sh -c pwd` and then evaluated `echo $CC_REMOTE` in the LOGIN shell,
 // where it was unset. So the whole remote command is built ONCE by
-// `remoteCommand` (each word through fileops.mjs's `shellQuote`, behind one
-// leading space) and handed over as a SINGLE argv element.
+// `remoteCommand` (each word through `wireQuote`, behind one leading space) and
+// handed over as a SINGLE argv element. A Windows host rewrites and cuts that
+// string on its way to the login shell: `wireQuote` spells around the first,
+// `commandDelivery` goes round the second.
 // See .wiki/gotchas/ssh-controlmaster-transport.md for every measurement.
 
 import { spawn } from 'node:child_process';
@@ -30,7 +32,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { asObject, cdOperand, execEnv, operand, operatorError } from './config.mjs';
-// Only `remoteCommand` may use this.
+// Only `wireQuote` may use this.
 import { shellQuote } from '../fileops.mjs';
 // The kill relay's far-side script is SHARED with `docker`: identical
 // mechanism, identical reason (a far-side child is not this process's OS
@@ -44,8 +46,68 @@ import { PTY_ENV_BIN } from './ptyscript.mjs';
 // argument after the first word of a command that BEGINS with `'` (measured),
 // and shellQuote always opens with one. A POSIX login shell skips leading
 // blanks, so Linux targets parse the identical argv.
+// No two backslashes are adjacent in it, it holds no literal CR and it never ends
+// in a backslash (`wireQuote`).
 function remoteCommand(words) {
-  return ` ${words.map(shellQuote).join(' ')}`;
+  return ` ${words.map(wireQuote).join(' ')}`;
+}
+
+// ONE SPELLING, EXACT ON EVERY HOST. Git Bash's runtime halves a run of
+// backslashes in the command string it is started with, and its bash ignores a
+// literal CR in script text. So the quote is closed and reopened between two
+// backslashes, and a CR is written as a `printf` the far shell runs. A POSIX
+// shell parses the identical argv, and a word with neither is spelled as
+// `shellQuote` spells it.
+function wireQuote(word) {
+  return shellQuote(word)
+    .replace(/\\(?=\\)/g, () => "\\''")
+    .replace(/\r/g, () => `'"$(printf '\\r')"'`);
+}
+
+// THE LONGEST COMMAND STRING SENT ON THE COMMAND LINE to a host that may be
+// Windows. Git Bash's runtime keeps only the first 8,186 characters, reports
+// nothing, and may run what is left. `.length` counts at least as many.
+const WINDOWS_COMMAND_MAX = 8000;
+// The most bytes sent the other way, over stdin. A multi-megabyte argument can
+// leave a process on the target that nothing can kill and that blocks every reap.
+const LONG_COMMAND_MAX = 1024 * 1024;
+// The shell's exit code when a command sent over stdin did not arrive whole.
+const COMMAND_CUT_EXIT = 125;
+
+// Only a stored `false` rules the limit out: a first connection has no verdict,
+// and the way round it needs only a POSIX shell and `head -c`. BusyBox's `head`
+// reads past its count, so a payload behind a long command is lost there; the
+// write script checks its size and refuses.
+const fitsCommandLine = (remote, windowsHost) => windowsHost === false || remote.length <= WINDOWS_COMMAND_MAX;
+
+/**
+ * How `remote` reaches the login shell: as ssh's own argument, or, when it could
+ * be cut there, over stdin behind a short fixed command that reads exactly its
+ * bytes and leaves the rest of stdin to it.
+ *
+ * - THE TOKEN AT THE END, a shell comment, is the proof it arrived whole: a
+ *   client killed mid-send leaves a prefix, and a prefix runs nothing.
+ * - `exec` puts the command in the login shell's place, so the far process tree
+ *   is the one a command-line exec leaves.
+ * - No shell variables, for the reason given at `CHDIR_SCRIPT`.
+ *
+ * @returns {{command:string, stdinHead?:Buffer}}
+ */
+function commandDelivery(remote, { windowsHost, token }) {
+  if (fitsCommandLine(remote, windowsHost)) return { command: remote };
+  // `$( )` drops a NUL, which would run a different command. Node refuses one on
+  // the command line.
+  if (remote.includes('\0')) throw new Error('a command cannot contain a NUL byte');
+  const stdinHead = Buffer.from(`${remote} #${token}`);
+  if (stdinHead.length > LONG_COMMAND_MAX) {
+    throw new Error(`the command is ${stdinHead.length} bytes long, and at most ${LONG_COMMAND_MAX} bytes can be`
+      + ' sent to an ssh host that is, or may be, Windows. Put the data in a file or on stdin instead');
+  }
+  return {
+    command: ` set -- "$(head -c ${stdinHead.length})"; case $1 in *' #${token}') eval "exec $1";;`
+      + ` *) echo 'code-system: the command did not arrive whole' >&2; exit ${COMMAND_CUT_EXIT};; esac`,
+    stdinHead,
+  };
 }
 
 // THE OPERATOR SEAM for a host where the ssh invocation needs to differ (a
@@ -837,7 +899,7 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
       // `env` sees its arguments, so `<dir>` is no part of `env`'s option
       // section. The trampoline replaces docker's `-w`, which has no ssh
       // equivalent.
-      const remote = remoteCommand([
+      const { command: remote, stdinHead } = commandDelivery(remoteCommand([
         CHDIR_SHELL,
         '-c',
         CHDIR_SCRIPT,
@@ -847,7 +909,7 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
         '--',
         ...assignments,
         ...command,
-      ]);
+      ]), req);
 
       return {
         file: argv0[0],
@@ -877,11 +939,12 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
         // our OS descendant at all — so claiming it would make every terminated
         // exec falsely omit `descendantsMaySurvive`.
         detached: false,
+        ...(stdinHead ? { stdinHead } : {}),
       };
-      // `stdinMode` needs nothing here: session.mjs passes it straight to
-      // spawn's stdio[0], so 'ignore' already gives ssh a closed stdin (it
-      // cannot eat the launcher's frame stream) and 'pipe' is how writeFile's
-      // base64 payload arrives and how EOF propagates. No `-n` and no `-i`.
+      // `stdinMode` needs nothing here: the core opens ssh's stdin from it, so
+      // 'ignore' already gives ssh a closed stdin (it cannot eat the launcher's
+      // frame stream) and 'pipe' is how writeFile's base64 payload arrives and
+      // how EOF propagates. No `-n` and no `-i`.
     },
 
     // PURE, like `spawnPlan`. THE HELD SHELL OF src/launcher/channel.mjs, on a
@@ -963,6 +1026,11 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
         `${TOKEN_VAR}=${req.token}`,
         ...req.command,
       ]);
+      // A terminal's stdin is its keyboard, so there is no way round the limit.
+      if (!fitsCommandLine(remote, req.windowsHost)) {
+        throw new Error(`the terminal's command is ${remote.length} characters long once quoted, and at most`
+          + ` ${WINDOWS_COMMAND_MAX} can be sent to an ssh host that is, or may be, Windows`);
+      }
       return {
         file: argv0[0],
         args: [

@@ -110,7 +110,7 @@ test('commands reach a Windows host byte for byte', { skip: SKIP, timeout: 300_0
 
   await t.test('long commands arrive whole, with the verdict and without', async () => {
     for (const size of [9_000, 40_000, 1_000_000]) {
-      const words = Array.from({ length: Math.ceil(size / 1_000) }, (_, i) => `${i}:`.padEnd(996, i % 2 ? 'é' : 'x'));
+      const words = Array.from({ length: Math.ceil(size / 1_000) }, (_, i) => `${i}é:`.padEnd(996, 'x'));
       for (const remoteId of ['known', 'unset']) {
         const out = await ok({ argv: ['/bin/sh', '-c', `cat; ${summed}`, 'sh', ...words] }, { remoteId });
         assert.equal(out.toString(), digest(words), `${size} characters, ${remoteId}`);

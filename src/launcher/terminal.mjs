@@ -8,7 +8,7 @@
 //     /bin/sh trampoline (kinds/ptyscript.mjs) ─ exec program
 //
 // The kind supplies the middle as a PURE `ptyPlan(config, {command, token,
-// remoteId})` — `docker exec -i -t …`, `ssh -tt …`, or for `host` the
+// remoteId, windowsHost})` — `docker exec -i -t …`, `ssh -tt …`, or for `host` the
 // trampoline itself — plus `ptyMode` (does the trampoline `exec` the program
 // or stay as its parent) and `ptyResizeRelay`.
 //
@@ -169,7 +169,7 @@ export class Terminals {
     });
 
     let plan;
-    try { plan = this.#transport.ptyPlan(remote?.config ?? {}, { command, token, remoteId }); }
+    try { plan = this.#transport.ptyPlan(remote?.config ?? {}, { command, token, remoteId, windowsHost: remote?.windowsHost }); }
     catch (e) { this.#fail(id, classifySpawnError(e), errMsg(e)); return; }
 
     const t = {

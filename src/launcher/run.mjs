@@ -54,7 +54,7 @@ function settleResult(transport, config, { code, stdout, stderr }, resolve, reje
  * @param {string|null} remoteId
  * @param {{token?:string|null, onSpawn?:Function|null,
  *          channels?:import('./channel.mjs').ChannelPool|null, maxChannels?:unknown,
- *          onLost?:Function|null}} opts
+ *          onLost?:Function|null, windowsHost?:boolean}} opts
  *   `channels` is the held-open channel pool, when the launcher has one. It is
  *   consulted FIRST: an op it carries may wait briefly in its bucket's queue for
  *   a free channel (a wait that expires rejects `ETIMEDOUT` and the op never
@@ -63,7 +63,7 @@ function settleResult(transport, config, { code, stdout, stderr }, resolve, reje
  *   probe (src/baseline.mjs) passes none: it is a one-off call with no shutdown
  *   path to close a channel on. `maxChannels` is the remote's raw channel cap,
  *   forwarded to the pool, which sanitises it, as is `onLost` (channel.mjs →
- *   `tryRun`).
+ *   `tryRun`). `windowsHost` is the remote's stored verdict, for `spawnPlan`.
  * @returns {(req:{script:string, stdinData?:Buffer|null, signal?:AbortSignal|null})
  *            => Promise<{code:number, stdout:Buffer, stderr:string}>}
  *
@@ -75,6 +75,7 @@ function settleResult(transport, config, { code, stdout, stderr }, resolve, reje
  */
 export function makeRunner(transport, config, remoteId = null, {
   token = null, onSpawn = null, channels = null, maxChannels = undefined, onLost = null,
+  windowsHost = undefined,
 } = {}) {
   return ({ script, stdinData = null, signal = null }) => {
     if (signal?.aborted) return Promise.reject(new Error('operation was closed by the client'));
@@ -89,16 +90,32 @@ export function makeRunner(transport, config, remoteId = null, {
       return viaChannel.then((res) => {
         if (res === null) {
           if (signal?.aborted) throw new Error('operation was closed by the client');
-          return spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData, signal });
+          return spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData, signal, windowsHost });
         }
         return new Promise((resolve, reject) => { settleResult(transport, config, res, resolve, reject); });
       });
     }
-    return spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData, signal });
+    return spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData, signal, windowsHost });
   };
 }
 
-function spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData, signal }) {
+/** What a plan's child needs as stdin: a head needs a pipe whatever the command gets. */
+export const stdinFor = (plan, stdinMode) => (plan.stdinHead ? 'pipe' : stdinMode);
+
+/**
+ * Write a child's stdin: a plan's `stdinHead`, then the payload, then the end
+ * unless the pipe is to stay open. A far side that exits before draining it is
+ * not our error to report: the exit code and stderr already say what happened.
+ */
+export function feedStdin(child, { head = null, data = null, end }) {
+  if (!child.stdin) return;
+  child.stdin.on('error', () => {});
+  if (head) child.stdin.write(head);
+  if (data) child.stdin.write(data);
+  if (end) child.stdin.end();
+}
+
+function spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData, signal, windowsHost }) {
   return new Promise((resolve, reject) => {
     const req = {
       argv: ['/bin/sh', '-c', script],
@@ -108,6 +125,7 @@ function spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData
       stdinMode: stdinData ? 'pipe' : 'ignore',
       remoteId,
       token: tok,
+      windowsHost,
     };
     let plan;
     try { plan = transport.spawnPlan(config ?? {}, req); }
@@ -118,7 +136,7 @@ function spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData
       child = spawn(plan.file, plan.args, {
         cwd: plan.cwd,
         env: plan.env ?? undefined,
-        stdio: [req.stdinMode, 'pipe', 'pipe'],
+        stdio: [stdinFor(plan, req.stdinMode), 'pipe', 'pipe'],
         // DETACHED, so the child LEADS ITS OWN PROCESS GROUP — and we kill that
         // group by hand rather than using node's `signal` option.
         //
@@ -162,11 +180,6 @@ function spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData
         code, stdout: Buffer.concat(out), stderr: Buffer.concat(err).toString('utf8'),
       }, resolve, reject);
     }));
-    if (stdinData && child.stdin) {
-      // A far side that exits before draining its stdin is not our error to
-      // report — the exit code and stderr already say what happened.
-      child.stdin.on('error', () => {});
-      child.stdin.end(stdinData);
-    }
+    feedStdin(child, { head: plan.stdinHead, data: stdinData, end: true });
   });
 }

@@ -57,7 +57,7 @@ import { CHANNEL_CAP } from '../channel.mjs';
  *   A KIND WITHOUT IT IS UNTOUCHED. Every call site treats an absent member as
  *   "no channel offered" and takes the per-op spawn path, which is why `host`
  *   is unaffected although `makeRunner` is shared by every kind.
- * @property {(config:object, req:{command:string[], token:string, remoteId:string|null})
+ * @property {(config:object, req:{command:string[], token:string, remoteId:string|null, windowsHost?:boolean})
  *            => {file:string, args:string[], env?:Record<string,string>}} [ptyPlan]
  *   OPTIONAL, and PURE. A TERMINAL's client: wraps `command` — the far-side
  *   trampoline (kinds/ptyscript.mjs), opaque here — in whatever reaches the
@@ -127,7 +127,7 @@ import { CHANNEL_CAP } from '../channel.mjs';
 /**
  * @typedef {{argv:string[]|null, shell:string|null, cwd:string,
  *            env:Record<string,string>|null, stdinMode:'pipe'|'ignore',
- *            remoteId:string|null, token:string}} ExecRequest
+ *            remoteId:string|null, token:string, windowsHost?:boolean}} ExecRequest
  *
  * `env` is THE FRAME'S OWN `env`, passed through unchanged: an object REPLACES
  * the environment exactly as posix_spawn does (§5), and `null` means inherit
@@ -145,15 +145,22 @@ import { CHANNEL_CAP } from '../channel.mjs';
  * its own far-side processes by — a kind that needs it puts it into the remote
  * command's environment itself, inside spawnPlan, which is why the core never
  * injects it into `env` and cannot pollute a frame-supplied environment.
+ *
+ * `windowsHost` is the stored `baseline.windowsHost`, and absent means not
+ * determined. A kind may rely on `false`; it must be right without a verdict.
  */
 
 /**
  * @typedef {{file:string, args:string[], cwd?:string,
- *            env?:Record<string,string>|null, detached?:boolean}} SpawnPlan
+ *            env?:Record<string,string>|null, detached?:boolean, stdinHead?:Buffer}} SpawnPlan
  *
  * `cwd` is the HOST-side child's working directory. For `host` that is the
  * frame's own cwd; for docker/ssh the frame's cwd rides in argv (`docker exec
  * -w`) and this is left unset.
+ *
+ * `stdinHead` is bytes the far side takes off stdin before the command starts.
+ * The core sends them first, whatever the request's `stdinMode`; after them the
+ * command's stdin is what `stdinMode` says (`feedStdin` in run.mjs).
  */
 
 /** @typedef {{connected:boolean, detail:string, fingerprint:string|null}} Reachability */
