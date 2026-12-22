@@ -278,7 +278,7 @@ export class Session {
       stdinMode,
       remoteId: remote?.remoteId ?? null,
       token,
-      windowsHost: remote?.windowsHost,
+      loginShell: remote?.loginShell,
     };
 
     // THE HELD-OPEN CHANNEL, when this frame is one of cc's own derivations.
@@ -333,7 +333,7 @@ export class Session {
       errTail: '',
       detached: plan.detached === true,
       config: remote?.config ?? {},
-      handle: { pid: child.pid ?? null, token, remoteId: remote?.remoteId ?? null },
+      handle: { pid: child.pid ?? null, token, remoteId: remote?.remoteId ?? null, loginShell: remote?.loginShell },
       killGraceMs: typeof f.killGraceMs === 'number' ? f.killGraceMs : DEFAULT_KILL_GRACE_MS,
     };
     this.#execs.set(id, state);
@@ -445,7 +445,7 @@ export class Session {
       errHead: '',
       errTail: '',
       config: remote?.config ?? {},
-      handle: { pid: null, token: req.token, remoteId: remote?.remoteId ?? null },
+      handle: { pid: null, token: req.token, remoteId: remote?.remoteId ?? null, loginShell: remote?.loginShell },
       // WITHDRAWS the op while it is queued; never aborted once `dispatched`.
       ac: new AbortController(),
       dispatched: false,
@@ -464,6 +464,7 @@ export class Session {
       config: state.config,
       remoteId: state.handle.remoteId,
       maxChannels: remote?.maxChannels,
+      loginShell: remote?.loginShell,
       script,
       token: req.token,
       // STREAMED, not collected: the frames go out as the bytes arrive, exactly
@@ -706,7 +707,7 @@ export class Session {
   // real far-side identity rather than a placeholder.
   #openFileOp(id, remote) {
     const token = randomBytes(12).toString('hex');
-    const handle = { pid: null, token, remoteId: remote?.remoteId ?? null };
+    const handle = { pid: null, token, remoteId: remote?.remoteId ?? null, loginShell: remote?.loginShell };
     const ac = new AbortController();
     const op = { ac, config: remote?.config ?? {}, handle };
     this.#fileOps.set(id, op);
@@ -721,7 +722,7 @@ export class Session {
       channels: this.#channels,
       // Captured at open: a file op uses the cap its frame resolved.
       maxChannels: remote?.maxChannels,
-      windowsHost: remote?.windowsHost,
+      loginShell: remote?.loginShell,
       onLost: () => void this.#reap(op),
     });
     return { op, runner };

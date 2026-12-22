@@ -312,11 +312,12 @@ class Histogram {
 
 const isIdle = (c) => c.ready && !c.busy && !c.dead;
 
-// A BUCKET IS ONE ARGV AND ENVIRONMENT, the second carrying a password: ops of a
-// changed credential never wait on, or ride, a login made with the old one.
-// Hashed, so no password is kept in clear.
+// A BUCKET IS ONE ARGV, ENVIRONMENT AND STDIN HEAD. The environment carries a
+// password: ops of a changed credential never wait on, or ride, a login made with
+// the old one. The head can carry the whole command, `CC_REMOTE` included, behind an
+// argv every card on that login shares. Hashed, so no password is kept in clear.
 const bucketKey = (plan) => createHash('sha256')
-  .update(JSON.stringify([plan.file, plan.args, plan.env ?? null])).digest('hex');
+  .update(JSON.stringify([plan.file, plan.args, plan.env ?? null, plan.stdinHead?.toString('base64') ?? null])).digest('hex');
 
 export class ChannelPool {
   #transport;
@@ -422,6 +423,8 @@ export class ChannelPool {
  * op may still be running on the far side: its owner reaps it. Not at
  * `close()`, where the launcher has already reaped every op it holds.
    *
+   * `loginShell` is this remote's stored fact, for `channelPlan`.
+   *
    * `maxChannels` IS THIS REMOTE'S CAP, read off its record on every request
    * frame, so a change applies from the next op with no relaunch. Sanitised by
    * `channelCapOf`; the constructor's `maxPerTarget` is the fallback.
@@ -431,11 +434,11 @@ export class ChannelPool {
   tryRun({
     config, remoteId = null, script, stdinData = null, token,
     signal = null, collect = true, onStdout = null, onStderr = null, maxChannels = undefined,
-    onDispatch = null, onLost = null,
+    onDispatch = null, onLost = null, loginShell = undefined,
   }) {
     if (!this.#enabled || this.#closed) return null;
     let plan;
-    try { plan = this.#transport.channelPlan(config ?? {}, { remoteId }); }
+    try { plan = this.#transport.channelPlan(config ?? {}, { remoteId, loginShell }); }
     catch { return null; }
     if (!plan) return null;
     // A larger payload than the channel can carry takes its own exec.
@@ -790,6 +793,8 @@ export class ChannelPool {
     const said = [];
     let saidBytes = 0;
     proc.stdin.on('error', () => { /* a dead far side is reported by the op, not here */ });
+    // Ahead of the handshake below, so of everything else the far side reads.
+    if (plan.stdinHead) proc.stdin.write(plan.stdinHead);
     proc.stdout.on('data', b => this.#onData(ch, 'out', b));
     proc.stderr.on('data', (b) => {
       if (!ch.ready && saidBytes < OPEN_STDERR_BYTES) { said.push(b); saidBytes += b.length; }

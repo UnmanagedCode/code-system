@@ -42,6 +42,7 @@ function req(over = {}) {
     stdinMode: 'ignore',
     remoteId: 'r1',
     token: 'tok',
+    loginShell: 'posix',
     ...over,
   };
 }
@@ -1470,7 +1471,9 @@ test('the live-ssh gate needs BOTH a daemon and a client, and says so when it sk
 
 // ── terminals: ptyPlan ───────────────────────────────────────────────
 
-const PTY_REQ = { command: ['/bin/sh', '-c', 'TRAMPOLINE', 'sh', 'nonce', '/w'], token: 'tok', remoteId: 'r1' };
+const PTY_REQ = {
+  command: ['/bin/sh', '-c', 'TRAMPOLINE', 'sh', 'nonce', '/w'], token: 'tok', remoteId: 'r1', loginShell: 'posix',
+};
 
 // PINS the terminal's ssh argv: `-tt` in place of `-T` (a tty forced even with
 // no local one); `LogLevel=ERROR`, without which ssh writes "Connection to …
@@ -1607,7 +1610,7 @@ test('ssh remote command: never begins with a single quote, on every builder', a
 // exposes: the captured string splits back to exactly shell, -c, script.
 test('reap: its remote command does not begin with a single quote and round-trips', async (t) => {
   await withTmpdir(t);
-  for (const handle of [{ token: 'tok', remoteId: 'r1' }, { token: 'tok', remoteId: 'r1', sid: '7' }]) {
+  for (const handle of [{ token: 'tok', remoteId: 'r1', loginShell: 'posix' }, { token: 'tok', remoteId: 'r1', sid: '7', loginShell: 'posix' }]) {
     const stub = await captureSsh(t, { out: 'CCREAP ok 0 1\n' });
     await createSshTransport({ cli: stub.cli }).reap(CONFIG, handle);
     const [s] = await stub.captured();
@@ -1623,7 +1626,7 @@ test('file ops and the baseline probe reach ssh through the same builder', async
   const stub = await captureSsh(t);
   const tr = createSshTransport({ cli: stub.cli });
   await probeBaseline(tr, { remoteId: 'r1', config: CONFIG }, null);
-  const run = makeRunner(tr, CONFIG, 'r1');
+  const run = makeRunner(tr, CONFIG, 'r1', { loginShell: 'posix' });
   await readFileOp(run, { path: '/x' }).catch(() => {});
   await writeFileOp(run, { path: '/x', data: Buffer.from('hi') }).catch(() => {});
   const all = await stub.captured();
@@ -1631,7 +1634,8 @@ test('file ops and the baseline probe reach ssh through the same builder', async
   const head = ['/bin/sh', '-c', CHDIR_SCRIPT, 'sh', '/', '--'];
   all.forEach((s, i) => {
     assert.notEqual(s[0], "'");
-    const w = shellTokens(s);
+    // The probe always asks as if nothing were known, behind the cmd.exe guard.
+    const w = shellTokens(i === 0 ? s.slice(s.indexOf('\n') + 1) : s);
     assert.deepEqual(w.slice(0, 7), [...head, 'CC_REMOTE=r1']);
     assert.match(w[7], /^CC_EXEC_TOKEN=./);
     assert.deepEqual(w.slice(8, 10), ['/bin/sh', '-c']);
@@ -1656,25 +1660,28 @@ test('spawnPlan: arbitrary argv round-trips byte-exact through a real POSIX shel
   assert.deepEqual(r.stdout.toString('utf8').split('\0').slice(0, -1), values);
 });
 
-// PINS that a host known not to be Windows is dialled as if the Windows limit did
-// not exist, whatever the length, and that a short command never takes the way
-// round it on any verdict.
+// PINS that a host known not to be Windows is dialled as if Windows did not exist,
+// whatever the length, and that a short command to any POSIX login shell never
+// takes the way round the limit: it is the same bytes behind the guard line.
 test('spawnPlan: a long command to a host known not to be Windows is the plain argv, with no stdinHead', async (t) => {
   await withTmpdir(t);
   const argv = ['/bin/echo', 'x'.repeat(50_000)];
-  const p = plan({ argv, windowsHost: false });
+  const p = plan({ argv, loginShell: 'posix' });
   assert.equal(remoteOf(p), wire('/w', ['--', 'CC_REMOTE=r1', 'CC_EXEC_TOKEN=tok', ...argv]));
   assert.equal(p.stdinHead, undefined);
-  for (const windowsHost of [true, false, undefined]) {
-    assert.deepEqual(plan({ windowsHost }), plan(), `windowsHost ${windowsHost}`);
-    assert.equal(plan({ windowsHost }).stdinHead, undefined);
+  for (const loginShell of ['git-bash', undefined]) {
+    const guarded = plan({ loginShell });
+    assert.equal(guarded.stdinHead, undefined);
+    const [guard, ...rest] = remoteOf(guarded).split('\n');
+    assert.match(guard, /^set "code_system"/);
+    assert.equal(rest.join('\n'), remoteOf(plan()), `loginShell ${loginShell}`);
   }
 });
 
 // ── the held-open channel: channelPlan ───────────────────────────────
 
 const channelPlan = (config = CONFIG, ctx = { remoteId: 'r1' }, env) =>
-  createSshTransport({ cli: ['ssh', '-F', '/cfg'], ...(env ? { env } : {}) }).channelPlan(config, ctx);
+  createSshTransport({ cli: ['ssh', '-F', '/cfg'], ...(env ? { env } : {}) }).channelPlan(config, { loginShell: 'posix', ...ctx });
 
 // The channel's remote command: the trampoline at `/`, then the held shell.
 const heldShell = (...assignments) => wire('/', ['--', ...assignments, '/bin/sh']);

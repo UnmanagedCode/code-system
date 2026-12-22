@@ -8,7 +8,7 @@
 //     /bin/sh trampoline (kinds/ptyscript.mjs) ─ exec program
 //
 // The kind supplies the middle as a PURE `ptyPlan(config, {command, token,
-// remoteId, windowsHost})` — `docker exec -i -t …`, `ssh -tt …`, or for `host` the
+// remoteId, loginShell})` — `docker exec -i -t …`, `ssh -tt …`, or for `host` the
 // trampoline itself — plus `ptyMode` (does the trampoline `exec` the program
 // or stay as its parent) and `ptyResizeRelay`.
 //
@@ -169,7 +169,7 @@ export class Terminals {
     });
 
     let plan;
-    try { plan = this.#transport.ptyPlan(remote?.config ?? {}, { command, token, remoteId, windowsHost: remote?.windowsHost }); }
+    try { plan = this.#transport.ptyPlan(remote?.config ?? {}, { command, token, remoteId, loginShell: remote?.loginShell }); }
     catch (e) { this.#fail(id, classifySpawnError(e), errMsg(e)); return; }
 
     const t = {
@@ -180,7 +180,7 @@ export class Terminals {
       // terminal: the resize relay rides the same pool as every other op on
       // this remote, so it must obey (and never trim to) any cap but this one.
       maxChannels: remote?.maxChannels,
-      handle: { pid: null, token, remoteId, sid: null },
+      handle: { pid: null, token, remoteId, sid: null, loginShell: remote?.loginShell },
       started: false,
       closed: false,
       blob,
@@ -364,7 +364,7 @@ export class Terminals {
   async #relay(t) {
     t.relaying = true;
     const run = makeRunner(this.#transport, t.config, t.handle.remoteId, {
-      channels: this.#channels, maxChannels: t.maxChannels,
+      channels: this.#channels, maxChannels: t.maxChannels, loginShell: t.handle.loginShell,
     });
     while (t.size && !t.closed) {
       const { cols, rows } = t.size;

@@ -130,14 +130,16 @@ export function classifySpawnError(err) {
 }
 
 // The one error type this layer throws. `code` is what the frame loop puts on
-// the wire.
+// the wire. `reason` never goes there: it names, for code on this side, which of
+// several failures with one code this is.
 export class ProtocolError extends Error {
-  constructor(code, message, { exitCode = null, stderr = null } = {}) {
+  constructor(code, message, { exitCode = null, stderr = null, reason = null } = {}) {
     super(message);
     this.name = 'ProtocolError';
     this.code = code;
     this.exitCode = exitCode;
     this.stderr = stderr;
+    this.reason = reason;
   }
 }
 

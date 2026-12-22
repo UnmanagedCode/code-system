@@ -27,7 +27,9 @@
 // for every container — so a baseline failure on one Alpine container must not
 // mark the whole row broken. It is per-remote and belongs on the card.
 
-import { HOST_LINE, windowsHostFrom } from './launcher/hostos.mjs';
+import {
+  CMD_SHELL, HOST_LINE, LOGIN_SHELL_CAPABILITY, NO_GIT_BASH, POWERSHELL_TEXT, loginShellFrom, windowsHostFrom,
+} from './launcher/hostos.mjs';
 import { makeRunner } from './launcher/run.mjs';
 
 // The capabilities the probe reports on. A run that does not answer for every
@@ -117,25 +119,53 @@ export function unknownBaseline() {
   return { state: 'unknown', fingerprint: null, missing: [], checkedAt: null };
 }
 
+// PowerShell refusing the probe: its category for text it cannot parse, a word that
+// is the same in every Windows language.
+const POWERSHELL_REFUSED = /\bParserError\b/;
+
+const wrongShell = (probe, detail) => ({
+  state: 'unsupported', missing: [{ capability: LOGIN_SHELL_CAPABILITY, probe, detail }],
+});
+
 /**
- * One probe round trip. Returns the new `baseline` object, or null when the
- * probe could not be run at all — in which case the stored verdict is left
- * exactly as it was, because "we could not look" is not the claim "unsupported".
+ * One probe round trip, or two for a host whose login shell is cmd.exe. Returns the
+ * new `baseline` object, or null when the probe could not be run at all — in which
+ * case the stored verdict is left exactly as it was, because "we could not look" is
+ * not the claim "unsupported".
+ *
+ * IT ASKS AS IF NOTHING WERE STORED: what is stored is what it is there to correct.
+ * A string sent that way runs nothing under cmd.exe, which says so (`CMD_SHELL`),
+ * and only then is the probe sent the way cmd.exe needs.
  */
 export async function probeBaseline(transport, record, fingerprint, { run = null } = {}) {
   const runner = run ?? makeRunner(transport, record.config ?? {}, record.remoteId);
   let res;
+  let parsed;
+  let loginShell;
   try { res = await runner({ script: PROBE_SCRIPT }); }
-  catch { return null; }
-  const parsed = parseProbeOutput(res);
+  catch (e) {
+    if (e?.reason !== CMD_SHELL) return null;
+    loginShell = 'cmd';
+    try { res = await runner({ script: PROBE_SCRIPT, loginShell }); }
+    catch (again) {
+      if (again?.reason !== NO_GIT_BASH) return null;
+      parsed = wrongShell('cmd.exe', again.message);
+    }
+  }
+  if (!parsed && transport?.mayBeWindows && String(res.stdout) === '' && POWERSHELL_REFUSED.test(res.stderr)) {
+    parsed = wrongShell('PowerShell', POWERSHELL_TEXT);
+  }
+  parsed ??= parseProbeOutput(res);
+  if (transport?.mayBeWindows) loginShell ??= loginShellFrom(res?.stdout);
   // Not a capability: absent is the one spelling of "not determined".
-  const windowsHost = windowsHostFrom(res.stdout);
+  const windowsHost = windowsHostFrom(res?.stdout);
   return {
     state: parsed.state,
     fingerprint: fingerprint ?? null,
     missing: parsed.missing,
     checkedAt: new Date().toISOString(),
     ...(windowsHost !== undefined ? { windowsHost } : {}),
+    ...(loginShell !== undefined ? { loginShell } : {}),
   };
 }
 
