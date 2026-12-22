@@ -76,10 +76,11 @@ Two properties earn their keep:
 `SpawnPlan.stdinHead` (ssh only) is bytes the far side takes off stdin before the
 command starts: a command too long for a Windows host's command line. The core
 always gives such a child a pipe, whatever the request's `stdinMode`, and sends
-the head, then the payload if there is one, then the end, unless `stdinMode` asks
-for a pipe that stays open (`feedStdin` in `src/launcher/run.mjs`, used by both
-spawn paths). `ExecRequest.windowsHost`, the
-stored verdict, is what lets the kind skip it. Wire form: `docs/protocol.md` →
+the head first (`feedStdin` in `src/launcher/run.mjs`). What follows depends on
+the spawn path: a script (`spawnOne` in `src/launcher/run.mjs`) gets its payload,
+if it has one, and always the end; an exec (`src/launcher/session.mjs`) has no
+payload, and gets the end for `stdinMode: 'ignore'` and an open pipe for `'pipe'`.
+`ExecRequest.windowsHost`, the stored verdict, is what lets the kind skip it. Wire form: `docs/protocol.md` →
 "`ssh` — what goes on the wire".
 
 `mayBeWindows` (ssh only) lets `describeRemote` ask the host its OS before
@@ -878,7 +879,7 @@ surfaces.
 | `CODE_SYSTEM_FAKE_CHANNEL` | `tests/fakeTransport.mjs` | `=1` gives `--kind fake` a `channelPlan` over the local `/bin/sh`, so the channel's wiring is drivable with no docker. Tests only; without it every existing fake-kind test is byte-identical |
 | `CODE_SYSTEM_FAKE_STDIN_CUT` | `tests/fakeTransport.mjs` | `=<n>` ends every piped payload after `n` bytes (`tests/cutTransport.mjs`), so a transfer cut mid-way is drivable through the launcher. Tests only |
 | `CODE_SYSTEM_FAKE_CHANNEL_OPENS` | `tests/fakeTransport.mjs` | with `CODE_SYSTEM_FAKE_CHANNEL=1`: a directory each fake channel drops one file in as it starts, so `tests/channel-cap.test.mjs` counts opens live; also makes the bucket key per remote. Tests only |
-| `CODE_SYSTEM_WINDOWS_SSH` | `tests/ssh-windows-live.test.mjs` | a real Windows ssh host as JSON, `{"host","user","identityFile"}`. Unset, the test skips naming it. Tests only |
+| `CODE_SYSTEM_WINDOWS_SSH` | `tests/ssh-windows-live.test.mjs` | a real Windows ssh host as JSON, `{"host","user","identityFile"}`. Unset, the test skips naming it. Run it with a private, short `TMPDIR` (see "Test patterns"). Tests only |
 | `CC_CHECKOUT` | `tests/ccCheckout.mjs` | gates every conformance run; the checkout the derivation drift guard reads |
 | `REPO_DIR` | `tests/ccCheckout.mjs` → `derivationsCheckout` | set by cc's container to its live checkout; the drift guard's fallback when `CC_CHECKOUT` is unset. Never used to run cc's suite |
 | `CODE_SYSTEM_PYTHON` | `launcher/ptyhost.mjs` → `pythonName`; `tests/agentFixture.mjs`, `tests/conformance-agent.mjs` | the python3 that runs the pty helper; in tests, also the one that runs `agent.py` (the agent suites skip loudly, naming it, without a Python ≥ 3.9) |
@@ -1893,7 +1894,11 @@ global.
   a local bash. `tests/ssh-windows.test.mjs` drives the builders and the real
   launcher through it. A change to the rule starts with a measurement on a real
   host; `tests/ssh-windows-live.test.mjs` runs there, gated by
-  `CODE_SYSTEM_WINDOWS_SSH`, and writes only in a folder of its own that it
+  `CODE_SYSTEM_WINDOWS_SSH`. **Give it a private, short `TMPDIR`**
+  (`TMPDIR=$(mktemp -d /tmp/w.XXXX)`): the ControlPath is made from `TMPDIR` and
+  the user, host, port and key, so otherwise it shares the connection of a live
+  remote with the same ones, and closes it. Short, because `controlPathFor`
+  refuses a long path. It writes only in a folder of its own that it
   removes.
 - **The answers-file stub mode** (`answers: {...}` on either stub) models an
   **out-of-band change** deterministically: the reachability branch reads its

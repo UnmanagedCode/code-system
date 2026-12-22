@@ -4,6 +4,11 @@
 //
 //   CODE_SYSTEM_WINDOWS_SSH='{"host":"…","user":"…","identityFile":"/abs/key"}'
 //
+// GIVE IT A PRIVATE, SHORT TMPDIR, e.g. TMPDIR=$(mktemp -d /tmp/w.XXXX). The
+// ControlPath is made from TMPDIR and the connection's identity, so otherwise this
+// shares the connection of a live remote with the same host, user and key, and
+// closes it.
+//
 // Every check compares bytes or a checksum taken on the far side: that host can
 // report exit 0 for a command that never finished. Logins go one at a time.
 //

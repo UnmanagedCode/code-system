@@ -375,6 +375,20 @@ function assertRefused(end, needles) {
   assert.doesNotMatch(end.message, ERRNO);
 }
 
+// PINS the boundary itself, in bytes of what goes over stdin.
+test('a command of exactly the limit is sent, and one byte more is refused', () => {
+  const LIMIT = 1024 * 1024;
+  // What stdin carries besides the command string: ` #` and the token.
+  const argv = argvOfLength(LIMIT - TOKEN.length - 2, 'r1');
+  const plan = planOf({ argv });
+  assert.equal(plan.stdinHead.length, LIMIT);
+  const r = runOn('windows', plan);
+  assert.equal(r.status, 0, String(r.stderr));
+  assert.deepEqual(nulls(r.stdout), argv.slice(2));
+  const over = [...argv.slice(0, -1), `${argv.at(-1)}x`];
+  assert.throws(() => planOf({ argv: over }), new RegExp(`\\b${LIMIT + 1}\\b.*\\b${LIMIT}\\b`));
+});
+
 test('past the limit a command is refused by name and ssh is never started', async (t) => {
   const { l, stub } = await rig(t);
   const argv = ['/bin/echo', ...Array.from({ length: 11 }, () => 'x'.repeat(100_000))];

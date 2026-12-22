@@ -748,7 +748,14 @@ may run them. Exec and file operations only:
 - After it the command's stdin is as asked: end of input for `ignore`, the
   payload or the open pipe for `pipe`.
 - `/bin/sh` parses the script, so the login shell needs no more than for every
-  other command. It runs under fish and tcsh.
+  other command: the fixed command asks no POSIX syntax of it. That does not make
+  tcsh supported (below).
+- **On a Linux target one argument is at most about 128 KiB** (the kernel's limit),
+  and two forms put the whole command text into one: a command with a CR in any
+  word, and a `shell` exec, whose text is `bash -lc`'s argument. Past it nothing
+  runs: exit 126, `Argument list too long`. An `argv` exec with no CR has the limit
+  per word only. With a stored `false` the command is ssh's own argument, so cc's
+  host refuses it first, in every form: `error` `EUNKNOWN`, `spawn E2BIG`.
 - **`head` must be on the login shell's `PATH`.** Without it nothing runs, and
   exit 125 comes with a message that names `head`.
 - It costs a `/bin/sh`, a subshell and a `head` on the target, for these

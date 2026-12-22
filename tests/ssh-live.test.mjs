@@ -1379,6 +1379,8 @@ for (const shell of ['/bin/bash', '/usr/bin/fish', '/bin/tcsh']) {
 // PINS the one spelling under every login shell this provider serves, with the real
 // programs: words arrive exact, several awkward ones to a command, and no text of
 // a word is ever run. fish is the one that reads backslashes inside single quotes.
+// COMMANDS WITH NO CR GO SEPARATELY: one CR in a command nests all its words, so the
+// login shell never sees the spelling of the others.
 for (const [shell, image] of [
   ['/bin/bash', 'debian'], ['/bin/dash', 'debian'], ['/usr/bin/fish', 'debian'], ['/bin/ash', 'alpine'],
 ]) {
@@ -1390,7 +1392,12 @@ for (const [shell, image] of [
     const l = launcherFor(t, await storeFor(t, target), target.sshEnv);
     await l.hello();
     const trace = '/tmp/cc-evaluated';
-    const groups = batches([...HOSTILE, ...tracingWords(trace), ...randomWords(3000)]);
+    const all = [...HOSTILE, ...tracingWords(trace), ...randomWords(3000)];
+    const groups = [
+      ['a\\'], ['a\\', 'b'], ['a\\', `; touch ${trace}; `, 'b\\'],
+      ...batches(all.filter(w => !w.includes('\r'))),
+      ...batches(all.filter(w => w.includes('\r'))),
+    ];
     for (const [i, words] of groups.entries()) {
       l.send({ type: 'exec', id: `w${i}`, remoteId: 'alpha', cwd: '/', argv: ['printf', '%s\\0', ...words], stdin: 'ignore' });
       const end = await l.waitFor(f => f.id === `w${i}` && (f.type === 'exit' || f.type === 'error'));
