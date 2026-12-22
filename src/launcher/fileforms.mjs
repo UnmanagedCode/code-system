@@ -3,7 +3,7 @@
 // most of them. Elsewhere they save next to nothing, and `shortWrite` is not safe: a
 // shell's `printf > file` does not see an error that is reported only at the close.
 
-import { isPlainPath } from './fallback.mjs';
+import { isPlainPath, makeMark, splitAtMark } from './fallback.mjs';
 import { shellQuote } from './fileops.mjs';
 
 // The largest body, as the shell reads it, that rides inside a command.
@@ -69,4 +69,75 @@ case $OSTYPE in cygwin|msys)
 elif [ "$cc_made" ]; then ${start(['rm', '-f', '--', tmpPath])}; fi`,
     }),
   };
+}
+
+// ── the whole-file read ──────────────────────────────────────────────
+
+const BLOCK = 512;
+
+// The largest file read this way, in KiB. `tar` stops there by itself, so a larger one
+// costs that much extra and is then read by today's script.
+const SHORT_READ_MAX_KIB = 512;
+
+/**
+ * A whole-file read as one `tar`, in front of today's read script, which runs when
+ * `tar` is missing or fails for any reason: a file that changed under it, one over the
+ * bound, an option it does not know.
+ *
+ * `parse` answers `{fellBack:true, out}` with what today's script printed, or the file;
+ * `file` is null when the output is not a whole one.
+ *
+ *  - `--no-unquote`: a backslash in the name is not an escape.
+ *  - `--numeric-owner`: no account lookup, which a domain machine can be slow at.
+ *  - `-h`: a link is read as the file it names.
+ *  - `TAR_OPTIONS` is emptied, for it could change the mode that is stored.
+ *
+ * @param {{path:string, script:string}} o
+ * @returns {{script:string, parse:(stdout:Buffer) => {fellBack:boolean, out:Buffer,
+ *   file:{size:number, mode:number, data:Buffer}|null}}}
+ */
+export function shortRead({ path, script }) {
+  const mark = makeMark();
+  return {
+    script: `LC_ALL=C; export LC_ALL
+p=${shellQuote(path)}
+if [ -f "$p" ] && [ -r "$p" ] && command -v tar >/dev/null; then
+  TAR_OPTIONS= tar --no-unquote --numeric-owner --format=gnu -b64 -ML${SHORT_READ_MAX_KIB} -chPf - -- "$p" 2>/dev/null && exit 0
+fi
+printf '${mark}'
+${script}`,
+    parse(stdout) {
+      const { fellBack, out } = splitAtMark(stdout, mark);
+      return { fellBack, out, file: fellBack ? null : oneFile(out) };
+    },
+  };
+}
+
+// A number in a tar header: octal text, or big-endian behind a first byte of 0x80.
+function tarNumber(field) {
+  if (field[0] === 0x80) return Number(BigInt(`0x${field.subarray(1).toString('hex')}`));
+  const text = field.toString('latin1').replace(/[\0 ]+$/, '').trimStart();
+  return /^[0-7]+$/.test(text) ? parseInt(text, 8) : NaN;
+}
+
+// The one regular file of a GNU archive, or null when it is not all there. A long name
+// comes ahead of it, in an entry of its own.
+function oneFile(tar) {
+  let at = 0;
+  for (;;) {
+    const head = tar.subarray(at, at + BLOCK);
+    if (head.length < BLOCK || head.toString('latin1', 257, 262) !== 'ustar') return null;
+    const sum = head.reduce((n, b, i) => n + (i >= 148 && i < 156 ? 0x20 : b), 0);
+    if (tarNumber(head.subarray(148, 156)) !== sum) return null;
+    const size = tarNumber(head.subarray(124, 136));
+    if (!Number.isSafeInteger(size)) return null;
+    const start = at + BLOCK;
+    const end = start + Math.ceil(size / BLOCK) * BLOCK;
+    const type = String.fromCharCode(head[156]);
+    if (type === 'L' || type === 'K') { at = end; continue; }
+    const mode = tarNumber(head.subarray(100, 108));
+    const after = tar.subarray(end, end + BLOCK);
+    if (type !== '0' || Number.isNaN(mode) || after.length < BLOCK || after.some(b => b !== 0)) return null;
+    return { size, mode: 0o100000 | (mode & 0o7777), data: tar.subarray(start, start + size) };
+  }
 }

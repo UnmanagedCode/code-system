@@ -1284,6 +1284,7 @@ a killed shell is reported as 128+n:
   waiting for `tail`'s output. Its stderr is not covered: once `head` has all its
   bytes, a `tail` that has outlived the subshell can still write a diagnostic
   there after the script has ended;
+- **a short read**: `tar` in the foreground, then the script above;
 - **a short write**: the held shell runs it itself, and waits for `chmod`, `mv` and
   `rm` in turn;
 - **`readDirs`**: every `find` that writes to the channel runs inside `$(…)`

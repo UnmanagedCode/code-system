@@ -8,13 +8,10 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { existsSync, promises as fs } from 'node:fs';
 import { shortWrite } from '../src/launcher/fileforms.mjs';
 import { writeFileOp } from '../src/launcher/fileops.mjs';
-import { buildReapScript } from '../src/launcher/kinds/reapscript.mjs';
-import { Session } from '../src/launcher/session.mjs';
-import { gitBash, treeOf, until } from './gitBash.mjs';
+import { gitBash, gitBashSession, treeOf, until } from './gitBash.mjs';
 
 const NEW = 'new contents\n';
 const names = async (g) => (await treeOf(g.dir)).map(([name, , what]) => [name, what]);
@@ -132,61 +129,38 @@ test('a write whose mv is killed fails, and its channel is retired', async (t) =
 // PINS that a step that hangs ends as any lost op does: the answer comes at the idle
 // limit, and the step carries the op's token, so the real reap ends it.
 test('a short write whose mv hangs answers ETRANSPORT and is reaped by its token', async (t) => {
-  const { g, s, frames, reaped } = await session(t, { idleMs: 800 });
+  const g = await gitBashSession(t, { idleMs: 800 });
   await fs.writeFile(g.at('f'), 'old');
   const pidFile = `${g.root}/pid`;
   await g.shim('mv', `echo $$ > '${pidFile}'; while [ -e '${pidFile}' ]; do sleep 0.01; done`);
-  await s.deliver({ type: 'writeFile', id: 'w', remoteId: 'git-bash', path: g.at('f'), atomic: true });
-  await s.deliver({ type: 'data', id: 'w', seq: 0, dataB64: Buffer.from(NEW).toString('base64') });
-  await s.deliver({ type: 'end', id: 'w' });
-  const last = await until(() => frames.find(f => f.id === 'w'));
+  const last = await g.ask({ type: 'writeFile', id: 'w', remoteId: 'git-bash', path: g.at('f'), atomic: true }, NEW);
   assert.deepEqual([last?.type, last?.code], ['error', 'ETRANSPORT']);
   const pid = Number(await fs.readFile(pidFile, 'utf8'));
-  assert.ok(await until(() => reaped.length > 0), 'a reap was relayed');
+  assert.ok(await until(() => g.reaped.length > 0), 'a reap was relayed');
   assert.ok(await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } }), 'and it ended the step');
   assert.equal((await fs.readFile(g.at('f'))).toString(), 'old');
 });
 
 // ── which remotes are offered it ─────────────────────────────────────
 
-// A session over the stand-in, one remote per login shell, and how many ops each write took.
-async function session(t, opts) {
-  const g = await gitBash(t, opts);
-  const frames = [];
-  const reaped = [];
-  const s = new Session({
-    transport: { ...g.transport, remotes: true, reap: async (_config, { token }) => {
-      reaped.push(token);
-      execFileSync('/bin/sh', ['-c', buildReapScript(token)]);
-    } },
-    source: {
-      hasRemotes: () => true, list: async () => [], mirrorFor: () => ({}),
-      lookup: async (id) => ({ ok: true, remote: { remoteId: id, config: {}, root: null, loginShell: id.split(' ')[0] } }),
-    },
-    capabilities: { remotes: true },
-    write: f => frames.push(f), channels: g.pool, warn: () => {}, onFatal: (m) => { throw new Error(m); },
-  });
-  t.after(() => s.shutdown());
-  await s.deliver({ type: 'hello', protocol: 1 });
+// A session whose `write` answers how many ops it took.
+async function writer(t, opts) {
+  const g = await gitBashSession(t, opts);
   let n = 0;
-  const write = async (remoteId, extra = { atomic: true }) => {
+  return { ...g, write: async (remoteId, extra = { atomic: true }) => {
     const id = `w${n++}`;
     const before = g.pool.stats().admitted;
-    await s.deliver({ type: 'writeFile', id, remoteId, path: g.at(id), ...extra });
-    await s.deliver({ type: 'data', id, seq: 0, dataB64: Buffer.from(NEW).toString('base64') });
-    await s.deliver({ type: 'end', id });
-    const last = await until(() => frames.find(f => f.id === id));
+    const last = await g.ask({ type: 'writeFile', id, remoteId, path: g.at(id), ...extra }, NEW);
     assert.equal(last?.type, 'writeFileResult', JSON.stringify(last));
     assert.equal((await fs.readFile(g.at(id))).toString(), NEW);
     return g.pool.stats().admitted - before;
-  };
-  return { g, s, write, frames, reaped };
+  } };
 }
 
 // PINS that a remote whose shell is not Git Bash is asked once, and that this says
 // nothing of another remote.
 test('a remote that is not Git Bash is offered the short write once', async (t) => {
-  const { write } = await session(t, { ostype: 'linux-gnu' });
+  const { write } = await writer(t, { ostype: 'linux-gnu' });
   assert.equal(await write('git-bash a'), 2, 'the short form, then today\'s command');
   assert.equal(await write('git-bash a'), 1);
   assert.equal(await write('git-bash b'), 2);
@@ -195,7 +169,7 @@ test('a remote that is not Git Bash is offered the short write once', async (t) 
 // PINS who is offered it: a machine known to be Windows, and an atomic write.
 test('only a known Windows remote is offered the short write', async (t) => {
   // Only today's command decodes.
-  const { g, write } = await session(t);
+  const g = await writer(t);
   const count = `${g.root}/decoded`;
   await g.shim('base64', `echo x >> '${count}'; exec "$REAL" "$@"`);
   const decoded = async () => (existsSync(count) ? (await fs.readFile(count, 'utf8')).split('\n').length - 1 : 0);
@@ -204,7 +178,7 @@ test('only a known Windows remote is offered the short write', async (t) => {
     ['git-bash', {}, 1], ['git-bash', { exclusive: true }, 1],
   ]) {
     const before = await decoded();
-    await write(remote, extra);
+    await g.write(remote, extra);
     assert.equal(await decoded() - before, today, `${remote} ${JSON.stringify(extra)}`);
   }
 });

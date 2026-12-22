@@ -18,7 +18,7 @@ import { feedStdin, makeRunner, stdinFor } from './run.mjs';
 import { Terminals } from './terminal.mjs';
 import { withinRoot } from './remotes.mjs';
 import { completeRootListing } from './rootlisting.mjs';
-import { NOT_GIT_BASH, shortWrite } from './fileforms.mjs';
+import { NOT_GIT_BASH, shortRead, shortWrite } from './fileforms.mjs';
 import { shortReadDirs, shortRootReadDir } from './listingforms.mjs';
 
 // THE ONE CWD A FENCE MUST NOT REFUSE, and it is cc's placeholder, not a
@@ -79,6 +79,10 @@ export function censusLine(c, phase) {
 const sleep = (ms) => new Promise(r => setTimeout(r, ms).unref?.());
 
 function errMsg(e) { return e instanceof Error ? e.message : String(e); }
+
+// A remote known to be a Windows machine (kinds/index.mjs → `LoginShell`), whose file
+// operations are offered a short form.
+const onWindows = (remote) => remote?.loginShell === 'git-bash' || remote?.loginShell === 'cmd';
 
 export class Session {
   #transport;
@@ -782,16 +786,18 @@ export class Session {
     const { op, runner } = this.#openFileOp(id, remote);
     // Detached on purpose: a round trip to a container must not serialise every
     // other id behind it.
-    void this.#readFileBody(f, id, runner, op.ac.signal);
+    void this.#readFileBody(f, id, remote, runner, op.ac.signal);
   }
 
-  async #readFileBody(f, id, runner, signal) {
+  async #readFileBody(f, id, remote, runner, signal) {
     try {
       const res = await readFileOp(runner, {
         path: String(f.path),
         offset: typeof f.offset === 'number' ? f.offset : 0,
         length: typeof f.length === 'number' ? f.length : null,
         signal,
+        short: onWindows(remote) ? shortRead : null,
+        onFellBack: () => { this.#fellBack += 1; },
       });
       if (!this.#fileOps.has(id)) return; // cc closed it while we were away
       this.#write({ type: 'readFileResult', id, size: res.size, mode: res.mode, isBinary: res.isBinary });
@@ -853,12 +859,6 @@ export class Session {
     void this.#writeEndBody(w, id, runner, op.ac.signal);
   }
 
-  // Whether a file operation on this remote may go as its short form: a Windows machine
-  // whose held shell is Git Bash, as far as is known (kinds/index.mjs → `LoginShell`).
-  #shortFileForms(remote) {
-    return (remote?.loginShell === 'git-bash' || remote?.loginShell === 'cmd') && !this.#notGitBash.has(remote.remoteId);
-  }
-
   async #writeEndBody(w, id, runner, signal) {
     try {
       await writeFileOp(runner, {
@@ -868,7 +868,7 @@ export class Session {
         atomic: w.atomic,
         exclusive: w.exclusive,
         signal,
-        short: this.#shortFileForms(w.remote) ? shortWrite : null,
+        short: onWindows(w.remote) && !this.#notGitBash.has(w.remote.remoteId) ? shortWrite : null,
         onFellBack: (code) => {
           this.#fellBack += 1;
           if (code === NOT_GIT_BASH) this.#notGitBash.add(w.remote.remoteId);

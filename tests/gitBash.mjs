@@ -7,7 +7,9 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ChannelPool } from '../src/launcher/channel.mjs';
+import { buildReapScript } from '../src/launcher/kinds/reapscript.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
+import { Session } from '../src/launcher/session.mjs';
 
 export const realTool = (name) => execFileSync('/bin/sh', ['-c', `command -v ${name}`], { encoding: 'utf8' }).trim();
 
@@ -46,6 +48,40 @@ export async function gitBash(t, { shell = ['/bin/bash', '--posix'], ostype = 'c
     await fs.rm(root, { recursive: true, force: true });
   });
   return out;
+}
+
+/**
+ * A session over that pool. A remote's login shell is the first word of its id. `ask`
+ * sends one file operation, a write's data with it, and answers its last frame; a reap
+ * is the real one, and `reaped` holds its tokens.
+ */
+export async function gitBashSession(t, opts) {
+  const g = await gitBash(t, opts);
+  const [frames, warnings, reaped] = [[], [], []];
+  const reap = async (_config, { token }) => {
+    reaped.push(token);
+    execFileSync('/bin/sh', ['-c', buildReapScript(token)], { stdio: 'pipe' });
+  };
+  const session = new Session({
+    transport: { ...g.transport, remotes: true, reap },
+    source: {
+      hasRemotes: () => true, list: async () => [], mirrorFor: () => ({}),
+      lookup: async (id) => ({ ok: true, remote: { remoteId: id, config: {}, root: null, loginShell: id.split(' ')[0] } }),
+    },
+    capabilities: { remotes: true },
+    write: f => frames.push(f), channels: g.pool, warn: m => warnings.push(m), onFatal: (m) => { throw new Error(m); },
+  });
+  t.after(() => session.shutdown());
+  await session.deliver({ type: 'hello', protocol: 1 });
+  const ask = async (frame, data = null) => {
+    await session.deliver(frame);
+    if (data !== null) {
+      await session.deliver({ type: 'data', id: frame.id, seq: 0, dataB64: Buffer.from(data).toString('base64') });
+      await session.deliver({ type: 'end', id: frame.id });
+    }
+    return until(() => frames.find(f => f.id === frame.id && ['end', 'writeFileResult', 'error'].includes(f.type)));
+  };
+  return { ...g, session, frames, warnings, reaped, ask };
 }
 
 /** Everything in a folder: each entry's type, mode and content or target. */

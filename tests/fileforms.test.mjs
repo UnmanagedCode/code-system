@@ -10,9 +10,11 @@ import { spawnSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { buildOpCommand } from '../src/launcher/channel.mjs';
-import { NOT_GIT_BASH, SHORT_WRITE_MAX_BYTES, shortWrite } from '../src/launcher/fileforms.mjs';
-import { writeFileOp } from '../src/launcher/fileops.mjs';
-import { gitBash, treeOf } from './gitBash.mjs';
+import { NOT_GIT_BASH, SHORT_WRITE_MAX_BYTES, shortRead, shortWrite } from '../src/launcher/fileforms.mjs';
+import { readFileOp, writeFileOp } from '../src/launcher/fileops.mjs';
+import { MAX_FILE_BYTES } from '../src/launcher/protocol.mjs';
+import { gitBash, gitBashSession, realTool, treeOf, until } from './gitBash.mjs';
+import { readLauncherDiagnostics } from './launcherDiagnostics.mjs';
 
 const isRoot = process.getuid?.() === 0;
 const SHELLS = { 'bash as sh': ['/bin/bash', '--posix'], bash: ['/bin/bash'] };
@@ -180,4 +182,181 @@ test('a short write cut anywhere changes nothing', async (t) => {
     spawnSync('/bin/bash', ['--posix'], { input: sent, env: g.env });
     assert.deepEqual((await treeOf(g.dir)).map(([name, , what]) => [name, what]), [['f', expected]], `${sent.length} of ${text.length} bytes`);
   }
+});
+
+// ── the short read ───────────────────────────────────────────────────
+
+const answerOf = (promise) => promise.then(
+  ({ data, ...rest }) => ({ ...rest, data: data.toString('latin1') }),
+  e => ({ code: e.code, message: e.message, stderr: e.stderr, exitCode: e.exitCode }),
+);
+
+// One read, both ways, and what the short one was: offered, and how often it fell back.
+async function readBothWays(g, req, form = shortRead) {
+  const before = g.offered.length;
+  let fell = 0;
+  const short = await answerOf(readFileOp(g.run, { ...req, short: form, onFellBack: () => { fell += 1; } }));
+  const offered = g.offered.slice(before);
+  const today = await answerOf(readFileOp(g.run, req));
+  assert.deepEqual(short, today);
+  return { answer: short, offered: offered.some(Boolean), dispatches: offered.length, fell };
+}
+
+const KIB = 1024;
+
+for (const [title, shell] of Object.entries(SHELLS)) {
+  // PINS that a short read answers what today's does, content, size, mode and binary
+  // flag, in one op and without today's script.
+  test(`a short read answers what today's does (${title})`, async (t) => {
+    const g = await gitBash(t, { shell });
+    const files = {
+      empty: ['', 0o644], 'every byte value': [ALL_BYTES, 0o600], crlf: ['one\r\ntwo\r\n', 0o4755],
+      'a text like the mark': ['CCOLD-000000000000CCDONE-000000000000\n', 0o644],
+      'one block': [Buffer.alloc(512, 'x'), 0o644], 'one block and a byte': [Buffer.alloc(513, 'x'), 0o444],
+      ['n'.repeat(150)]: ['long name', 0o644], 'back\\slash\\101 \\n': ['escapes', 0o644],
+      "-v '$(x)' * é\nnew line": ['hostile', 0o644],
+      'just under the bound': [Buffer.alloc(500 * KIB, ALL_BYTES), 0o644],
+    };
+    for (const [name, [data, mode]] of Object.entries(files)) {
+      await fs.writeFile(g.at(name), data);
+      await fs.chmod(g.at(name), mode);
+      const { answer, ...how } = await readBothWays(g, { path: g.at(name) });
+      assert.deepEqual([answer.data, answer.mode], [Buffer.from(data).toString('latin1'), 0o100000 | mode], name);
+      assert.deepEqual(how, { offered: true, dispatches: 1, fell: 0 }, name);
+    }
+    await fs.symlink('crlf', g.at('link'));
+    for (const path of [g.at('link'), '/proc/self/status']) {
+      const { answer, ...how } = await readBothWays(g, { path });
+      assert.equal(answer.mode & 0o170000, 0o100000, path);
+      assert.deepEqual(how, { offered: true, dispatches: 1, fell: 0 }, path);
+    }
+  });
+}
+
+// PINS that what the form does not read, today's script reads behind it, in the same op
+// and with today's answer and error text.
+test("a short read that cannot be done gives today's answer in the same op", async (t) => {
+  const g = await gitBash(t);
+  await fs.writeFile(g.at('over the bound'), Buffer.alloc(513 * KIB, ALL_BYTES));
+  await fs.writeFile(g.at('over the cap'), '');
+  await fs.truncate(g.at('over the cap'), MAX_FILE_BYTES + 1);
+  await fs.symlink('nowhere', g.at('broken link'));
+  const expected = {
+    'over the bound': undefined, 'over the cap': 'EFBIG', missing: 'ENOENT', 'broken link': 'ENOENT', '': 'EISDIR',
+  };
+  if (!isRoot) {
+    await fs.writeFile(g.at('unreadable'), 'x', { mode: 0 });
+    expected.unreadable = 'EACCES';
+  }
+  for (const [name, code] of Object.entries(expected)) {
+    const { answer, ...how } = await readBothWays(g, { path: g.at(name) });
+    assert.equal(answer.code, code, name);
+    assert.deepEqual(how, { offered: true, dispatches: 1, fell: 1 }, name);
+  }
+});
+
+// PINS the same for a `tar` that is missing, or fails before, in the middle of or after
+// its output.
+test('a short read without a working tar is today\'s', async (t) => {
+  const tools = await fs.mkdtemp(path.join(process.env.TMPDIR ?? '/tmp', 'code-system-notar-'));
+  t.after(() => fs.rm(tools, { recursive: true, force: true }));
+  for (const name of ['sh', 'stat', 'tail', 'head', 'base64']) await fs.symlink(realTool(name), path.join(tools, name));
+  const data = Buffer.alloc(100 * KIB, ALL_BYTES);
+  const shims = {
+    missing: null,
+    'fails at once': 'echo "tar: unknown option" >&2; exit 64',
+    'fails halfway': '"$REAL" "$@" | head -c 40000; exit 2',
+    'fails at the end': '"$REAL" "$@"; exit 1',
+  };
+  for (const [what, shim] of Object.entries(shims)) {
+    const g = await gitBash(t, shim === null ? { PATH: tools } : {});
+    if (shim !== null) await g.shim('tar', shim);
+    await fs.writeFile(g.at('f'), data);
+    const { answer, ...how } = await readBothWays(g, { path: g.at('f') });
+    assert.equal(answer.data, data.toString('latin1'), what);
+    assert.deepEqual(how, { offered: true, dispatches: 1, fell: 1 }, what);
+  }
+});
+
+// PINS that output which is not one whole file is never an answer: today's command is
+// asked, once, as an op of its own.
+test('a short read whose archive is not whole is asked again', async (t) => {
+  const data = Buffer.alloc(100 * KIB, 'x');
+  const shims = {
+    'no output': 'exit 0',
+    'cut in the header': '"$REAL" "$@" | head -c 300',
+    'cut in the file': '"$REAL" "$@" | head -c 40000',
+    'cut behind the file': `"$REAL" "$@" | head -c ${512 + 100 * KIB}`,
+    'a garbled header': '"$REAL" "$@" | { head -c 124; printf 7; tail -c +2; }',
+    'something ahead of it': 'echo hello; "$REAL" "$@"',
+    'not a regular file': '"$REAL" --format=gnu -cPf - /dev/null',
+  };
+  for (const [what, shim] of Object.entries(shims)) {
+    const g = await gitBash(t);
+    await g.shim('tar', shim);
+    await fs.writeFile(g.at('f'), data);
+    const { answer, ...how } = await readBothWays(g, { path: g.at('f') });
+    assert.equal(answer.data, data.toString('latin1'), what);
+    assert.deepEqual(how, { offered: true, dispatches: 2, fell: 1 }, what);
+  }
+});
+
+// PINS that a killed read is a failed one, never a short file and never "no such file".
+test('a short read that is killed is refused', async (t) => {
+  for (const [what, shim] of Object.entries({
+    'before any output': 'kill -KILL $PPID', 'in the file': '"$REAL" "$@" | head -c 40000; kill -KILL $PPID',
+  })) {
+    const g = await gitBash(t);
+    await g.shim('tar', shim);
+    await fs.writeFile(g.at('f'), Buffer.alloc(100 * KIB, 'x'));
+    const answer = await answerOf(readFileOp(g.run, { path: g.at('f'), short: shortRead }));
+    assert.equal(answer.exitCode, 137, what);
+    assert.notEqual(answer.code, 'ENOENT', what);
+    assert.equal(g.offered.length, 1, `${what}: not asked again`);
+  }
+});
+
+// PINS that a ranged read is today's.
+test('a ranged read is not offered the short form', async (t) => {
+  const g = await gitBash(t);
+  await fs.writeFile(g.at('f'), 'some contents');
+  for (const range of [{ offset: 3 }, { length: 4 }, { offset: 2, length: 3 }, { length: 0 }]) {
+    const { offered, dispatches } = await readBothWays(g, { path: g.at('f'), ...range });
+    assert.deepEqual([offered, dispatches], [false, 1], JSON.stringify(range));
+  }
+});
+
+// PINS who is offered it, a machine known to be Windows, and that a fallback is counted
+// where an operator can see it.
+test('only a known Windows remote is offered the short read, and a fallback is counted', async (t) => {
+  const g = await gitBashSession(t);
+  const count = path.join(g.root, 'archived');
+  await fs.writeFile(count, '');
+  await g.shim('tar', `echo x >> '${count}'; exec "$REAL" "$@"`);
+  await fs.writeFile(g.at('f'), 'x');
+  const archived = async () => (await fs.readFile(count, 'utf8')).length / 2;
+  for (const [remoteId, runs] of [['git-bash', 1], ['cmd', 1], ['posix', 0], ['undefined', 0]]) {
+    const before = await archived();
+    assert.equal((await g.ask({ type: 'readFile', id: remoteId, remoteId, path: g.at('f') }))?.type, 'end');
+    assert.equal(await archived() - before, runs, remoteId);
+  }
+  assert.equal((await g.ask({ type: 'readFile', id: 'none', remoteId: 'cmd', path: g.at('none') }))?.code, 'ENOENT');
+  await g.session.shutdown();
+  const { fellBack, problems } = readLauncherDiagnostics(g.warnings.join('\n'));
+  assert.deepEqual(problems, []);
+  assert.equal(fellBack, 1);
+});
+
+// PINS that a read that hangs ends as any lost op does: the answer comes at the idle
+// limit, and the real reap ends what hangs, by the op's token.
+test('a short read whose tar hangs answers ETRANSPORT and is reaped by its token', async (t) => {
+  const g = await gitBashSession(t, { idleMs: 800 });
+  const pidFile = path.join(g.root, 'pid');
+  await g.shim('tar', `echo $$ > '${pidFile}'; while [ -e '${pidFile}' ]; do sleep 0.01; done`);
+  await fs.writeFile(g.at('f'), 'x');
+  const last = await g.ask({ type: 'readFile', id: 'r', remoteId: 'git-bash', path: g.at('f') });
+  assert.deepEqual([last?.type, last?.code], ['error', 'ETRANSPORT']);
+  const pid = Number(await fs.readFile(pidFile, 'utf8'));
+  assert.ok(await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } }), 'it was ended');
+  assert.equal(g.reaped.length, 1);
 });

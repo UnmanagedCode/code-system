@@ -316,14 +316,41 @@ function unfinishedRead(path, exitCode, stderr) {
     { exitCode, stderr: text });
 }
 
+// `isBinary` is OF THE RETURNED RANGE, not of the file: a ranged read from an offset
+// answers about that range (systems-protocol.md §6).
+const readAnswer = ({ size, mode, data }) => ({
+  size, mode, isBinary: data.subarray(0, BINARY_SNIFF_BYTES).includes(0), data,
+});
+
 /**
- * @param {(req:{script:string, stdinData?:Buffer|null}) => Promise<{code:number, stdout:Buffer, stderr:string}>} runExec
+ * `short` puts a short form of a whole-file read in front of the script (fileforms.mjs →
+ * `shortRead`); `onFellBack()` is told when one did not do it. The script's answer, from
+ * behind the form or from an op of its own, is then the read's.
+ *
+ * @param {(req:{script:string, stdinData?:Buffer|null, short?:object|null}) => Promise<{code:number, stdout:Buffer, stderr:string, short?:true}>} runExec
  * @returns {Promise<{size:number, mode:number, isBinary:boolean, data:Buffer}>}
  */
-export async function readFileOp(runExec, { path, offset = 0, length = null, signal = null }) {
+export async function readFileOp(runExec, {
+  path, offset = 0, length = null, signal = null, short = null, onFellBack = null,
+}) {
   const nonce = makeNonce();
   const script = buildReadScript({ path, offset, length, nonce });
-  const { code, stdout, stderr } = await runExec({ script, signal });
+  const form = !offset && length === null ? short?.({ path, script }) ?? null : null;
+  let { code, stdout, stderr, short: formed } = await runExec({
+    script, signal, short: form && { script: form.script },
+  });
+  if (formed) {
+    const { fellBack, out, file } = form.parse(stdout);
+    if (code === 0 && file) return readAnswer(file);
+    // Killed, by its status: the script never ran, so what there is came from the form.
+    if (!fellBack && code !== 0) {
+      throw out.length > 0 ? unfinishedRead(path, code, stderr)
+        : refuse(stderr, code, nonce, `read of '${path}' failed with exit ${code}`);
+    }
+    onFellBack?.();
+    if (fellBack) stdout = out;
+    else ({ code, stdout, stderr } = await runExec({ script, signal }));
+  }
   const out = Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout));
   const nl = out.indexOf(0x0a);
   const head = HEADER.exec(out.subarray(0, Math.max(nl, 0)).toString('utf8'));
@@ -340,14 +367,7 @@ export async function readFileOp(runExec, { path, offset = 0, length = null, sig
   const size = Number(head[2]);
   const data = completePayload(out.subarray(nl + 1), Number(head[3]), nonce);
   if (code !== 0 || data === null) throw unfinishedRead(path, code, stderr);
-  return {
-    size,
-    mode,
-    // OF THE RETURNED RANGE, not of the file: a ranged read from an offset
-    // answers about that range (systems-protocol.md §6).
-    isBinary: data.subarray(0, BINARY_SNIFF_BYTES).includes(0),
-    data,
-  };
+  return readAnswer({ size, mode, data });
 }
 
 /**
