@@ -161,6 +161,7 @@ for (const trigger of TRIGGERS) {
     assert.equal(exit.timedOut, trigger.timedOut);
     assert.equal(r.reaps.length, 1, 'exactly one reap');
     assert.equal(r.reaps[0].afterExit, false, 'sent before the answer');
+    assert.equal(r.reaps[0].handle.anyProgram, true, 'a caller\'s command can have started anything');
   });
 
   // PINS: a target that never lets go is still answered; output from before the

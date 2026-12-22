@@ -150,6 +150,70 @@ test('a session is hung up before it is killed, and one that left it is spared',
   assert.throws(() => buildWindowsReapScript({ token: r.token, sid: '1; x' }, { ageMs: 0 }), /session id/);
 });
 
+// ── the second look ──────────────────────────────────────────────────
+
+// This machine's bash told that it is Git Bash, with `script` as its PowerShell, or none.
+async function windowsRig(t, script) {
+  const r = await rig(t);
+  const bin = r.at('System32/WindowsPowerShell/v1.0');
+  await fs.mkdir(bin, { recursive: true });
+  if (script !== null) {
+    await fs.writeFile(path.join(bin, 'powershell.exe'), `#!/bin/sh\n: > ${r.at('asked')}\n${script(r)}\n`, { mode: 0o755 });
+  }
+  await r.child(['A=1']);
+  const env = { OSTYPE: 'cygwin', SYSTEMROOT: r.dir };
+  return {
+    ...r,
+    asked: () => existsSync(r.at('asked')),
+    look: (handle = { anyProgram: true }, over = {}) => r.run(handle, { env: { ...env, ...over } }),
+  };
+}
+
+// PINS what each answer of the second look becomes: what it ended is counted, what it could
+// not end is said, and no answer it can be trusted on is never "nothing was there".
+test('the second look: every way it can answer, or not', async (t) => {
+  await Promise.all([
+    ['ended two', () => 'printf "CCNATIVE 2 0\\r\\n"', 2, null],
+    ['found none', () => 'echo "CCNATIVE 0 0"', 0, null],
+    ['could not end one', () => 'echo "CCNATIVE 1 1"', 1, /1 native Windows programs could not be ended/],
+    ['is not there', null, 0, /could not be looked for/],
+    ['is not allowed to compile', () => 'echo "Add-Type : Cannot add type" >&2; exit 1', 0, /could not be looked for/],
+    ['answers something else', () => 'echo "CCNATIVE x"', 0, /could not be looked for/],
+    ['never answers', () => 'exec sleep 30', 0, /could not be looked for/],
+  ].map(async ([name, script, ended, doubt]) => {
+    const r = await windowsRig(t, script);
+    const { answer } = await r.look();
+    assert.equal(answer?.ended, ended, name);
+    if (doubt) assert.match(answer.doubt ?? '', doubt, name);
+    else assert.equal(answer.doubt, null, name);
+    assert.ok(await settle(() => r.readers().length === 0, 5_000), name);
+  }));
+});
+
+// PINS who pays for it: a caller's own command on Git Bash, and nobody else.
+test('the second look is taken only for a command that can start any program, on Git Bash', async (t) => {
+  for (const [handle, over, asked] of [
+    [{ anyProgram: true }, {}, true], [{}, {}, false], [{ anyProgram: true }, { OSTYPE: 'linux-gnu' }, false],
+  ]) {
+    const r = await windowsRig(t, () => 'echo "CCNATIVE 0 0"');
+    assert.deepEqual((await r.look(handle, over)).answer, { ended: 0, doubt: null });
+    assert.equal(r.asked(), asked, JSON.stringify([handle, over]));
+  }
+});
+
+// PINS that a shell which a native program started after the first look is still ended.
+test('when the second look ended something, the first is taken once more', async (t) => {
+  for (const [ended, gone] of [[1, true], [0, false]]) {
+    const r = await windowsRig(t, (x) => `mv ${x.at('late')}/* ${x.proc}/; echo "CCNATIVE ${ended} 0"`);
+    const late = await r.child([`${TOKEN_VAR}=${r.token}`]);
+    await fs.mkdir(r.at('late'));
+    await fs.rename(path.join(r.proc, String(late)), path.join(r.at('late'), String(late)));
+    assert.equal((await r.look()).answer.ended, gone ? 2 : 0);
+    if (gone) assert.ok(await settle(() => dead(late), 5_000));
+    else assert.equal(dead(late), false);
+  }
+});
+
 // PINS that seeing nothing is never reported as having nothing to end.
 test('no readable environment at all is blind, exit 3', async (t) => {
   const r = await rig(t);

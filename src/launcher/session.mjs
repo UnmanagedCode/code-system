@@ -361,7 +361,10 @@ export class Session {
       errTail: '',
       detached: plan.detached === true,
       config: remote?.config ?? {},
-      handle: { pid: child.pid ?? null, token, remoteId: remote?.remoteId ?? null, loginShell: remote?.loginShell, startedAt: Date.now() },
+      handle: {
+        pid: child.pid ?? null, token, remoteId: remote?.remoteId ?? null, loginShell: remote?.loginShell,
+        startedAt: Date.now(), anyProgram: true,
+      },
       killGraceMs: typeof f.killGraceMs === 'number' ? f.killGraceMs : DEFAULT_KILL_GRACE_MS,
     };
     this.#execs.set(id, state);

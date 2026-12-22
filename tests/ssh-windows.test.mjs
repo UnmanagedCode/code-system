@@ -230,7 +230,7 @@ test('no text from a word is evaluated by the login shell', async (t) => {
 async function everyString(t, loginShell, nasty) {
   const stub = await stubWindowsSsh(t, { windows: false });
   const tr = createSshTransport({ cli: stub.cli });
-  await tr.reap(CONFIG, { pid: null, token: TOKEN, remoteId: 'r1', loginShell });
+  await tr.reap(CONFIG, { pid: null, token: TOKEN, remoteId: 'r1', loginShell, anyProgram: true });
   await tr.reap(CONFIG, { pid: null, token: TOKEN, remoteId: 'r1', sid: '999999999', loginShell });
   const [reap, sessionReap] = await stub.commands();
   return {
@@ -305,7 +305,7 @@ test('every builder keeps backslash runs in front of a double quote, and emits n
   // Fixed commands never need the way round the command line.
   const probe = planOf({ argv: ['/bin/sh', '-c', PROBE_SCRIPT] });
   assert.equal(probe.stdinHead, undefined);
-  for (const s of [probe.args.at(-1), strings.channel, strings.reap, strings.sessionReap]) assert.ok(s.length < WINDOWS_KEEPS, `${s.length}`);
+  for (const s of [probe.args.at(-1), strings.channel, strings.reap, strings.sessionReap, strings['windows reap'], strings['windows sessionReap']]) assert.ok(s.length < WINDOWS_KEEPS, `${s.length}`);
 });
 
 // PINS that the Windows relay is for a host known to be Windows and for no other: one that

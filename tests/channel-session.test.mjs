@@ -230,7 +230,8 @@ test('a dispatched channel exec is not aborted by close — it is reaped as befo
 
 // PINS that the one-reap rule holds for a dispatched channel exec and for a file
 // operation too: a second trigger joins the reap under way, and only one that ended
-// nothing is followed by another.
+// nothing is followed by another. And that neither is ever looked for among a target's
+// other programs, which costs that target far more.
 test('a channel exec and a file operation get one reap, and one more only if it ended nothing', async (t) => {
   for (const [ended, reaps] of [[1, 1], [0, 2]]) {
     const r = await rig(t);
@@ -246,6 +247,7 @@ test('a channel exec and a file operation get one reap, and one more only if it 
     calls[0].resolve(ended);
     await until(() => calls.length > 1, 100);
     assert.equal(calls.length, reaps);
+    assert.equal(calls[0].handle.anyProgram, undefined, 'it runs our own tools only');
     for (const c of calls) c.resolve(1);
     await r.clear('slow');
 
@@ -265,6 +267,7 @@ test('a channel exec and a file operation get one reap, and one more only if it 
     seen[0].resolve(ended);
     await until(() => seen.length > 1, 100);
     assert.equal(seen.length, reaps);
+    assert.equal(seen[0].handle.anyProgram, undefined, 'so does this');
     for (const c of seen) c.resolve(1);
     await u.clear('slow-a');
   }
