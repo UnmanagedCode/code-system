@@ -18,12 +18,16 @@ const REQUESTS_AT = 8;
 // that is not listed, `l` listed, `o` over the fence), then `r`, then everything
 // `find` prints: cc's own format behind find's depth, so depth 0 opens a group.
 //
-//  - `many` stops a huge folder before `find` reads it. The globs that match nothing
-//    count as entries, hence the 3: an `o` is never wrong, and `parse` counts exactly.
+//  - `many` stops a huge folder before `find` reads it, on its plain names alone when
+//    they are enough: each glob reads the folder. The globs that match nothing count as
+//    entries, hence the 3: an `o` is never wrong, and `parse` counts exactly.
 //  - A folder is listed as `<path>/.`, which `! -name . -prune` lets `find` descend
 //    into; anything else stays a single entry.
 //  - `set +f` because today's script globs.
-const shortReadDirsScript = (drives) => `${drives ? `${MOUNTS_FUNCTION}\n` : ''}many() { set -- "$1"/* "$1"/.[!.]* "$1"/..?*; [ $# -gt "$M" ]; }
+const shortReadDirsScript = (drives) => `${drives ? `${MOUNTS_FUNCTION}\n` : ''}many() {
+  d=$1; set -- "$d"/*
+  [ $# -gt "$M" ] || { set -- "$@" "$d"/.[!.]* "$d"/..?*; [ $# -gt "$M" ]; }
+}
 short() {
   F=$1 M=$(($2+3)) add=; shift 2; n=$#
   while [ "$n" -gt 0 ]; do
