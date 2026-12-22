@@ -18,7 +18,11 @@ const MIRROR_ON_HINT = 'code-conductor asks for the mirror once per provider con
   + ' three fields reaches an already-running session only after the System reconnects.'
   + ' Changing them does not switch this remote off.';
 const MIRROR_ROOT_HINT = 'code-conductor\'s session root becomes the image of this path, so a worker can read and'
-  + ' edit anywhere under it. / is the whole target.';
+  + ' edit anywhere under it. / is the whole target.'
+  + ' On a Windows host (Git Bash over SSH), / does not list the drives, so code-system advertises no mirror'
+  + ' there instead. Use a drive such as /c to let a worker reach more than its project.';
+const MIRROR_WINDOWS_NOTE = 'This host runs Windows. / cannot work here: it does not list the drives, so a worker'
+  + ' would not find its project. Untick the box, or use a drive such as /c.';
 const MIRROR_EXCLUDE_HINT = 'One absolute path per line, in normal form. These are never carried across — the defaults'
   + ' are the target\'s pseudo-filesystems.';
 const EDIT_NOTE_HINT = 'Including a password, a key file or Run as: a different config may point at a different'
@@ -54,11 +58,13 @@ function Field({ children }: { children: ReactNode }) {
  * come from the kind's own descriptor, so the form can never offer a field the store would reject or
  * hide one the kind requires. Every decision is in lib/cardState.mjs; this is wiring.
  */
-export function RemoteForm({ mode, draft, kinds, mirrorDefaults, submitting, error, onChange, onSubmit, onCancel }: {
+export function RemoteForm({ mode, draft, kinds, mirrorDefaults, windowsHost = false, submitting, error, onChange, onSubmit, onCancel }: {
   mode: FormMode;
   draft: Draft;
   kinds: KindDescriptor[];
   mirrorDefaults: MirrorDefaults | null;
+  /** The edited remote's host is recorded as Windows. */
+  windowsHost?: boolean;
   submitting: boolean;
   /** The last Create/Save refusal, shown in the form rather than in the page's notices. */
   error: string | null;
@@ -73,6 +79,7 @@ export function RemoteForm({ mode, draft, kinds, mirrorDefaults, submitting, err
   const setConfig = (name: string, value: string) => set({ config: { ...draft.config, [name]: value } });
   const m = draft.mirror;
   const cap = descriptor?.channelCap ?? null;
+  const windowsNote = windowsHost && m?.on === true && m.root.trim() === '/';
   const setMirror = (patch: Partial<FormMirror>) => { if (m) set({ mirror: { ...m, ...patch } }); };
 
   // A SECRET field is a password input, never prefilled (the API never returns its value, and the
@@ -264,9 +271,12 @@ export function RemoteForm({ mode, draft, kinds, mirrorDefaults, submitting, err
                     value={m.root}
                     placeholder="/"
                     disabled={!m.on}
-                    aria-describedby="f-mirror-root-tip"
+                    aria-describedby={windowsNote ? 'f-mirror-root-tip f-mirror-root-note' : 'f-mirror-root-tip'}
                     onChange={(e) => setMirror({ root: e.target.value })}
                   />
+                  {windowsNote && (
+                    <p id="f-mirror-root-note" className="text-xs text-muted-foreground">{MIRROR_WINDOWS_NOTE}</p>
+                  )}
                 </Field>
                 <Field>
                   <FieldHead inputId="f-mirror-exclude" label="Excluded paths" hint={MIRROR_EXCLUDE_HINT} />

@@ -10,7 +10,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { MIRROR_EXCLUDE_MAX, MIRROR_PATH_MAX } from '../src/launcher/protocol.mjs';
-import { DEFAULT_MIRROR, isNormalAbsolute, validateMirror } from '../src/mirror.mjs';
+import { DEFAULT_MIRROR, isNormalAbsolute, rootHidesDrives, validateMirror } from '../src/mirror.mjs';
 
 // PINS THE DEFAULTS TO ONE PLACE, and to cc's own §11 row. The frontend renders
 // whatever this holds, served over REST, so a second list cannot appear.
@@ -180,4 +180,16 @@ test('an exclude covering the mirror root is refused; one outside it, or a prefi
 test('exclude entry order is preserved', () => {
   const exclude = ['/sys', '/proc', '/dev', '/var/tmp'];
   assert.deepEqual(validateMirror({ root: '/', exclude }).mirror.exclude, exclude);
+});
+
+// Invariant: the rule that a root cannot be listed on Windows applies to a VALID
+// mirror rooted at `/` and to nothing else, so a malformed value stays cc's to refuse.
+test('rootHidesDrives is true only for a valid mirror whose root is /', () => {
+  for (const m of [DEFAULT_MIRROR, { root: '/' }, { root: '/', exclude: [] }]) {
+    assert.equal(rootHidesDrives(m), true, JSON.stringify(m));
+  }
+  for (const m of [null, undefined, {}, '/', ['/'], { root: '/c' }, { root: '/c/Users/x' }, { root: '' },
+    { root: '/', exclude: 'x' }, { root: '/', exclude: ['relative'] }, { root: '/', exclude: ['/'] }]) {
+    assert.equal(rootHidesDrives(m), false, JSON.stringify(m ?? String(m)));
+  }
 });

@@ -536,3 +536,16 @@ test('an agent remote has target null and its secret in withheld', async (t) => 
   assert.deepEqual(r.config, {});
   assert.deepEqual(r.withheld, ['secret']);
 });
+
+// Invariant: json reports the mirror AS STORED and carries the host verdict that
+// says whether it is advertised; `mirrorWithheld` is the card's, not this view's.
+test('json keeps a Windows host\'s stored / and carries baseline.windowsHost', async (t) => {
+  const { call, store } = await withApi(t);
+  const mirror = { root: '/', exclude: ['/proc'] };
+  const baseline = { state: 'ok', fingerprint: 'f', missing: [], checkedAt: 'x', windowsHost: true };
+  await plant(store, remoteRecord('win', { kind: 'ssh', enabled: false, config: { host: 'box' }, mirror, baseline }));
+  const [win] = await remotesOf(call);
+  assert.deepEqual(win.mirror, mirror);
+  assert.equal(win.baseline.windowsHost, true);
+  assert.equal(Object.hasOwn(win, 'mirrorWithheld'), false);
+});

@@ -34,9 +34,11 @@ export interface WorkingRemote {
   config?: Record<string, unknown>;
   storedSecrets?: string[];
   mirror?: unknown;
+  /** The stored mirror is not advertised: it cannot work on this Windows host. */
+  mirrorWithheld?: boolean;
   /** The stored channel cap; absent means the default. Unknown because a hand edit can hold anything. */
   maxChannels?: unknown;
-  baseline?: { state: string; missing?: { capability: string; probe: string; detail: string }[] };
+  baseline?: { state: string; missing?: { capability: string; probe: string; detail: string }[]; windowsHost?: boolean };
   reachability?: { connected: boolean; detail?: string } | null;
   broken?: undefined;
 }

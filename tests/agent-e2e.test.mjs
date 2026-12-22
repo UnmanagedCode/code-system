@@ -409,3 +409,36 @@ test('with the channel on, derivations ride it (census > 0)', { skip }, async (t
   assert.ok(Number(m[1]) > 0, m[0]);
 });
 
+
+// Invariant: an agent remote is never asked its OS: a stored `/` with no verdict
+// goes out as stored, with the agent offline and online, and nothing runs on it.
+test('describeRemote for an agent remote sends a stored / and checks nothing', { skip }, async (t) => {
+  const store = await agentStore(t);
+  const secret = newSecret();
+  const mirror = { root: '/', exclude: ['/proc'] };
+  await writeRecord(store, agentRecord('ag', secret, { mirror }));
+  const broker = await startBroker(t, store);
+  // A `uname` on the agent's PATH that logs every call and claims Windows, so a
+  // check would show both in the log and in the frame.
+  const shim = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-uname-'));
+  t.after(() => fs.rm(shim, { recursive: true, force: true }));
+  const calls = path.join(shim, 'calls');
+  await fs.writeFile(path.join(shim, 'uname'),
+    `#!/bin/sh\necho called >> '${calls}'\necho MINGW64_NT\n`, { mode: 0o755 });
+  const l = await launcher(t, store);
+  const ask = async (id) => {
+    l.send({ type: 'describeRemote', id, remoteId: 'ag' });
+    return l.waitFor(f => f.id === id);
+  };
+  const sent = id => ({ type: 'remoteDescriptor', id, mirrorRoot: '/', exclude: ['/proc'] });
+
+  assert.deepEqual(await ask('offline'), sent('offline'));
+  startAgent(t, { address: broker.address, remoteId: 'ag', secret, env: { PATH: `${shim}:${process.env.PATH}` } });
+  await connected(broker.sock, 'ag');
+  assert.deepEqual(await ask('online'), sent('online'));
+  assert.equal(existsSync(calls), false, 'no check ran');
+  // NON-VACUOUS: a command on this agent does reach the shim.
+  exec(l, 'e', 'ag', { argv: ['uname', '-s'] });
+  await settled(l, 'e');
+  assert.equal(textOf(l, 'e'), 'MINGW64_NT\n');
+});

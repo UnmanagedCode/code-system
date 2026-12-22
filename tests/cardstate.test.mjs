@@ -17,7 +17,7 @@ import { kindDescriptors } from '../src/launcher/kinds/index.mjs';
 import {
   agentCommands, brokerLine, fillGenerated, generatedSent,
   GATE_COPY, STRIPE_COUNT, baselineNotice, gateCopy, own, cardAlert, configPayload, createDraft, editDraft, fieldLabel, gateStatus,
-  mirrorDraft, mirrorPayload, mirrorSummary, probeStatus, advancedOpenOnEdit, advancedSummary, registrationView,
+  mirrorDraft, mirrorNote, mirrorPayload, mirrorSummary, probeStatus, advancedOpenOnEdit, advancedSummary, registrationView,
   remotePath, routeFromSearch, searchForRoute, stripeClass, submitRequest, switchKind, maxChannelsPayload,
 } from '../frontend/src/lib/cardState.mjs';
 
@@ -514,4 +514,17 @@ test('maxChannels drafts and payloads', () => {
   assert.equal(advancedOpenOnEdit({ ...base, maxChannels: 8 }, DOCKER.configFields, DEFAULTS), true,
     'a stored cap opens Advanced');
   assert.equal(advancedOpenOnEdit(base, DOCKER.configFields, DEFAULTS), false);
+});
+
+// Invariant: the badge and the note follow `mirrorWithheld` alone — the backend
+// owns the rule, so a Windows verdict on its own changes nothing here.
+test('the withheld badge and note follow mirrorWithheld only', () => {
+  const mirror = { root: '/', exclude: [] };
+  const withheld = remote({ kind: 'ssh', mirror, mirrorWithheld: true });
+  assert.equal(mirrorSummary(withheld), 'no mirror (Windows)');
+  assert.match(mirrorNote(withheld), /runs Windows.*such as \/c/);
+  const windowsOnly = remote({ kind: 'ssh', mirror, baseline: { state: 'ok', windowsHost: true } });
+  assert.equal(mirrorSummary(windowsOnly), 'mirror /');
+  assert.equal(mirrorNote(windowsOnly), null);
+  assert.equal(mirrorNote(remote()), null);
 });
