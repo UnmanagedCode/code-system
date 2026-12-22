@@ -119,10 +119,11 @@ for (const [shell, transport] of SHELLS) {
     });
   }
 
-  // INVARIANT: a script killed midway is refused even when the transport reports
-  // exit status 0 for it.
+  // INVARIANT: a read whose script's own shell is killed midway is refused even
+  // when the transport reports exit status 0 for it.
   test(`${shell}: a read killed midway and reported as exit 0 is ETRANSPORT`, async (t) => {
     const env = await shimEnv(t, 'base64', `${BASE64} "$@" | ${HEAD} -c 1000\nkill -9 $PPID`);
+    const status = path.join(await freshDir(t), 'status');
     const run = runnerOf({
       ...transport,
       spawnPlan(config, req) {
@@ -131,7 +132,10 @@ for (const [shell, transport] of SHELLS) {
         // part of what the far side said.
         return {
           ...plan, file: '/bin/sh',
-          args: ['-c', 'exec 3>&2 2>/dev/null; "$@" 2>&3 3>&- & wait $!; exit 0', 'sh', plan.file, ...plan.args],
+          // `$?` there is the script's own shell's: 137 only if that was what
+          // died.
+          args: ['-c', `exec 3>&2 2>/dev/null; "$@" 2>&3 3>&- & wait $!; echo $? > '${status}'; exit 0`,
+            'sh', plan.file, ...plan.args],
           env,
         };
       },
@@ -140,6 +144,7 @@ for (const [shell, transport] of SHELLS) {
     const spying = async (req) => { const res = await run(req); reported = res.code; return res; };
     const e = await refusal(spying, { path: await fileOf(t, CONTENT) });
     assert.equal(reported, 0, 'the refusal did not come from the exit status');
+    assert.equal((await fs.readFile(status, 'utf8')).trim(), '137', "it killed the script's own shell");
     assert.equal(e.code, 'ETRANSPORT', e.message);
   });
 }
@@ -150,8 +155,12 @@ for (const [size, step] of [[1, 1], [57, 1], [1000, 17]]) {
     const data = bytes(size);
     const p = await fileOf(t, data);
     const run = runnerOf(host);
-    const full = (await run({ script: `printf 'CCSTAT 81a4 ${size} ${size}\\n'` })).stdout.length
-      + Math.ceil((size + 19) / 3) * 4 + Math.ceil((size + 19) / 57);
+    let full;
+    await readFileOp(async (req) => {
+      const res = await run(req);
+      full = res.stdout.length;
+      return res;
+    }, { path: p });
     let exact = 0;
     for (let n = 0; n <= full; n += (n >= full - 60 ? 1 : step)) {
       const cut = async (req) => {
@@ -174,6 +183,92 @@ test('a tagged refusal reported as exit 0 keeps its code', async () => {
     stderr: `CCERR-${/CCERR-([0-9a-f]+) /.exec(script)[1]} ENOENT\n/x: No such file or directory\n`,
   });
   await assert.rejects(readFileOp(canned, { path: '/x' }), (e) => e.code === 'ENOENT');
+});
+
+// ── foreign bytes on the script's stdout ─────────────────────────────
+
+/** A runner whose answer had its payload, the text after the header, rewritten. */
+function tampered(run, rewrite) {
+  return async (req) => {
+    const res = await run(req);
+    const nl = res.stdout.indexOf(0x0a) + 1;
+    const payload = rewrite(res.stdout.subarray(nl).toString('latin1'));
+    return { ...res, stdout: Buffer.concat([res.stdout.subarray(0, nl), Buffer.from(payload, 'latin1')]) };
+  };
+}
+
+const afterHeader = (text) => (payload) => text + payload;
+
+// Appended to what the payload DECODES to: text written behind `base64`'s
+// padding is dropped by the decoder and changes nothing.
+const appended = (extra) => (payload) =>
+  Buffer.concat([Buffer.from(payload, 'base64'), Buffer.from(extra)]).toString('base64');
+
+// INVARIANT: bytes something else wrote to the script's stdout are never
+// answered as the file's, whether ahead of the payload or behind it, and also
+// when they make up exactly what a short read is short of.
+const FOREIGN = [
+  ['appended to a short read', Buffer.from('aa'), 10, appended('abcdefghi')],
+  ['inserted ahead of a full read', bytes(1000), 1000, afterHeader('abcd')],
+  ['inserted ahead of a short read', Buffer.from('abc'), 10, afterHeader('abcd')],
+  ['making a short read exactly as long as a full one', Buffer.from('abc'), 10, appended('x'.repeat(7))],
+];
+for (const [what, data, length, rewrite] of FOREIGN) {
+  test(`foreign bytes ${what} are refused`, async (t) => {
+    const p = await fileOf(t, data);
+    await refusal(tampered(runnerOf(host), rewrite), { path: p, length });
+  });
+}
+
+// INVARIANT: only marks carrying this call's nonce prove anything.
+test('a payload is accepted only with marks carrying the nonce of the call', async () => {
+  const canned = (markOf) => async ({ script }) => {
+    const mark = markOf(/CCDONE-([0-9a-f]+)/.exec(script)[1]);
+    const payload = Buffer.from(`${mark}abc${mark}`).toString('base64');
+    return { code: 0, stdout: Buffer.from(`CCSTAT 81a4 3 10\n${payload}\n`), stderr: '' };
+  };
+  const req = { path: '/x', length: 10 };
+  const res = await readFileOp(canned((nonce) => `CCDONE-${nonce}`), req);
+  assert.equal(res.data.toString(), 'abc', 'the control: the right marks are accepted');
+  for (const markOf of [() => 'CCDONE', () => 'CCDONE-', () => 'CCDONE-000000000000']) {
+    await refusal(canned(markOf), req);
+  }
+});
+
+// INVARIANT: a `length` next to the file's size, in either direction and across
+// the mark's own length, answers exactly the file's bytes within it.
+const MARK_LENGTH = 'CCDONE-000000000000'.length;
+const NEAR = [0, 1, MARK_LENGTH - 1, MARK_LENGTH, MARK_LENGTH + 1,
+  2 * MARK_LENGTH - 1, 2 * MARK_LENGTH, 2 * MARK_LENGTH + 1];
+for (const [shell, transport] of SHELLS) {
+  test(`${shell}: lengths around the file size answer exactly`, async (t) => {
+    const data = bytes(100);
+    const p = await fileOf(t, data);
+    for (const k of NEAR) {
+      for (const length of [data.length - k, data.length + k]) {
+        const res = await readFileOp(runnerOf(transport), { path: p, length });
+        assert.deepEqual(res.data, data.subarray(0, length), `length ${length}`);
+      }
+    }
+  });
+}
+
+// INVARIANT: a non-zero exit refuses a read whose payload is complete and valid,
+// with the code its stderr calls for.
+test('a complete payload under a non-zero exit is refused by what stderr says', async (t) => {
+  const p = await fileOf(t, CONTENT);
+  const run = runnerOf(host);
+  for (const [stderr, code] of [
+    ['', 'ETRANSPORT'],
+    ['x: Permission denied\n', 'EACCES'],
+    ['x: Input/output error\n', 'EUNKNOWN'],
+    ['x: No such file or directory\n', 'EUNKNOWN'],
+    ['x: No such file or directory\ny: Permission denied\n', 'EUNKNOWN'],
+  ]) {
+    const failed = async (req) => ({ ...await run(req), code: 1, stderr });
+    const e = await refusal(failed, { path: p });
+    assert.equal(e.code, code, JSON.stringify(stderr));
+  }
 });
 
 // ── short reads that are correct ─────────────────────────────────────

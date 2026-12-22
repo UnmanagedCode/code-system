@@ -1172,6 +1172,7 @@ live('a read that fails is refused on the channel', async (t, d) => {
   await assertUnfinishedReadsRefused(makeRunner(tr, { container: box }, 'alpha', { channels: pool }), null);
   // mktemp, the write, four reads, rm.
   assert.equal(pool.stats().carried, 7, 'every op rode the channel');
+  assert.equal(pool.stats().channels, 1, 'no channel was reopened');
 });
 
 // ── terminals ────────────────────────────────────────────────────────

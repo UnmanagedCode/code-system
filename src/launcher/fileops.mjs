@@ -79,8 +79,9 @@ function refuseLine(nonce, code, fmt, arg) {
 // The completion mark, carrying the call's nonce. Exit status 0 is not proof
 // that a script reached its end, because some ssh servers (Win32-OpenSSH) report
 // it for one killed by SIGKILL. A write prints the mark as its last line. A read
-// puts it in the payload's byte stream behind the file's bytes, ahead of the
-// encoder, so that its arrival also proves `tail` and every later stage.
+// puts it in the payload's byte stream, ahead of the encoder, before the file's
+// bytes and again behind them: the second arrives only if `tail` and every later
+// stage succeeded, and the first shows that nothing was written ahead of them.
 const DONE_TAG = 'CCDONE';
 const doneMark = (nonce) => `${DONE_TAG}-${nonce}`;
 
@@ -124,8 +125,8 @@ export function buildReadScript({ path, offset = 0, length = null, maxBytes = MA
     `if [ "$want" -gt ${maxBytes} ]; then ${refuse('EFBIG', `%s bytes requested, above the ${maxBytes}-byte protocol cap`, '"$want"')}; fi`,
     `printf '${STAT_TAG} %s %s %s\\n' "$mode" "$size" "$want"`,
     // Nothing follows the pipeline, so the script's status is `base64`'s own.
-    `if [ "$want" -gt 0 ]; then { tail -c +${off + 1} -- "$p" && printf '${mark}'; }`
-      + ` | head -c $((want + ${mark.length})) | base64; fi`,
+    `if [ "$want" -gt 0 ]; then { printf '${mark}'; tail -c +${off + 1} -- "$p" && printf '${mark}'; }`
+      + ` | head -c $((want + ${2 * mark.length})) | base64; fi`,
   ].join('\n');
 }
 
@@ -288,16 +289,20 @@ function refuse(stderr, exitCode, nonce, fallbackMessage) {
 }
 
 // The file's bytes out of the encoded payload, or `null` when the whole range is
-// not proven to have arrived: either `want` bytes and more behind them, or the
-// mark at the end of what came, which is a real short read.
+// not proven to have arrived. Behind the opening mark there is either the closing
+// mark, last and after at most `want` bytes, or, where `head` cut the closing one
+// off, exactly `want` bytes and a mark's length. In that second case only the
+// count is proven.
 function completePayload(encoded, want, nonce) {
   if (want === 0) return Buffer.alloc(0);
   const mark = Buffer.from(doneMark(nonce));
   // The decoder ignores the line breaks `base64` wraps with.
   const got = Buffer.from(encoded.toString('latin1'), 'base64');
-  if (got.length >= want + mark.length) return got.subarray(0, want);
-  const end = got.length - mark.length;
-  return end >= 0 && got.subarray(end).equals(mark) ? got.subarray(0, end) : null;
+  if (!got.subarray(0, mark.length).equals(mark)) return null;
+  const body = got.subarray(mark.length);
+  const end = body.indexOf(mark);
+  if (end === -1) return body.length === want + mark.length ? body.subarray(0, want) : null;
+  return end === body.length - mark.length && end <= want ? body.subarray(0, end) : null;
 }
 
 // Never `ENOENT`: the script has already seen the file, and cc reads that code

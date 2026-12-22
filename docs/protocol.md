@@ -977,24 +977,34 @@ script's own, and the reads parse the first line.
 3. compute the requested extent; above `MAX_FILE_BYTES` refuse `EFBIG`
    **before transferring a byte**
 4. `CCSTAT <mode-hex> <size> <want>`, then, when `want` is above 0,
-   `{ tail -c +<off+1> && printf 'CCDONE-<nonce>'; } | head -c <want + mark length> | base64`
+   `{ printf <mark>; tail -c +<off+1> && printf <mark>; } | head -c <want + 2 × mark length> | base64`,
+   where `<mark>` is `CCDONE-<nonce>`
 
-**A read succeeds only when the bytes prove that the whole range arrived.** The
-end mark `CCDONE-<nonce>` sits in the byte stream behind the file's bytes and
-ahead of `base64`, so it can only arrive behind all of them: it covers `tail`,
-`head`, `base64`, the shell and the transport, without relying on the exit
-status (some ssh servers report 0 for a script killed by SIGKILL). The nonce is
-per call, so file content cannot forge the mark.
+**A read succeeds only when the payload proves that the range arrived**, whatever
+the exit status says (some ssh servers report 0 for a script killed by SIGKILL).
+The mark sits in the byte stream ahead of `base64`, before the file's bytes and
+again behind them. The nonce is per call, so file content cannot forge it. The
+decoded payload must start with the mark; the **body** is what follows.
 
-| Decoded payload | Meaning | Answer |
+| Body | Meaning | Answer |
 |---|---|---|
-| at least `want` + mark length | the file had `want` bytes or more | the first `want` bytes |
-| fewer, ending in the mark | `tail` reached the end of the file without an error | everything before the mark |
-| anything else | `tail` failed, or something was killed or cut | **refused** |
+| holds the mark, at its very end, with at most `want` bytes before it | `tail` reached the end of the file without an error | the bytes before the mark |
+| holds no mark, and is exactly `want` + mark length long | `head` filled its limit | the first `want` bytes |
+| anything else, or no opening mark | `tail` failed, something was killed or cut, or something else wrote to stdout | **refused** |
 
-A non-zero exit status refuses the read even when the data looks complete. A
-read is also refused when the file becomes unreadable within the mark's length
-past the requested range.
+A non-zero exit status refuses the read even when the payload passes. A read is
+also refused when the file becomes unreadable within the mark's length past the
+requested range.
+
+**What this does not prove** is that nothing else wrote into the payload:
+
+| Accepted although wrong | Needs |
+|---|---|
+| foreign bytes inside a short answer | a write by another process partway through a payload, leaving both marks intact and at most `want` bytes between them |
+| a body with no closing mark whose content is not the file's | losses and foreign writes that leave exactly `want` + mark length bytes, since only the count is checked there |
+
+Foreign output that the base64 decoder drops (characters outside its alphabet,
+or anything behind its padding) changes no byte of the answer.
 
 | Short read that succeeds | Answer |
 |---|---|
@@ -1071,8 +1081,8 @@ what is on stderr:
 
 | stderr | Code |
 |---|---|
-| contains "Permission denied" | `EACCES` |
-| any other text (I/O error, device busy, a shell's "Killed") | `EUNKNOWN`, with the text in the message |
+| `classifyStderr`'s first match is `EACCES`: "Permission denied" without "No such file or directory" | `EACCES` |
+| any other text (I/O error, device busy, a shell's "Killed", both messages above) | `EUNKNOWN`, with the text in the message |
 | empty (killed, or the output was cut) | `ETRANSPORT` |
 
 It is never `ENOENT`: the script has already seen the file, cc reads `ENOENT` as
