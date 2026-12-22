@@ -555,8 +555,8 @@ test('the inherited exclusive write keeps BOTH its pre-check and its `set -C`', 
   assert.match(script, /^set -C$/m, 'and the noclobber guard that closes the race');
   assert.ok(script.indexOf('set -C') < script.indexOf('} > "$p"'),
     'the guard must precede the redirect it protects');
-  // Absent from the plain branch, or every plain write would refuse.
-  assert.doesNotMatch(buildWriteScript({ bytes: 1, path: '/tmp/x', nonce: 'abc123' }), /set -C/);
+  // Not shell-wide in the plain branch, or every plain write would refuse.
+  assert.doesNotMatch(buildWriteScript({ bytes: 1, path: '/tmp/x', nonce: 'abc123' }), /^set -C$/m);
 });
 
 // ── U12: classifyFailure ─────────────────────────────────────────────

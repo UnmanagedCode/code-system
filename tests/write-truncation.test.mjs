@@ -209,7 +209,8 @@ async function until(pred) {
 }
 
 // INVARIANT: `atomic` and plain targets survive the script being killed before
-// it publishes. A stray temp file is allowed.
+// it publishes (a stray temp file is allowed), and the plain staging file, which
+// sits in a shared directory, is readable by its owner alone.
 for (const mode of ['atomic', 'plain']) {
   test(`${mode} write killed with a prefix landed leaves the target`, async (t) => {
     const store = await tempStore();
@@ -225,7 +226,7 @@ for (const mode of ['atomic', 'plain']) {
         return {
           ...plan,
           file: '/bin/sh',
-          args: ['-c', '{ head -c "$1"; sleep 30; } | { shift; "$@"; }', 'sh', String(MID), plan.file, ...plan.args],
+          args: ['-c', 'umask 022; { head -c "$1"; sleep 30; } | { shift; "$@"; }', 'sh', String(MID), plan.file, ...plan.args],
         };
       },
     };
@@ -239,6 +240,7 @@ for (const mode of ['atomic', 'plain']) {
     const [temp] = rec.staged;
     t.after(() => fs.rm(temp, { force: true }));
     await until(async () => await size(temp) > 0);
+    if (mode === 'plain') assert.equal((await fs.stat(temp)).mode & 0o7777, 0o600);
     kill();
     assert.ok(await outcome, 'a killed write is not a success');
     assert.equal(await fs.readFile(target, 'utf8'), ORIGINAL);
@@ -257,7 +259,7 @@ test('the exclusive noclobber branch refuses without deleting the file it found'
   await fs.writeFile(target, ORIGINAL);
   const script = buildWriteScript({ path: target, bytes: PAYLOAD.length, exclusive: true, nonce: 'n0' });
   const lines = script.split('\n');
-  const unguarded = lines.filter(l => !l.startsWith('if [ -e "$p" ]; then printf'));
+  const unguarded = lines.filter(l => !(l.startsWith('if [ -e "$p" ]') && l.includes('printf')));
   assert.equal(unguarded.length, lines.length - 1, 'exactly the pre-check was removed');
   const res = await makeRunner(host, {}, null)({
     script: unguarded.join('\n'), stdinData: Buffer.from(PAYLOAD.toString('base64')),
@@ -351,3 +353,192 @@ for (const mode of Object.keys(MODES)) {
       }
     });
 }
+
+// ── exit status 0 is not completion ──────────────────────────────────
+
+/** Runs the plan's command as a child of `script`, which decides what is said. */
+const around = (script, env) => ({
+  ...host,
+  spawnPlan(config, req) {
+    const plan = host.spawnPlan(config, req);
+    return { ...plan, file: '/bin/sh', args: ['-c', script, 'sh', plan.file, ...plan.args], ...(env ? { env } : {}) };
+  },
+});
+
+/** An existing target (none for `exclusive`), removed with its directory. */
+async function targetFor(t, mode) {
+  const dir = await freshDir(t);
+  const target = path.join(dir, 'target');
+  if (mode !== 'exclusive') {
+    await fs.writeFile(target, ORIGINAL);
+    await fs.chmod(target, ORIGINAL_MODE);
+  }
+  return { dir, target };
+}
+
+// INVARIANT: a script that was killed is never a success, even from a transport
+// that reports exit status 0 for it.
+for (const mode of Object.keys(MODES)) {
+  test(`${mode} write killed mid-transfer and reported as exit 0 is refused`, async (t) => {
+    const shims = await freshDir(t);
+    // Decodes part of the payload, then SIGKILLs the script that ran it.
+    await fs.writeFile(path.join(shims, 'base64'),
+      `#!/bin/sh\n${realBase64} "$@" | head -c 1000\nkill -9 $PPID\n`, { mode: 0o755 });
+    const run = makeRunner(around('"$@"; exit 0', { ...process.env, PATH: `${shims}:${process.env.PATH}` }), {}, null);
+    const { target } = await targetFor(t, mode);
+    const rec = recording(run);
+    t.after(async () => { for (const s of rec.staged) await fs.rm(s, { force: true }); });
+    let reported;
+    const spying = async (req) => { const res = await rec.run(req); reported = res.code; return res; };
+    await assert.rejects(writeFileOp(spying, { path: target, data: PAYLOAD, ...MODES[mode] }),
+      (e) => { assert.equal(e.code, 'ETRANSPORT', e.message); assert.match(e.message, /did not report completion/); return true; });
+    assert.equal(reported, 0, 'the refusal did not come from the exit status');
+    if (mode !== 'exclusive') {
+      assert.equal(await fs.readFile(target, 'utf8'), ORIGINAL);
+      assert.equal((await fs.stat(target)).mode & 0o7777, ORIGINAL_MODE);
+    }
+  });
+}
+
+// INVARIANT: only this write's own completion line counts; anything else on
+// stdout does not.
+test('exit 0 with unrelated stdout is refused', async () => {
+  const chatty = async () => ({ code: 0, stdout: Buffer.from('Welcome\nCCDONE-000000000000\n'), stderr: '' });
+  await assert.rejects(writeFileOp(chatty, { path: '/x', data: Buffer.from('x') }),
+    (e) => e.code === 'ETRANSPORT');
+});
+
+// INVARIANT: text a login shell prints ahead of the script, even without a
+// newline, does not hide the completion line.
+for (const mode of Object.keys(MODES)) {
+  test(`${mode} write succeeds behind a login banner`, async (t) => {
+    const target = path.join(await freshDir(t), 'target');
+    const run = makeRunner(around(`printf 'Welcome to the host'; exec "$@"`), {}, null);
+    await writeFileOp(run, { path: target, data: PAYLOAD, ...MODES[mode] });
+    assert.deepEqual(await fs.readFile(target), PAYLOAD);
+  });
+}
+
+// ── the staging path, and a dangling target ──────────────────────────
+
+const SHELLS = [['sh', plainRun], ...(existsSync('/bin/bash') ? [['bash', makeRunner(bashHost, {}, null)]] : [])];
+
+/** Puts an entry at the staging path a plain write names, before it runs. */
+function planting(run, plant) {
+  const staged = [];
+  return {
+    staged,
+    run: async (req) => {
+      const t = /^t='(.*)'$/m.exec(req.script)[1];
+      staged.push(t);
+      await plant(t);
+      return run(req);
+    },
+  };
+}
+
+const PLANTS = [
+  ['a symlink to the target', (entry, target) => fs.symlink(target, entry),
+    async (entry, target) => assert.equal(await fs.readlink(entry), target)],
+  ['a symlink to a device', (entry) => fs.symlink('/dev/null', entry),
+    async (entry) => assert.equal(await fs.readlink(entry), '/dev/null')],
+  ['a regular file', (entry) => fs.writeFile(entry, 'theirs'),
+    async (entry) => assert.equal(await fs.readFile(entry, 'utf8'), 'theirs')],
+];
+
+// INVARIANT: a plain write never writes to, or deletes, an entry already at its
+// staging path, and leaves the target alone.
+for (const [shell, run] of SHELLS) {
+  for (const [what, plant, intact] of PLANTS) {
+    test(`plain write under ${shell} refuses a staging path that is ${what}`, async (t) => {
+      const { target } = await targetFor(t, 'plain');
+      const planted = planting(run, (entry) => plant(entry, target));
+      t.after(async () => { for (const s of planted.staged) await fs.rm(s, { force: true }); });
+      await assert.rejects(writeFileOp(planted.run, { path: target, data: PAYLOAD }),
+        (e) => { assert.equal(e.code, 'EUNKNOWN', e.message); return true; });
+      await intact(planted.staged[0], target);
+      assert.equal(await fs.readFile(target, 'utf8'), ORIGINAL);
+    });
+  }
+
+  // INVARIANT: the open itself is exclusive, so an entry that appears after the
+  // existence test is still not followed.
+  test(`plain write under ${shell}: noclobber alone refuses a planted symlink`, async (t) => {
+    const { target } = await targetFor(t, 'plain');
+    const guard = '[ ! -e "$t" ] && [ ! -L "$t" ] && ';
+    // Checked outside the runner: thrown in there, it would pass as the
+    // rejection this test expects.
+    let removed = false;
+    const planted = planting((req) => {
+      removed = req.script.includes(guard);
+      return run({ ...req, script: req.script.replace(guard, '') });
+    }, (entry) => fs.symlink(target, entry));
+    t.after(async () => { for (const s of planted.staged) await fs.rm(s, { force: true }); });
+    await assert.rejects(writeFileOp(planted.run, { path: target, data: PAYLOAD }),
+      (e) => { assert.equal(e.code, 'EUNKNOWN', e.message); return true; });
+    assert.equal(removed, true, 'the existence test was there to remove');
+    assert.equal(await fs.readlink(planted.staged[0]), target);
+    assert.equal(await fs.readFile(target, 'utf8'), ORIGINAL);
+  });
+
+  // INVARIANT: `exclusive` treats a dangling symlink as existing — `EEXIST`,
+  // the link left alone and nothing created through it — both at the pre-check
+  // and at the noclobber refusal behind it.
+  for (const guarded of [true, false]) {
+    test(`exclusive write under ${shell} over a dangling symlink, ${guarded ? 'whole script' : 'pre-check removed'}`,
+      async (t) => {
+        const dir = await freshDir(t);
+        const link = path.join(dir, 'link');
+        await fs.symlink(path.join(dir, 'gone'), link);
+        let removed = 0;
+        const unguard = (req) => {
+          if (guarded) return run(req);
+          const lines = req.script.split('\n');
+          const kept = lines.filter(l => !(l.startsWith('if [ -e "$p" ]') && l.includes('printf')));
+          removed = lines.length - kept.length;
+          return run({ ...req, script: kept.join('\n') });
+        };
+        await assert.rejects(writeFileOp(unguard, { path: link, data: PAYLOAD, exclusive: true }),
+          (e) => { assert.equal(e.code, 'EEXIST', e.message); return true; });
+        assert.equal(removed, guarded ? 0 : 1);
+        assert.deepEqual(await fs.readdir(dir), ['link']);
+        assert.equal(await fs.readlink(link), path.join(dir, 'gone'));
+      });
+  }
+}
+
+// ── the rest of the write's contract ─────────────────────────────────
+
+// INVARIANT: no caller can build a script that skips the size check.
+test('buildWriteScript throws without a whole, non-negative payload size', () => {
+  for (const bytes of [undefined, -1, 1.5, NaN, '5']) {
+    assert.throws(() => buildWriteScript({ path: '/tmp/x', bytes, nonce: 'n0' }), TypeError, String(bytes));
+  }
+});
+
+// INVARIANT: a copy that fails is reported, removes the staging file, and never
+// removes or replaces the target. Its bytes are not asserted: the redirect has
+// truncated it before `cat` runs.
+test('plain write with a failing cat removes the staging file and keeps the target entry', async (t) => {
+  const run = await shimmed(t, 'cat', 'exit 1');
+  const { dir, target } = await targetFor(t, 'plain');
+  const before = await fs.stat(target);
+  const rec = recording(run);
+  await assert.rejects(writeFileOp(rec.run, { path: target, data: PAYLOAD }));
+  assert.equal(rec.staged.length, 1);
+  assert.equal(await exists(rec.staged[0]), false, 'the staging file was left behind');
+  assert.deepEqual(await fs.readdir(dir), ['target']);
+  const after = await fs.stat(target);
+  assert.deepEqual([after.ino, after.mode], [before.ino, before.mode]);
+});
+
+// INVARIANT: an explicit mode on a plain write is applied, to a new file and
+// over an existing one.
+test('a plain write honours an explicit mode', async (t) => {
+  const { dir, target } = await targetFor(t, 'plain');
+  const made = path.join(dir, 'made');
+  for (const [p, mode] of [[made, 0o100640], [target, 0o100604]]) {
+    await writeFileOp(plainRun, { path: p, data: PAYLOAD, mode });
+    assert.equal((await fs.stat(p)).mode & 0o7777, mode & 0o7777);
+  }
+});

@@ -242,8 +242,9 @@ test('the exclusive write is guarded by set -C, not only by the pre-check', () =
   assert.notEqual(guard, -1, 'the exclusive branch must set noclobber');
   assert.ok(guard < redirect, 'and must set it BEFORE the redirect it protects');
   // The plain branch must NOT be guarded — a plain write overwrites by design.
+  // Its own `set -C` is confined to the subshell that opens the staging file.
   const plain = buildWriteScript({ bytes: 1, path: '/tmp/x', nonce: 'n0' });
-  assert.equal(plain.includes('set -C'), false);
+  assert.doesNotMatch(plain, /^set -C$/m);
 });
 
 test('the shell we run scripts with really honours noclobber', async (t) => {

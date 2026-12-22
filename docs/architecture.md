@@ -1188,9 +1188,11 @@ and **each chunk's write callback re-arms the timer** — the callback, not
 end.
 
 **What a kill mid-transfer would leave behind**, since that is what sets the
-severity: an **atomic** or **plain** write receives into a temp file, so the
-target is **intact** and the temp file stray; an **exclusive** write decodes
-straight into the new file, so a **partial** one may remain. The cleanups in
+severity: an **atomic** or **plain** write receives into a temp file, so a kill
+while it is receiving leaves the target **intact** and the temp file stray (a
+plain write then copies over the target, and that step has no such guarantee);
+an **exclusive** write decodes straight into the new file, so a **partial** one
+may remain. The cleanups in
 `buildWriteScript` run on a failed step, not on a SIGKILL. The whole table is in
 `docs/protocol.md` → "What an abandoned write leaves behind".
 

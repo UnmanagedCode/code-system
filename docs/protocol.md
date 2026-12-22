@@ -989,8 +989,10 @@ with the base64 riding on the command's **stdin** (never argv):
 | plain | decode to `/tmp/cc-write-<random>` (mode 0600), check the size, `cat` over the target, delete the temp file. Writing over the target keeps its mode, inode and symlink, as `fs.writeFile` does |
 | `atomic` + `exclusive` | **refused** — an atomic write ends in a rename, which overwrites by definition |
 
-**Every mode checks that the whole payload arrived** before it publishes
-(`stat -c %s` against the decoded size the host put in the script). A transfer
+**Every mode checks that the whole payload arrived** (`stat -c %s` against the
+decoded size the host put in the script): `atomic` and plain before they touch
+the target, `exclusive` on the new file it received into, which is visible while
+it is being received and is deleted if the check fails. A transfer
 cut mid-way is an ordinary end of input on the far side, and `base64 -d` exits 0
 when the cut falls on a 4-character boundary, so its exit status proves nothing.
 The check fails closed: a `stat` that cannot answer refuses the write.
@@ -1008,7 +1010,15 @@ against that.
 
 **A plain write needs a writable `/tmp` with room for the payload**, and fails
 with the target untouched otherwise. It stages there and not beside the target,
-whose directory may be unwritable.
+whose directory may be unwritable. An entry already at the staging path, of any
+kind, is refused `EUNKNOWN` and neither written to nor deleted.
+
+**A write succeeds only when the script reports completion**: exit status 0 AND
+the line `CCDONE-<nonce>`, which the script prints after its last step, matched
+anywhere in stdout (a login shell may print a banner). The exit status alone is
+not enough, because some ssh servers report 0 for a script killed by SIGKILL.
+Exit 0 without the line is `ETRANSPORT`: the write did not report completion,
+and the target may or may not have been written.
 
 ### How a failure becomes a code
 
@@ -1049,10 +1059,11 @@ nonexistent" on dash and "No such file or directory" on bash).
 ### What `exclusive` does and does not guarantee
 
 `set -C` is the shell's `O_EXCL`, and it was measured honoured by both dash and
-bash on this host. One gap is **stated rather than claimed away**:
+bash on this host. A dangling symlink counts as existing: `EEXIST`, and the
+link is left alone. Two gaps are **stated rather than claimed away**:
 
 - **The residual exposure is a RACE, not a routine truncation — now scoped, and
-  accepted rather than hardened.** The script's `[ -e "$p" ]` pre-check is a
+  accepted rather than hardened.** The script's `-e` / `-L` pre-check is a
   plain `test` that **no shell can ignore**, so a file that already exists when
   the write starts is refused whatever the target shell does about `noclobber`.
   That is pinned on the bytes themselves by `tests/ssh-live.test.mjs` →
@@ -1069,6 +1080,9 @@ bash on this host. One gap is **stated rather than claimed away**:
   further was rejected: it is shared by every kind, and no measurement here
   calls its write primitive wrong. The tooling-baseline probe is where a
   per-target check would belong.
+- **Cleanup and the size check go by name.** If another process replaces the
+  file while the write is in flight, a failing write can remove the replacement,
+  and a passing size check can accept it.
 
 ### What an abandoned write leaves behind
 
