@@ -203,18 +203,24 @@ const END = 'CCEND';
  * token and the unmodified `buildReapScript` kills one op without touching the
  * channel or any other op on it.
  *
+ * THE SHELL'S OWN STDERR IS DISCARDED WHILE THE OP RUNS, and the op writes to
+ * the real one, duplicated on fd 3 and closed again for the op itself. When an
+ * op is killed, bash writes the whole command there, token and script included,
+ * and the script's own "No such file or directory" would be read as the op's
+ * ENOENT. The redirect is on a group INSIDE the compound command, so both end
+ * markers go to the real stderr.
+ *
  * @param {{nonce:string, token:string, script:string, payloadBytes:number|null}} o
  */
 export function buildOpCommand({ nonce, token, script, payloadBytes = null }) {
   const q = shellQuote(script);
   const parts = [];
-  if (payloadBytes !== null) {
-    parts.push(`printf '\\n${RDY}-${nonce}\\n'`);
-    parts.push(`head -c ${payloadBytes} | ${TOKEN_VAR}=${token} /bin/sh -c ${q}`);
-  } else {
-    parts.push(`${TOKEN_VAR}=${token} /bin/sh -c ${q} < /dev/null`);
-  }
-  parts.push('rc=$?');
+  const op = `${TOKEN_VAR}=${token} /bin/sh -c ${q}`;
+  const run = payloadBytes !== null
+    ? `head -c ${payloadBytes} 2>&3 3>&- | ${op} 2>&3 3>&-`
+    : `${op} < /dev/null 2>&3 3>&-`;
+  if (payloadBytes !== null) parts.push(`printf '\\n${RDY}-${nonce}\\n'`);
+  parts.push(`{ ${run}; rc=$?; } 3>&2 2>/dev/null`);
   // TWO SENTINELS, ONE PER STREAM, each printed with a leading newline so it
   // starts a line. `Scan` matches the marker without that newline, because bash
   // writes it separately and a leftover writer can land between the two. The
@@ -362,6 +368,10 @@ export class ChannelPool {
    * and the watchdog, `ETRANSPORT` on death and never-retried all apply.
    *
    * `onDispatch()` is called synchronously when the op is written to a channel.
+ *
+ * `onLost()` is called once if the channel dies with this op unfinished, so the
+ * op may still be running on the far side: its owner reaps it. Not at
+ * `close()`, where the launcher has already reaped every op it holds.
    *
    * `maxChannels` IS THIS REMOTE'S CAP, read off its record on every request
    * frame, so a change applies from the next op with no relaunch. Sanitised by
@@ -372,7 +382,7 @@ export class ChannelPool {
   tryRun({
     config, remoteId = null, script, stdinData = null, token,
     signal = null, collect = true, onStdout = null, onStderr = null, maxChannels = undefined,
-    onDispatch = null,
+    onDispatch = null, onLost = null,
   }) {
     if (!this.#enabled || this.#closed) return null;
     let plan;
@@ -381,7 +391,7 @@ export class ChannelPool {
     if (!plan) return null;
     this.#n.admitted += 1;
     const startedAt = this.#now();
-    const opts = { script, stdinData, token, signal, collect, onStdout, onStderr, onDispatch };
+    const opts = { script, stdinData, token, signal, collect, onStdout, onStderr, onDispatch, onLost };
 
     const cap = channelCapOf(maxChannels, this.#maxPerTarget);
     const bucket = this.#bucketFor(plan);
@@ -622,6 +632,7 @@ export class ChannelPool {
 
   #dispatch(ch, {
     script, stdinData = null, token, signal = null, collect = true, onStdout = null, onStderr = null,
+    onLost = null,
   }) {
     const nonce = makeNonce();
     return new Promise((resolve, reject) => {
@@ -630,6 +641,7 @@ export class ChannelPool {
         collect,
         onStdout,
         onStderr,
+        onLost,
         out: new Scan(`${END}-${nonce} `),
         err: new Scan(`${END}-${nonce}\n`),
         rdy: stdinData ? new Scan(`${RDY}-${nonce}\n`) : null,
@@ -855,6 +867,8 @@ export class ChannelPool {
       op.settled = true;
       if (op.signal && op.onAbort) op.signal.removeEventListener('abort', op.onAbort);
       if (!op.orphaned) op.reject(new ProtocolError('ETRANSPORT', `the held-open channel failed: ${why}`));
+      // A far side does not end a running command because its client has gone.
+      if (!this.#closed) op.onLost?.();
     }
     try { ch.proc.stdin.end(); } catch { /* already gone */ }
     try { ch.proc.kill('SIGKILL'); } catch { /* already gone */ }

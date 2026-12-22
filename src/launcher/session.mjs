@@ -447,6 +447,8 @@ export class Session {
       // WITHDRAWS the op while it is queued; never aborted once `dispatched`.
       ac: new AbortController(),
       dispatched: false,
+      // Set by `#detach`: its command must be left running, lost or not.
+      spared: false,
       // The signal a queued op was terminated with, for its `exit` frame.
       signalName: null,
       release: () => this.#spawnExec(f, id, remote, req),
@@ -470,6 +472,7 @@ export class Session {
       onStderr: (b) => this.#channelChunk(id, state, 'stderr', b),
       signal: state.ac.signal,
       onDispatch: () => { state.dispatched = true; },
+      onLost: () => { if (!state.spared) void this.#reap(state); },
     });
     if (!run) return false;
     this.#execs.set(id, state);
@@ -673,6 +676,7 @@ export class Session {
     // A QUEUED channel exec has not started, so there is nothing to leave
     // running: withdraw it, or it would run later with nobody listening.
     if (state.channel && !state.dispatched) state.ac.abort();
+    state.spared = true;
     // NOT HYGIENE. `state.closed` stops an expired deadline signalling and
     // answering, but `#terminate` sends the reap regardless, which would kill
     // the command this frame spares.
@@ -715,6 +719,7 @@ export class Session {
       channels: this.#channels,
       // Captured at open: a file op uses the cap its frame resolved.
       maxChannels: remote?.maxChannels,
+      onLost: () => void this.#reap(op),
     });
     return { op, runner };
   }

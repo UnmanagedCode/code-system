@@ -8,12 +8,14 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { promises as fs } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import * as channel from '../src/launcher/channel.mjs';
 import { CHANNEL_CAP, ChannelPool, buildOpCommand, validateMaxChannels } from '../src/launcher/channel.mjs';
-import { makeNonce, readFileOp, writeFileOp } from '../src/launcher/fileops.mjs';
+import { makeNonce, readFileOp, shellQuote, writeFileOp } from '../src/launcher/fileops.mjs';
+import { buildReapScript } from '../src/launcher/kinds/reapscript.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 
 // A Transport offering a channel that is just this machine's `/bin/sh` — which
@@ -115,7 +117,7 @@ test('the op command frames by byte count with a per-call nonce and a per-op tok
   const withPayload = buildOpCommand({ nonce: a, token: 'TOK', script: 'cat', payloadBytes: 1234 });
   assert.match(withPayload, /printf '\\nCCRDY-/, 'the ready marker precedes a payload');
   assert.ok(withPayload.includes(`CCRDY-${a}`), 'and carries this call\'s nonce');
-  assert.ok(withPayload.includes('head -c 1234 |'), 'the payload is framed by exact byte count');
+  assert.match(withPayload, /head -c 1234 [^|;]*\|/, 'the payload is framed by exact byte count');
   assert.ok(withPayload.includes('CC_EXEC_TOKEN=TOK /bin/sh -c'),
     'the token is the COMMAND\'s env prefix, so it reaches the op tree and not the channel shell');
   assert.ok(withPayload.includes(`CCEND-${a} %s`), 'the stdout sentinel carries the exit code');
@@ -680,3 +682,103 @@ test('the scanner finds a marker with bytes between its newline and it', () => {
     assert.equal(got.rest, '137\n', where);
   }
 });
+
+// ── the shell's own stderr ───────────────────────────────────────────
+
+// A pool whose channel is `file`, with `env` for its environment.
+function shellPool(t, file, env = undefined) {
+  const transport = { ...shTransport, channelPlan: () => ({ file, args: [], env }) };
+  const p = new ChannelPool({ transport });
+  t.after(() => p.close());
+  return { p, transport };
+}
+
+// PINS that an op killed from outside is never reported as a missing file: bash
+// writes the killed command's whole text, token and script included, to its own
+// stderr, and that text holds "No such file or directory".
+test('a file op whose shell is killed never reads as a missing file, and carries no token or script text', async (t) => {
+  if (!existsSync('/bin/bash')) { t.skip('no /bin/bash'); return; }
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-killed-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const at = (name) => path.join(dir, name);
+  await fs.mkdir(at('bin'));
+  // `base64` is a stage of the read and of both writes. While `slow` exists it
+  // says it is running and waits, bounded, to be killed with its op.
+  await fs.writeFile(at('bin/base64'), [
+    '#!/bin/sh',
+    `if [ -e ${shellQuote(at('slow'))} ]; then : > ${shellQuote(at('running'))}; i=0;`
+      + ` while [ -e ${shellQuote(at('slow'))} ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done; fi`,
+    'exec /usr/bin/base64 "$@"',
+    '',
+  ].join('\n'), { mode: 0o755 });
+  const { p, transport } = shellPool(t, '/bin/bash', { ...process.env, PATH: `${at('bin')}:${process.env.PATH}` });
+  await fs.writeFile(at('file'), 'content');
+
+  // A cut read with nothing on stderr is ETRANSPORT, a cut write EUNKNOWN.
+  const ops = [
+    ['read', 'ETRANSPORT', (run) => readFileOp(run, { path: at('file') })],
+    ['atomic write', 'EUNKNOWN', (run) => writeFileOp(run, { path: at('atomic'), data: Buffer.from('x'), atomic: true })],
+    ['plain write', 'EUNKNOWN', (run) => writeFileOp(run, { path: at('plain'), data: Buffer.from('x') })],
+  ];
+  for (const [what, code, op] of ops) {
+    const token = `feedfacefeedface${what.length}`;
+    await fs.writeFile(at('slow'), '');
+    await fs.rm(at('running'), { force: true });
+    const failed = op(makeRunner(transport, {}, 'r1', { channels: p, token })).then(() => null, e => e);
+    assert.ok(await until(() => existsSync(at('running'))), `${what}: the op is running`);
+    execFileSync('/bin/sh', ['-c', buildReapScript(token)]);
+    const err = await failed;
+    await fs.rm(at('slow'), { force: true });
+    assert.equal(err?.code, code, `${what}: ${err?.message}`);
+    const said = `${err.message}\n${err.stderr ?? ''}`;
+    assert.doesNotMatch(said, new RegExp(`${token}|CC_EXEC_TOKEN|/bin/sh -c`), `${what}: ${said}`);
+  }
+});
+
+// PINS that the framing carries an op unchanged on both shells: its exit code,
+// both streams, its payload, and its own use of fd 3, which the framing borrows.
+for (const shell of ['/bin/sh', '/bin/bash']) {
+  test(`the framing on ${shell} carries exit codes, both streams, a payload and fd 3`, async (t) => {
+    if (!existsSync(shell)) { t.skip(`no ${shell}`); return; }
+    const { p } = shellPool(t, shell);
+    const both = await onChannel(p, { script: 'printf out; printf err >&2; exit 3' });
+    assert.deepEqual([both.code, both.stdout.toString(), both.stderr], [3, 'out', 'err']);
+    const payload = Buffer.alloc(200 * 1024, 0x62);
+    const piped = await onChannel(p, { script: 'cat; printf e >&2', stdinData: payload });
+    assert.deepEqual([piped.code, piped.stderr], [0, 'e']);
+    assert.deepEqual(piped.stdout, payload);
+    const fd3 = await onChannel(p, { script: '[ -e /proc/$$/fd/3 ] && echo inherited; exec 3>&1; echo via3 >&3' });
+    assert.deepEqual([fd3.code, fd3.stdout.toString(), fd3.stderr], [0, 'via3\n', '']);
+    const missing = await onChannel(p, { script: '/nonexistent/tool' });
+    assert.equal(missing.code, 127);
+    assert.match(missing.stderr, /nonexistent\/tool.*not found|nonexistent\/tool: No such file/);
+    // A payload op that fails without reading its payload says why, and the
+    // next op is clean.
+    const refused = await onChannel(p, { script: 'echo refused >&2; exit 4', stdinData: payload });
+    assert.equal(refused.code, 4);
+    assert.match(refused.stderr, /^refused$/m);
+    assert.doesNotMatch(refused.stderr, /CC_EXEC_TOKEN/);
+    assert.equal((await onChannel(p, { script: 'printf clean' })).stdout.toString(), 'clean');
+  });
+
+  // PINS that a command the SHELL cannot start still says so on the op's stderr:
+  // a missing `head`, and a missing interpreter for the op itself.
+  test(`a command ${shell} cannot start is reported on the op\'s stderr`, async (t) => {
+    if (!existsSync(shell)) { t.skip(`no ${shell}`); return; }
+    const empty = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-nopath-'));
+    t.after(() => fs.rm(empty, { recursive: true, force: true }));
+    const { p } = shellPool(t, shell, { PATH: empty });
+    const noHead = await onChannel(p, { script: 'read x || exit 9', stdinData: Buffer.from('abc') });
+    assert.equal(noHead.code, 9, 'the op ran, with no input');
+    assert.match(noHead.stderr, /head.*not found/);
+
+    const nonce = makeNonce();
+    for (const payloadBytes of [null, 0]) {
+      const text = buildOpCommand({ nonce, token: 'tok', script: ':', payloadBytes })
+        .replace('/bin/sh -c', '/nonexistent/sh -c');
+      const run = spawnSync(shell, { input: text, encoding: 'utf8' });
+      assert.match(run.stdout, new RegExp(`CCEND-${nonce} 127\\n`), `payload ${payloadBytes}`);
+      assert.match(run.stderr, /nonexistent\/sh.*(not found|No such file)[\s\S]*CCEND-/, `payload ${payloadBytes}`);
+    }
+  });
+}

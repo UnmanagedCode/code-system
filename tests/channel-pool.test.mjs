@@ -714,6 +714,48 @@ test('a killed op settles by its marker while its leftovers are still writing', 
   assert.deepEqual(outcomes, Array.from({ length: 40 }, () => '137 clean|'));
 });
 
+// ── the lost op ──────────────────────────────────────────────────────
+
+// PINS that every op that may still be running on the far side is reported lost,
+// exactly once: its channel's client killed, the watchdog, and a cancelled op
+// that never ended.
+test('onLost fires once for a killed client, a watchdog kill and a cancelled op that never ends', async (t) => {
+  const r = await rig(t);
+  const p = pool(t, r, { maxPerTarget: 1, idleMs: 500 });
+  const lost = [];
+  const run = (what, script, extra = {}) => p.tryRun({ ...REQ, script, onLost: () => lost.push(what), ...extra });
+  await warm(p);
+  await assert.rejects(run('client', KILL_THE_CHANNEL), (e) => e.code === 'ETRANSPORT');
+  await assert.rejects(run('watchdog', awaitFile(r, 'gate')), (e) => e.code === 'ETRANSPORT');
+  const ac = new AbortController();
+  const cancelled = run('cancelled', awaitFile(r, 'gate'), { signal: ac.signal });
+  assert.ok(await until(() => p.stats().carried === 4), 'dispatched');
+  ac.abort();
+  await assert.rejects(cancelled, /closed by the client/);
+  assert.ok(await until(() => lost.length === 3), JSON.stringify(lost));
+  assert.equal(await until(() => lost.length > 3, 300), null);
+  assert.deepEqual(lost, ['client', 'watchdog', 'cancelled']);
+});
+
+// PINS that nothing is reported lost that cannot be running: an op that ended,
+// by exit or by signal, one still queued, and everything at `close()`, where the
+// launcher reaps for itself.
+test('onLost does not fire for an ended op, a queued op, or close()', async (t) => {
+  const r = await rig(t);
+  const p = pool(t, r, { maxPerTarget: 1 });
+  const lost = [];
+  const run = (what, script) => p.tryRun({ ...REQ, script, onLost: () => lost.push(what) });
+  await warm(p);
+  assert.equal((await run('ended', ':')).code, 0);
+  assert.equal((await run('signalled', 'kill -9 $$')).code, 137);
+  const busy = run('busy', awaitFile(r, 'gate'));
+  const queued = run('queued', ':');
+  p.close();
+  await assert.rejects(queued, (e) => e.code === 'ETRANSPORT');
+  await busy.catch(() => {});
+  assert.deepEqual(lost, []);
+});
+
 // PINS that a reap arriving after its op settled touches nothing: tokens are per
 // op, so the op now on the channel is not matched.
 test('a late reap never touches the op now on the channel', async (t) => {

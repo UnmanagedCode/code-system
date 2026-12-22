@@ -540,13 +540,13 @@ shell cannot execute any of it before it has parsed all of it, which is what
 makes the ready marker's guarantee independent of the shell's input-buffer size:
 
 ```sh
-{ printf '\nCCRDY-<nonce>\n'; head -c <n> | CC_EXEC_TOKEN=<tok> /bin/sh -c '<script>'; rc=$?; printf '\nCCEND-<nonce> %s\n' "$rc"; printf '\nCCEND-<nonce>\n' >&2; }
+{ printf '\nCCRDY-<nonce>\n'; { head -c <n> 2>&3 3>&- | CC_EXEC_TOKEN=<tok> /bin/sh -c '<script>' 2>&3 3>&-; rc=$?; } 3>&2 2>/dev/null; printf '\nCCEND-<nonce> %s\n' "$rc"; printf '\nCCEND-<nonce>\n' >&2; }
 ```
 
-With no stdin payload the first two clauses collapse to
-`CC_EXEC_TOKEN=<tok> /bin/sh -c '<script>' < /dev/null` — matching the spawn
-path's `stdin: 'ignore'`, and keeping the channel's own command stream out of
-reach of the op.
+With no stdin payload there is no `CCRDY` clause, and the inner group is
+`{ CC_EXEC_TOKEN=<tok> /bin/sh -c '<script>' < /dev/null 2>&3 3>&-; rc=$?; }` —
+matching the spawn path's `stdin: 'ignore'`, and keeping the channel's own
+command stream out of reach of the op.
 
 | Element | Rule |
 |---|---|
@@ -554,6 +554,7 @@ reach of the op.
 | leading `\n` on every marker | puts the marker at the start of a line. The scanner matches the marker **without** it and drops at most one newline directly in front: bash writes that newline on its own, so a leftover writer can land between the two. Bytes that land there stay part of the op's output |
 | `CCRDY` | emitted **only** when a payload follows. The payload is released when it comes back, and not before — see below |
 | `head -c <n>` | the payload is framed by **exact byte count**, known host-side, unspoofable by content. No delimiter anywhere |
+| `3>&2 2>/dev/null` with `2>&3 3>&-` | the held shell's own stderr is discarded while the op runs; the op (and `head`) write to the real one, and never see fd 3. A message that a command cannot start still reaches the op's stderr. When an op is killed, bash would otherwise write the whole command there, token and script included, and its "No such file or directory" text would classify the op as `ENOENT`. `dash` writes only `Killed` |
 | `CC_EXEC_TOKEN=<tok>` | a **command prefix**, so it reaches that op's whole process tree and nothing else. `reap` and `reapscript.mjs` are unmodified |
 | stdout sentinel | carries the exit code; the call settles on the **AND** of both streams' sentinels |
 | stderr sentinel | bare |

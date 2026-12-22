@@ -1513,6 +1513,15 @@ let a late reap kill the op now running on that channel. Pinned by
 `tests/docker-live.test.mjs` → *"an op on a shared channel is reaped by its own
 token, and no other op is touched"*.
 
+**An op whose channel dies under it is reaped too.** The watchdog, a dropped
+connection and a killed client end the channel without ending the command on the
+target. `ChannelPool` calls the op's `onLost` once, and `Session` reaps by that
+op's token: execs and file ops, but never a detached exec. Nothing is reported at
+`close()`, where `Session.shutdown()` has already reaped. The error frame is
+answered at once and the reap runs beside it: one bounded attempt, no retry. A
+reap that lands late matches its own op's token only. The pool's handshake and
+the terminal's resize relay end by themselves and are not reaped.
+
 **The CHANNEL itself needs no token and joins no reap set.** Measured: a shell
 blocked on a `docker exec`'s stdin dies with its host client — unlike a *running*
 command, which is the whole reason the per-op relay exists — and `shutdown()`
