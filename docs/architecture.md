@@ -1982,6 +1982,9 @@ global.
   remote with the same ones, and closes it. Short, because `controlPathFor`
   refuses a long path. It writes only in a folder of its own that it
   removes.
+- **To cut a live connection from the test's side, kill its `ProxyCommand`**
+  (`tests/cutProxy.mjs`, with `ControlPath=none`): the server is not touched, so it
+  also works against a host whose sshd a test may not kill.
 - **The answers-file stub mode** (`answers: {...}` on either stub) models an
   **out-of-band change** deterministically: the reachability branch reads its
   stdout/stderr/exit from files a test rewrites BETWEEN two calls to the same

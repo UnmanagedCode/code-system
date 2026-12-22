@@ -600,6 +600,7 @@ live('an unknown host key is accepted on first use and recorded in known_hosts',
   assert.equal(exit.type, 'exit', JSON.stringify(exit));
   assert.equal(exit.code, 0);
   assert.equal(textOf(l.frames, 'hk'), 'ran');
+  assert.equal(textOf(l.frames, 'hk', 'stderr'), '', 'ssh\'s own notice of the new key is not the command\'s');
 
   const blob = target.hostKey.split(/\s+/).slice(0, 2).join(' ');
   const recorded = (await fs.readFile(target.knownHosts, 'utf8')).split('\n').filter(Boolean);
@@ -1479,6 +1480,82 @@ for (const [arm, mux] of ARMS) {
     });
   }
 }
+
+// ── how a command ended ──────────────────────────────────────────────
+
+// Kills the sshd processes that serve the connection far process `pid` runs on.
+const killSshdAbove = async (g, target, pid) => {
+  const res = await inTarget(g.cli, target.name, `p=${Number(pid)}; while [ "$p" -gt 1 ]; do`
+    + ` n=$(sed -n 's/^PPid:[^0-9]*//p' /proc/$p/status); case $(cat /proc/$p/comm) in sshd*) kill -9 $p ;; esac; p=$n; done`);
+  assert.equal(res.code, 0, res.stderr);
+};
+
+for (const [image, arm, mux] of [['debian', 'mux', true], ['debian', 'direct', false], ['alpine', 'direct', false]]) {
+  // PINS, against a real server: a command's own end is its exit, 255 and SIGKILL
+  // included; a connection that drops under one is ETRANSPORT with no exit code, after
+  // the output that came, and nothing of the command survives.
+  live(`endings: own 255, a kill and a dropped connection are told apart [${image}, ${arm}]`, async (t, g) => {
+    const target = await withSshTarget(t, g, { image });
+    if (mux) await target.transport().connect(target.config);
+    const store = await storeFor(t, target);
+    const l = launcherFor(t, store, target.sshEnv);
+    await l.hello();
+    const sh = (id, script) => l.send({ type: 'exec', id, remoteId: 'alpha', cwd: '/tmp', argv: ['/bin/sh', '-c', script], stdin: 'ignore' });
+    for (const [id, script, code] of [['own', 'echo x; exit 255', 255], ['kill', 'echo x; kill -9 $$', 137]]) {
+      sh(id, script);
+      const end = await answered(l, id);
+      assert.deepEqual([end.type, end.code], ['exit', code], JSON.stringify(end));
+      assert.deepEqual([textOf(l.frames, id), textOf(l.frames, id, 'stderr')], ['x\n', '']);
+    }
+    const marker = newMarker();
+    cleanMarkers(t, g.cli, target.name, [marker]);
+    sh('cut', `echo $$; sleep ${marker}; :`);
+    await settle(() => /^\d+\n/.test(textOf(l.frames, 'cut')), 15_000);
+    assert.ok(await settle(async () => (await markerCount(g.cli, target.name, marker)) > 0, 15_000), 'it runs');
+    await killSshdAbove(g, target, textOf(l.frames, 'cut').trim());
+    const end = await answered(l, 'cut');
+    assert.deepEqual([end.type, end.code, 'exitCode' in end], ['error', 'ETRANSPORT', false], JSON.stringify(end));
+    assert.equal(await settle(async () => (await markerCount(g.cli, target.name, marker)) === 0, 20_000), true, `reaped: ${l.stderr}`);
+  });
+}
+
+for (const [arm, mux] of ARMS) {
+  // PINS that a terminal whose connection drops is a lost connection, never an exit code.
+  live(`pty: a connection dropped under a terminal is ETRANSPORT, and its program goes [${arm}]`, async (t, g) => {
+    const target = await withSshTarget(t, g);
+    if (mux) await target.transport().connect(target.config);
+    const store = await storeFor(t, target);
+    const l = launcherFor(t, store, target.sshEnv);
+    await l.hello();
+    const marker = newMarker();
+    cleanMarkers(t, g.cli, target.name, [marker]);
+    openTerminal({ l, remoteId: 'alpha' }, 'c', ['sh', '-c', `echo "pid:$$:"; sleep ${marker}; :`]);
+    const [, pid] = await until(l, 'c', /pid:(\d+):/);
+    await killSshdAbove(g, target, pid);
+    const end = await answered(l, 'c');
+    assert.deepEqual([end.type, end.code], ['error', 'ETRANSPORT'], JSON.stringify(end));
+    assert.equal(await settle(async () => (await markerCount(g.cli, target.name, marker)) === 0, 20_000), true, l.stderr);
+  });
+}
+
+// PINS that what ssh says when the shared connection has no room for a command, and it
+// logs in once more, is not in that command's stderr.
+live('endings: a command past MaxSessions has a clean stderr', async (t, g) => {
+  const target = await withSshTarget(t, g, { maxSessions: 1 });
+  await target.transport().connect(target.config);
+  const store = await storeFor(t, target);
+  const l = launcherFor(t, store, target.sshEnv, { CODE_SYSTEM_CHANNEL: '0' });
+  await l.hello();
+  const before = await authCount(g.cli, target.name);
+  l.send({ type: 'exec', id: 'held', remoteId: 'alpha', cwd: '/tmp', argv: ['/bin/sh', '-c', 'echo up; cat'], stdin: 'pipe' });
+  await l.waitFor(f => f.id === 'held' && f.type === 'stdout');
+  l.send({ type: 'exec', id: 'past', remoteId: 'alpha', cwd: '/tmp', argv: ['/bin/sh', '-c', 'echo o; echo e >&2; exit 3'], stdin: 'ignore' });
+  const end = await answered(l, 'past');
+  assert.deepEqual([end.type, end.code], ['exit', 3], JSON.stringify(end));
+  assert.deepEqual([textOf(l.frames, 'past'), textOf(l.frames, 'past', 'stderr')], ['o\n', 'e\n']);
+  assert.equal(await authCount(g.cli, target.name) - before, 1, 'it really logged in on its own');
+  l.send({ type: 'close', id: 'held' });
+});
 
 // PINS EPTY on both arms of `PermitTTY no`, which ssh answers DIFFERENTLY: a
 // direct connection exits 255 with "PTY allocation request failed" and never
