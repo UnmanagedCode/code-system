@@ -236,18 +236,41 @@ const END = 'CCEND';
  * builtin of the shell, which would run in it, without the token. With neither, the op
  * is the shell's own `:`, the probe's round trip.
  *
- * @param {{nonce:string, token:string|null, script?:string|null, argv?:string[]|null, payloadBytes?:number|null}} o
+ * `steps` IS AN OP THE HELD SHELL RUNS ITSELF, and the only kind that does. That shell
+ * carries no token, so no reap can end it, and a step stuck in it could go on long
+ * after the op was reported failed. So it is split: `prepare` may touch nothing that
+ * matters, then the shell asks with the ready marker and waits, and only the answer
+ * `go` lets it run `commit`. The pool answers `no` for an op that was given up, and a
+ * channel that is gone is an end of input. `finish` runs either way. The ready marker
+ * is printed whatever `prepare` did, so the answer is always read and never left in the
+ * channel; with the channel gone, printing it must not end the shell ahead of `finish`,
+ * hence the trap. The steps leave the op's status in `cc_rc`, and start every program through
+ * `start`, which gives it the token.
+ *
+ * @param {{nonce:string, token:string|null, script?:string|null, argv?:string[]|null, payloadBytes?:number|null,
+ *   steps?:((start:(words:string[]) => string) => {prepare:string, commit:string, finish:string})|null}} o
  */
-export function buildOpCommand({ nonce, token, script = null, argv = null, payloadBytes = null }) {
+export function buildOpCommand({ nonce, token, script = null, argv = null, payloadBytes = null, steps = null }) {
   const parts = [];
+  const direct = (words) => `${TOKEN_VAR}=${token} LC_ALL=C ${words.map(shellQuote).join(' ')}`;
   let op = ':';
-  if (argv !== null) op = `${TOKEN_VAR}=${token} LC_ALL=C ${argv.map(shellQuote).join(' ')}`;
+  if (argv !== null) op = direct(argv);
   else if (script !== null) op = `${TOKEN_VAR}=${token} /bin/sh -c ${shellQuote(script)}`;
   const run = payloadBytes !== null
     ? `head -c ${payloadBytes} 2>&3 3>&- | ${op} 2>&3 3>&-`
     : `${op} < /dev/null 2>&3 3>&-`;
-  if (payloadBytes !== null) parts.push(`printf '\\n${RDY}-${nonce}\\n'`);
-  parts.push(`{ ${run}; rc=$?; } 3>&2 2>/dev/null`);
+  if (steps !== null) {
+    const { prepare, commit, finish } = steps(words => `${direct(words)} < /dev/null 3>&-`);
+    parts.push(`{ ${prepare}
+trap '' PIPE; printf '\\n${RDY}-${nonce}\\n'; trap - PIPE
+cc_go=; read -r cc_go
+if [ "$cc_go" = go ]; then ${commit}; fi
+${finish}
+rc=$cc_rc; } 3>&2 2>/dev/null`);
+  } else {
+    if (payloadBytes !== null) parts.push(`printf '\\n${RDY}-${nonce}\\n'`);
+    parts.push(`{ ${run}; rc=$?; } 3>&2 2>/dev/null`);
+  }
   // TWO SENTINELS, ONE PER STREAM, each printed with a leading newline so it
   // starts a line. `Scan` matches the marker without that newline, because bash
   // writes it separately and a leftover writer can land between the two. The
@@ -427,7 +450,8 @@ export class ChannelPool {
  * op may still be running on the far side: its owner reaps it. Not at
  * `close()`, where the launcher has already reaped every op it holds.
    *
-   * The op is `script` or `argv` (`buildOpCommand`).
+   * The op is `script`, `argv` or `steps` (`buildOpCommand`). One of `steps` that is
+   * aborted before its commit changes nothing.
    *
    * `loginShell` is this remote's stored fact, for `channelPlan`.
    *
@@ -438,7 +462,7 @@ export class ChannelPool {
    * @returns {Promise<{code:number, stdout:Buffer, stderr:string}|null>|null}
    */
   tryRun({
-    config, remoteId = null, script = null, argv = null, stdinData = null, token,
+    config, remoteId = null, script = null, argv = null, steps = null, stdinData = null, token,
     signal = null, collect = true, onStdout = null, onStderr = null, maxChannels = undefined,
     onDispatch = null, onLost = null, loginShell = undefined,
   }) {
@@ -451,7 +475,7 @@ export class ChannelPool {
     if (stdinData && stdinData.length > (plan.maxPayloadBytes ?? Infinity)) return null;
     this.#n.admitted += 1;
     const startedAt = this.#now();
-    const opts = { script, argv, stdinData, token, signal, collect, onStdout, onStderr, onDispatch, onLost };
+    const opts = { script, argv, steps, stdinData, token, signal, collect, onStdout, onStderr, onDispatch, onLost };
 
     const cap = channelCapOf(maxChannels, this.#maxPerTarget);
     const bucket = this.#bucketFor(plan);
@@ -835,8 +859,8 @@ export class ChannelPool {
   }
 
   #dispatch(ch, {
-    script = null, argv = null, stdinData = null, token, signal = null, collect = true, onStdout = null, onStderr = null,
-    onLost = null, idleMs = this.#idleMs,
+    script = null, argv = null, steps = null, stdinData = null, token, signal = null, collect = true,
+    onStdout = null, onStderr = null, onLost = null, idleMs = this.#idleMs,
   }) {
     const nonce = makeNonce();
     return new Promise((resolve, reject) => {
@@ -849,8 +873,9 @@ export class ChannelPool {
         idleMs,
         out: new Scan(`${END}-${nonce} `),
         err: new Scan(`${END}-${nonce}\n`),
-        rdy: stdinData ? new Scan(`${RDY}-${nonce}\n`) : null,
+        rdy: stdinData || steps ? new Scan(`${RDY}-${nonce}\n`) : null,
         stdinData,
+        commits: steps !== null,
         outChunks: [],
         errChunks: [],
         rcBuf: Buffer.alloc(0),
@@ -882,7 +907,7 @@ export class ChannelPool {
       this.#arm(ch);
       try {
         ch.proc.stdin.write(buildOpCommand({
-          nonce, token, script, argv, payloadBytes: stdinData ? stdinData.length : null,
+          nonce, token, script, argv, steps, payloadBytes: stdinData ? stdinData.length : null,
         }));
       } catch (e) {
         this.#kill(ch, `the channel could not be written to: ${e?.message ?? e}`);
@@ -953,6 +978,13 @@ export class ChannelPool {
     pump();
   }
 
+  // THE COMMIT: the far side has prepared and waits. Nothing it did so far counts, so
+  // an op whose caller has gone is told to undo it.
+  #decide(ch, op) {
+    try { ch.proc.stdin.write(op.orphaned ? 'no\n' : 'go\n'); }
+    catch (e) { this.#kill(ch, `the channel could not be written to: ${e?.message ?? e}`); }
+  }
+
   #feedOut(ch, op, chunk) {
     let c = chunk;
     if (op.rdy && !op.rdy.seen) {
@@ -962,7 +994,8 @@ export class ChannelPool {
       // THE HANDSHAKE'S SECOND HALF: the shell has parsed the whole command and
       // its input buffer is empty, so the bytes written now are the ones
       // `head -c <n>` will read.
-      this.#releasePayload(ch, op);
+      if (op.commits) this.#decide(ch, op);
+      else this.#releasePayload(ch, op);
     }
     if (!op.out.seen) {
       const emit = op.out.push(c);
@@ -1031,7 +1064,8 @@ export class ChannelPool {
     // exit 0 is the whole condition, and no threshold is involved: how much
     // `head` had pumped before the EPIPE is not something this side can know.
     // Retiring costs one lazy reopen, which is already the status quo for a
-    // channel death.
+    // channel death. An op of `steps` has no payload: it always reads the one line
+    // it is sent.
     //
     // AN OP THAT ENDED BY SIGNAL MAY HAVE LEFT A WRITER BEHIND. The reap kills
     // from one snapshot of `/proc`, so a child of the op can outlive its shell

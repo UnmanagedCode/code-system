@@ -44,6 +44,7 @@ an absolute path — which is what forces the store location below.
 | `src/launcher/hostos.mjs` | what the target's OS answer means: the one script (`HOST_LINE`), which login shell answered (`loginShellFrom`), and the words for a login shell that cannot be used |
 | `src/launcher/fallback.mjs` | the base of every short form: the mark behind which today's command runs, and splitting an answer at it |
 | `src/launcher/listingforms.mjs` | the short forms of cc's listings: the script and the translation of its output (`docs/protocol.md` → "Short forms") |
+| `src/launcher/fileforms.mjs` | the short forms of a file operation on a known Windows host (`docs/protocol.md` → "Short forms"). The session hands them to `fileops.mjs`, which does not import them |
 | `src/launcher/rootlisting.mjs` | cc's listing of `/`, completed with the drives of a Windows host (`docs/protocol.md` → "The listing of `/` on a Windows host") |
 | `src/launcher/remotes.mjs` | `RemoteSource`: store-backed (production) and flag-backed (conformance) — `lookup` resolves a named target, `list` answers its configured set (`listRemotes`), both from one configuration predicate |
 | `src/launcher/kinds/` | one file per kind, plus the registry, the kill-relay script (`reapscript.mjs`) shared by `docker`, `ssh` and `agent`, and the terminal trampoline (`ptyscript.mjs`) shared by every kind |
@@ -1248,6 +1249,17 @@ provably drained (`base64 -d` reads to EOF), so **exit 0 is the whole condition*
 no threshold is involved. Retiring costs one lazy reopen, which is already the
 status quo for a channel death. See `.wiki/gotchas/docker-channel.md`.
 
+**What the held shell may run itself.** Everything an op does belongs to a program with
+the op's token, because that is all a reap can find: a check or a listing in the held
+shell would sit on a hung drive with nothing to end it. The one exception is an op of
+`steps` (`buildOpCommand`), a short write, where doing the work in that shell is the
+gain. It is safe because of its commit: `#decide` answers the ready marker with `go`,
+or `no` for an orphaned op, and nothing before `go` touches the target
+(`docs/protocol.md` → "Short forms"). What remains of a hang is one idle shell per lost
+channel, which reads the end of its input when the drive answers, and ends. An op of
+`steps` that fails keeps its channel: the ready marker is printed on every path, so the
+one line it is sent is always read.
+
 **A channel whose op ended by signal is retired too**: an exit status of
 `SIGNAL_EXIT_BASE` or more (`src/launcher/run.mjs`), for every op. The reap
 kills from one snapshot of `/proc`, so it can kill the op's shell while a child
@@ -1272,6 +1284,8 @@ a killed shell is reported as 128+n:
   waiting for `tail`'s output. Its stderr is not covered: once `head` has all its
   bytes, a `tail` that has outlived the subshell can still write a diagnostic
   there after the script has ended;
+- **a short write**: the held shell runs it itself, and waits for `chmod`, `mv` and
+  `rm` in turn;
 - **`readDirs`**: every `find` that writes to the channel runs inside `$(…)`
   with that substitution as its stderr, so the script cannot get past it while
   the `find` lives. Its short form runs `find` in the foreground.
@@ -1905,6 +1919,9 @@ global.
   assertable. They live in `helpers.mjs` because the kind suites and the API
   suite all drive them; a second copy would be a second place for the argv
   contract to drift.
+- **A stand-in for a held-open Git Bash** (`tests/gitBash.mjs`): this machine's bash
+  with `OSTYPE` set, which it keeps from its environment and the short forms of a file
+  operation ask. It shows their logic, not Cygwin's file semantics.
 - **A stand-in Windows ssh host** (`tests/windowsSsh.mjs`): `windowsReceives` is
   the measured rule for what Git Bash behind Win32-OpenSSH does to a command
   string, and `stubWindowsSsh` is an `ssh` that applies it and runs the result in

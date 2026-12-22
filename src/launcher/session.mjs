@@ -18,6 +18,7 @@ import { feedStdin, makeRunner, stdinFor } from './run.mjs';
 import { Terminals } from './terminal.mjs';
 import { withinRoot } from './remotes.mjs';
 import { completeRootListing } from './rootlisting.mjs';
+import { NOT_GIT_BASH, shortWrite } from './fileforms.mjs';
 import { shortReadDirs, shortRootReadDir } from './listingforms.mjs';
 
 // THE ONE CWD A FENCE MUST NOT REFUSE, and it is cc's placeholder, not a
@@ -106,6 +107,8 @@ export class Session {
   #censusLast = null;
   // Short forms that ended in today's command (fallback.mjs).
   #fellBack = 0;
+  // The remotes whose shell turned out not to be Git Bash, by id.
+  #notGitBash = new Set();
 
   #execs = new Map();
   #writes = new Map();
@@ -850,6 +853,12 @@ export class Session {
     void this.#writeEndBody(w, id, runner, op.ac.signal);
   }
 
+  // Whether a file operation on this remote may go as its short form: a Windows machine
+  // whose held shell is Git Bash, as far as is known (kinds/index.mjs → `LoginShell`).
+  #shortFileForms(remote) {
+    return (remote?.loginShell === 'git-bash' || remote?.loginShell === 'cmd') && !this.#notGitBash.has(remote.remoteId);
+  }
+
   async #writeEndBody(w, id, runner, signal) {
     try {
       await writeFileOp(runner, {
@@ -859,6 +868,11 @@ export class Session {
         atomic: w.atomic,
         exclusive: w.exclusive,
         signal,
+        short: this.#shortFileForms(w.remote) ? shortWrite : null,
+        onFellBack: (code) => {
+          this.#fellBack += 1;
+          if (code === NOT_GIT_BASH) this.#notGitBash.add(w.remote.remoteId);
+        },
       });
       if (!this.#fileOps.has(id)) return;
       this.#write({ type: 'writeFileResult', id, ok: true });

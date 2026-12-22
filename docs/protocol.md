@@ -579,7 +579,7 @@ parsed as script text while `head` gets nothing
 stdin, where the shell reads it as script text. So **a channel whose payload op
 exits non-zero is retired** rather than returned to the pool. A successful
 payload op provably drained, so exit 0 is the whole condition; no byte threshold
-is involved. A payload that arrives short is caught by the write script's own
+is involved. (A short write has no payload: the line it reads is always read.) A payload that arrives short is caught by the write script's own
 size check ("`readFile` / `writeFile`" below).
 
 **A channel whose op exits 128 or more is retired too**, whatever the op: it, or
@@ -633,7 +633,7 @@ answers the same bytes, exit status and error text, or ends in today's command.
 | | |
 |---|---|
 | Where | a held channel only. The per-op exec (`CODE_SYSTEM_CHANNEL=0`, a released op, one over the channel's bounds) is always sent today's command |
-| Runs in | the operation's own process tree, which carries its `CC_EXEC_TOKEN`, so a reap ends it |
+| Runs in | the operation's own process tree, which carries its `CC_EXEC_TOKEN`, so a reap ends it. The atomic write alone runs in the held shell, behind a commit step (below) |
 | **Fallback** | today's command stands behind the form in the same script. When the form cannot answer, it prints `CCOLD-<nonce>` and today's command runs; only what follows the mark is the answer. The nonce is per call, so no file content or name can forge it |
 | Second dispatch | an answer that cannot be read as the form's is discarded, and today's command runs as an op of its own |
 | Seen in | the census field `fell_back` (`docs/architecture.md` → "The channel census line") |
@@ -642,6 +642,22 @@ answers the same bytes, exit status and error text, or ends in today's command.
 |---|---|---|---|
 | `readDirs` | one `find` for every requested path, translated on the host (`src/launcher/listingforms.mjs`) | a path other than `/` and `/.` that has an empty, `.` or `..` segment, a slash at its end or a newline | a folder cannot be read or searched; `find` fails for any reason; for a listing of `/` with drives, `/proc/mounts` cannot be read |
 | `readDir` of `/` on a host whose drives are added | one `find` over `/` and those drives | every other `readDir` | `find` fails for any reason; `/proc/mounts` cannot be read |
+| `writeFile` with `atomic` | `printf` to the temp file by the held shell, then `chmod` and `mv` (`src/launcher/fileforms.mjs`, `shortWrite`) | a remote whose stored `baseline.loginShell` is not `git-bash` or `cmd`; `exclusive` and plain writes; a path as in the first row; a body over `SHORT_WRITE_MAX_BYTES` as the shell reads it | always by second dispatch: the parent is missing or not writable, the target is a folder, `printf`, `chmod` or `mv` fails, or the shell is not Git Bash (`NOT_GIT_BASH`; that remote is then not offered it again for the life of the launcher) |
+
+**The commit step.** The held shell carries no token, so nothing can kill what it runs
+itself. A short write is therefore one command in which that shell
+
+1. checks the folder and the target, writes `<path>.<pid>.<seq>.tmp` and sets its mode;
+2. prints `CCRDY-<nonce>` and reads one line, whatever came of step 1;
+3. only when that line is `go`, runs `mv -f`; otherwise deletes the temp file;
+4. prints `CCDONE-<nonce>` when the `mv` succeeded.
+
+The provider answers the marker with `go`, or with `no` when cc has closed the
+operation; a lost channel is an end of input. So a write that was given up before its
+commit cannot land later, however long a step hung. `chmod`, `mv` and `rm` carry the
+token. The body is part of a command that the shell parses whole or not at all, so a
+cut connection cannot shorten it, and it needs no size check. A `chmod` or `mv` ended
+by a signal fails the write as today's command does, and is not dispatched again.
 
 What cc can see of a short listing: its stdout arrives after the command has ended,
 in pieces of `CHUNK_BYTES`, so a killed one forwards none and cc's `maxBufferBytes`
@@ -1250,7 +1266,8 @@ of the file. The payload is then chunked at `CHUNK_BYTES` into `data` frames —
 both ends MUST chunk — followed by `end`.
 
 **write** — payload buffered from `data` frames, then one round trip on `end`,
-with the base64 riding on the command's **stdin** (never argv):
+with the base64 riding on the command's **stdin** (never argv). A small atomic write on
+a known Windows host has a short form ("Short forms" above):
 
 | Mode | Script |
 |---|---|
@@ -1391,6 +1408,10 @@ cannot.
   Adding a SIGTERM grace so a trap could clean up would weaken `close` from a
   hard kill to tidy a file, and a kind's `reap` SIGKILLs processes without
   removing files.
+- **A short write** ("Short forms" above) that is cancelled or loses its channel before
+  its commit leaves the target unchanged, and its temp file only if the held shell or
+  its `rm` is killed. A step stuck on a drive that does not answer keeps that one shell
+  on the host until the drive does.
 - **An abort landing after the far-side publish completed** reports the write as
   failed although the target was fully written. cc treats `close` as *abandon*,
   so no caller reads that answer.

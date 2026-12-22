@@ -26,6 +26,7 @@ import { randomBytes } from 'node:crypto';
 import {
   BINARY_SNIFF_BYTES, FS_ERROR_CODES, MAX_FILE_BYTES, ProtocolError, classifyStderr,
 } from './protocol.mjs';
+import { SIGNAL_EXIT_BASE } from './run.mjs';
 
 // Single-quote for `sh -c`. Everything we interpolate is a path or a number
 // from a frame, so nothing may be allowed to reach the shell as syntax.
@@ -83,7 +84,7 @@ function refuseLine(nonce, code, fmt, arg) {
 // bytes and again behind them: the second arrives only if `tail` and every later
 // stage succeeded, and the first shows that nothing decodable is ahead of them.
 const DONE_TAG = 'CCDONE';
-const doneMark = (nonce) => `${DONE_TAG}-${nonce}`;
+export const doneMark = (nonce) => `${DONE_TAG}-${nonce}`;
 
 let tmpSeq = 0;
 
@@ -350,9 +351,15 @@ export async function readFileOp(runExec, { path, offset = 0, length = null, sig
 }
 
 /**
- * @param {(req:{script:string, stdinData?:Buffer|null}) => Promise<{code:number, stdout:Buffer, stderr:string}>} runExec
+ * `short` makes a short form of an atomic write (fileforms.mjs → `shortWrite`), or
+ * answers null; `onFellBack(code)` is told when one did not do it. The script then runs
+ * as a second op, and its answer is the write's.
+ *
+ * @param {(req:{script:string, stdinData?:Buffer|null, short?:object|null}) => Promise<{code:number, stdout:Buffer, stderr:string, short?:true}>} runExec
  */
-export async function writeFileOp(runExec, { path, data, mode = null, atomic = false, exclusive = false, signal = null }) {
+export async function writeFileOp(runExec, {
+  path, data, mode = null, atomic = false, exclusive = false, signal = null, short = null, onFellBack = null,
+}) {
   if (atomic && exclusive) {
     // An atomic write ends in a rename, which overwrites by definition, so the
     // combination has no honest meaning.
@@ -362,16 +369,20 @@ export async function writeFileOp(runExec, { path, data, mode = null, atomic = f
     throw new ProtocolError('EFBIG', `write to '${path}' exceeds the ${MAX_FILE_BYTES}-byte protocol cap`);
   }
   const nonce = makeNonce();
-  const script = buildWriteScript({
-    path, mode, atomic, exclusive, nonce,
-    bytes: data.length,
-    tmpPath: atomic ? tempNameFor(path) : stagingName(),
-  });
+  const tmpPath = atomic ? tempNameFor(path) : stagingName();
+  const script = buildWriteScript({ path, mode, atomic, exclusive, nonce, bytes: data.length, tmpPath });
   // The payload rides to the far side as base64 on the command's stdin — never
   // through argv, which has a length limit and would put file bytes into a
-  // process listing.
+  // process listing. A short form writes it with the held shell's own `printf`, which
+  // is no process.
   const stdinData = Buffer.from(data.toString('base64'), 'utf8');
-  const { code, stdout, stderr } = await runExec({ script, stdinData, signal });
+  const form = atomic ? short?.({ path, tmpPath, mode, data, mark: doneMark(nonce) }) ?? null : null;
+  let res = await runExec({ script, stdinData, signal, short: form });
+  if (res.short && res.code < SIGNAL_EXIT_BASE && (res.code !== 0 || !res.stdout.includes(doneMark(nonce)))) {
+    onFellBack?.(res.code);
+    res = await runExec({ script, stdinData, signal });
+  }
+  const { code, stdout, stderr } = res;
   if (code !== 0) throw refuse(stderr, code, nonce, `write to '${path}' failed with exit ${code}`);
   // Matched anywhere in stdout: a login shell may print a banner ahead of it.
   if (!String(stdout).includes(doneMark(nonce))) {
