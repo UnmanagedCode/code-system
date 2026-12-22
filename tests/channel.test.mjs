@@ -11,6 +11,7 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import * as channel from '../src/launcher/channel.mjs';
 import { CHANNEL_CAP, ChannelPool, buildOpCommand, validateMaxChannels } from '../src/launcher/channel.mjs';
 import { makeNonce, readFileOp, writeFileOp } from '../src/launcher/fileops.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
@@ -618,4 +619,64 @@ test('a transport with no channelPlan is never given a channel', async (t) => {
   t.after(() => p.close());
   assert.equal(p.tryRun({ ...REQ, script: ':' }), null);
   assert.deepEqual(head(p.stats()), { admitted: 0, carried: 0, channels: 0 });
+});
+
+// ── the marker scanner ───────────────────────────────────────────────
+
+const MARK = 'CCEND-0123abcd ';
+
+// Feed `stream` as the given chunks; answer what the scanner calls output and
+// what it calls the rest, with the chunks after the match appended to the rest
+// as `#feedOut` appends them.
+function scan(chunks) {
+  const s = new channel.Scan(MARK);
+  const out = [];
+  const rest = [];
+  for (const c of chunks) {
+    if (s.seen) { rest.push(c); continue; }
+    out.push(Buffer.from(s.push(c)));
+    if (s.seen) rest.push(s.rest);
+  }
+  return { seen: s.seen, out: Buffer.concat(out).toString(), rest: Buffer.concat(rest).toString() };
+}
+
+// Every split of `stream` into three chunks, empty ones included.
+function* splits(stream) {
+  for (let i = 0; i <= stream.length; i++) {
+    for (let j = i; j <= stream.length; j++) {
+      yield [stream.subarray(0, i), stream.subarray(i, j), stream.subarray(j)];
+    }
+  }
+}
+
+// PINS that an op's output is byte-exact wherever the pipe's chunks fall: the
+// one newline the marker's `printf` writes in front of it is not output, and
+// every other byte is, final newlines and near-miss markers included.
+test('the scanner is byte-exact over every split into three chunks', () => {
+  const bodies = [
+    '', 'x', 'line\n', 'two\n\n\n\n', '\n', 'CCEND-0123abcd\n', 'a\nCCEND-0123abc ', 'CCEND-9999abcd 0\n', 'tail CCEND-0123',
+  ];
+  for (const body of bodies) {
+    const stream = Buffer.from(`${body}\n${MARK}0\n`);
+    for (const chunks of splits(stream)) {
+      const got = scan(chunks);
+      const where = `body ${JSON.stringify(body)}, chunk lengths ${chunks.map(c => c.length)}`;
+      assert.equal(got.seen, true, where);
+      assert.equal(got.out, body, where);
+      assert.equal(got.rest, '0\n', where);
+    }
+  }
+});
+
+// PINS that a marker a leftover writer split off its newline is still found, and
+// that the writer's bytes are kept as output rather than lost.
+test('the scanner finds a marker with bytes between its newline and it', () => {
+  const stream = Buffer.from(`body\nSTRAY${MARK}137\n`);
+  for (const chunks of splits(stream)) {
+    const got = scan(chunks);
+    const where = `chunk lengths ${chunks.map(c => c.length)}`;
+    assert.equal(got.seen, true, where);
+    assert.equal(got.out, 'body\nSTRAY', where);
+    assert.equal(got.rest, '137\n', where);
+  }
 });

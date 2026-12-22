@@ -551,7 +551,7 @@ reach of the op.
 | Element | Rule |
 |---|---|
 | `<nonce>` | **per call**, from `fileops.mjs`'s `makeNonce`. Never a fixed string: a command that echoed one could otherwise settle its own call early |
-| leading `\n` on every marker | so "start of line" is free and the scanner never has to remember whether it sits at a line boundary — cc's own `ClosingLineScan` idiom |
+| leading `\n` on every marker | puts the marker at the start of a line. The scanner matches the marker **without** it and drops at most one newline directly in front: bash writes that newline on its own, so a leftover writer can land between the two. Bytes that land there stay part of the op's output |
 | `CCRDY` | emitted **only** when a payload follows. The payload is released when it comes back, and not before — see below |
 | `head -c <n>` | the payload is framed by **exact byte count**, known host-side, unspoofable by content. No delimiter anywhere |
 | `CC_EXEC_TOKEN=<tok>` | a **command prefix**, so it reaches that op's whole process tree and nothing else. `reap` and `reapscript.mjs` are unmodified |

@@ -694,6 +694,26 @@ test('a `readFile` with a killed stage settles after its last writer, and leaves
   assert.equal(p.stats().channels, 1, 'the channel was kept');
 });
 
+// PINS that a killed op never waits for the watchdog. Its shell dies first and
+// its writers still send megabytes on both streams, so they race bash's end
+// marker, whose leading newline is a write of its own. A marker missed that way
+// fails the op ETRANSPORT after `idleMs`.
+test('a killed op settles by its marker while its leftovers are still writing', async (t) => {
+  if (!existsSync('/bin/bash')) { t.skip('no /bin/bash'); return; }
+  const transport = { kind: 'fake', channelPlan: () => ({ file: '/bin/bash', args: [] }) };
+  const p = new ChannelPool({ transport, idleMs: 400, maxPerTarget: 1 });
+  t.after(() => p.close());
+  const script = '(exec dd if=/dev/zero bs=4096 count=2000 status=none) &'
+    + ' (exec dd if=/dev/zero bs=64 count=5000 status=none >&2) & sleep 0.005; kill -9 $$';
+  const outcomes = [];
+  for (let i = 0; i < 40; i++) {
+    const dead = await p.tryRun({ ...REQ, script, collect: false }).then(r => r.code, e => e.code);
+    const next = await p.tryRun({ ...REQ, script: 'printf clean' });
+    outcomes.push(`${dead} ${next.stdout.toString()}|${next.stderr}`);
+  }
+  assert.deepEqual(outcomes, Array.from({ length: 40 }, () => '137 clean|'));
+});
+
 // PINS that a reap arriving after its op settled touches nothing: tokens are per
 // op, so the op now on the channel is not matched.
 test('a late reap never touches the op now on the channel', async (t) => {

@@ -169,9 +169,9 @@ export function channelEnabled(env = process.env) {
   return String(env[CHANNEL_ENV] ?? '').trim() !== '0';
 }
 
-// The two framing markers. Each is always emitted with a LEADING NEWLINE, and
-// each is followed by a per-call nonce — never a fixed string, so a command that
-// echoes one cannot settle its own call early.
+// The two framing markers. Each is emitted with a LEADING NEWLINE, and each is
+// followed by a per-call nonce — never a fixed string, so a command that echoes
+// one cannot settle its own call early.
 const RDY = 'CCRDY';
 const END = 'CCEND';
 
@@ -215,9 +215,9 @@ export function buildOpCommand({ nonce, token, script, payloadBytes = null }) {
     parts.push(`${TOKEN_VAR}=${token} /bin/sh -c ${q} < /dev/null`);
   }
   parts.push('rc=$?');
-  // TWO SENTINELS, ONE PER STREAM, each carrying its own LEADING NEWLINE so
-  // "start of line" is free and the scanner never has to remember whether it
-  // sits at a line boundary — the idiom cc's own `ClosingLineScan` uses. The
+  // TWO SENTINELS, ONE PER STREAM, each printed with a leading newline so it
+  // starts a line. `Scan` matches the marker without that newline, because bash
+  // writes it separately and a leftover writer can land between the two. The
   // stdout one carries the exit code; the stderr one is bare.
   parts.push(`printf '\\n${END}-${nonce} %s\\n' "$rc"`);
   parts.push(`printf '\\n${END}-${nonce}\\n' >&2`);
@@ -225,12 +225,13 @@ export function buildOpCommand({ nonce, token, script, payloadBytes = null }) {
 }
 
 /**
- * Scans a stream for a needle, emitting everything before it and holding back
- * only the bytes that could still be a partial match. Output is therefore
- * STREAMED rather than buffered, and memory is bounded by the needle rather
- * than by the op's output size.
+ * Scans a stream for a needle, emitting everything before it, less one newline
+ * directly in front of it, and holding back only the bytes that could still be a
+ * partial match or that newline. Output is therefore STREAMED rather than
+ * buffered, and memory is bounded by the needle rather than by the op's output
+ * size.
  */
-class Scan {
+export class Scan {
   #needle;
   #pending = Buffer.alloc(0);
   seen = false;
@@ -246,9 +247,9 @@ class Scan {
       this.seen = true;
       this.rest = buf.subarray(i + this.#needle.length);
       this.#pending = Buffer.alloc(0);
-      return buf.subarray(0, i);
+      return buf.subarray(0, i > 0 && buf[i - 1] === 0x0a ? i - 1 : i);
     }
-    const keep = Math.min(buf.length, this.#needle.length - 1);
+    const keep = Math.min(buf.length, this.#needle.length);
     this.#pending = buf.subarray(buf.length - keep);
     return buf.subarray(0, buf.length - keep);
   }
@@ -629,9 +630,9 @@ export class ChannelPool {
         collect,
         onStdout,
         onStderr,
-        out: new Scan(`\n${END}-${nonce} `),
-        err: new Scan(`\n${END}-${nonce}\n`),
-        rdy: stdinData ? new Scan(`\n${RDY}-${nonce}\n`) : null,
+        out: new Scan(`${END}-${nonce} `),
+        err: new Scan(`${END}-${nonce}\n`),
+        rdy: stdinData ? new Scan(`${RDY}-${nonce}\n`) : null,
         stdinData,
         outChunks: [],
         errChunks: [],
@@ -754,10 +755,12 @@ export class ChannelPool {
       if (!op.out.seen) return;
       c = op.out.rest;
     }
-    // Everything after the stdout sentinel is the exit code and its newline.
+    // Everything after the stdout sentinel is the exit code and its newline;
+    // what follows those is a leftover writer's, and is not kept.
+    if (op.code !== null) return;
     op.rcBuf = op.rcBuf.length === 0 ? c : Buffer.concat([op.rcBuf, c]);
     const nl = op.rcBuf.indexOf(0x0a);
-    if (nl === -1 || op.code !== null) return;
+    if (nl === -1) return;
     const parsed = Number.parseInt(op.rcBuf.subarray(0, nl).toString('utf8').trim(), 10);
     op.code = Number.isFinite(parsed) ? parsed : 1;
     this.#maybeSettle(ch, op);
