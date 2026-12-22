@@ -200,9 +200,12 @@ import { CHANNEL_CAP } from '../channel.mjs';
 
 /** @typedef {{connected:boolean, detail:string, fingerprint:string|null}} Reachability */
 /**
- * @typedef {{pid:number|null, token:string, remoteId:string|null, sid?:string|null, loginShell?:LoginShell}} ExecHandle
+ * @typedef {{pid:number|null, token:string, remoteId:string|null, sid?:string|null, loginShell?:LoginShell,
+ *            startedAt?:number}} ExecHandle
  * `sid` is set only for a terminal whose trampoline reported its session: the
  * reap is then scoped to it (`reapScriptFor`, kinds/reapscript.mjs).
+ * `startedAt` is `Date.now()` from just before the command was sent. A reap that could not
+ * read a process tells by it whether that one can be the command's; without it, any can.
  */
 
 const FACTORIES = {

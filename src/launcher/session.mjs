@@ -361,7 +361,7 @@ export class Session {
       errTail: '',
       detached: plan.detached === true,
       config: remote?.config ?? {},
-      handle: { pid: child.pid ?? null, token, remoteId: remote?.remoteId ?? null, loginShell: remote?.loginShell },
+      handle: { pid: child.pid ?? null, token, remoteId: remote?.remoteId ?? null, loginShell: remote?.loginShell, startedAt: Date.now() },
       killGraceMs: typeof f.killGraceMs === 'number' ? f.killGraceMs : DEFAULT_KILL_GRACE_MS,
     };
     this.#execs.set(id, state);
@@ -473,7 +473,7 @@ export class Session {
       errHead: '',
       errTail: '',
       config: remote?.config ?? {},
-      handle: { pid: null, token: req.token, remoteId: remote?.remoteId ?? null, loginShell: remote?.loginShell },
+      handle: { pid: null, token: req.token, remoteId: remote?.remoteId ?? null, loginShell: remote?.loginShell, startedAt: Date.now() },
       // WITHDRAWS the op while it is queued; never aborted once `dispatched`.
       ac: new AbortController(),
       dispatched: false,
@@ -789,7 +789,7 @@ export class Session {
   // real far-side identity rather than a placeholder.
   #openFileOp(id, remote) {
     const token = randomBytes(12).toString('hex');
-    const handle = { pid: null, token, remoteId: remote?.remoteId ?? null, loginShell: remote?.loginShell };
+    const handle = { pid: null, token, remoteId: remote?.remoteId ?? null, loginShell: remote?.loginShell, startedAt: Date.now() };
     const ac = new AbortController();
     const op = { ac, config: remote?.config ?? {}, handle };
     this.#fileOps.set(id, op);

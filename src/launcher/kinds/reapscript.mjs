@@ -69,6 +69,12 @@ export function buildReapScript(token) {
 // pty helper's own CLOSE_GRACE_S, so a remote terminal closes on cc's clock.
 export const SESSION_GRACE_S = 0.5;
 
+/** `sid` as text that is safe in a script. */
+export function sessionId(sid) {
+  if (!/^\d+$/.test(String(sid))) throw new Error(`a session id is a number, got ${JSON.stringify(sid)}`);
+  return String(sid);
+}
+
 // A CLOSED TERMINAL's relay (systems-protocol.md §5, pty `close`): hang its
 // session up, then SIGKILL what is left of it after a grace. SCOPED TO THE
 // SESSION the trampoline's marker named, so a job that left it with `setsid`
@@ -79,11 +85,10 @@ export const SESSION_GRACE_S = 0.5;
 // The same proof of sight as `buildReapScript`: no readable environ at all is
 // `CCREAP blind`, exit 3.
 export function buildSessionReapScript(token, sid) {
-  if (!/^\d+$/.test(String(sid))) throw new Error(`a session id is a number, got ${JSON.stringify(sid)}`);
   return [
     'LC_ALL=C; export LC_ALL',
     `t='${TOKEN_VAR}=${token}'`,
-    `s=${sid}`,
+    `s=${sessionId(sid)}`,
     'scan() {',
     '  pids=; readable=0',
     '  for d in /proc/[0-9]*; do',

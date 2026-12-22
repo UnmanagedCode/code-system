@@ -193,7 +193,7 @@ export class Terminals {
       // terminal: the resize relay rides the same pool as every other op on
       // this remote, so it must obey (and never trim to) any cap but this one.
       maxChannels: remote?.maxChannels,
-      handle: { pid: null, token, remoteId, sid: null, loginShell: remote?.loginShell },
+      handle: { pid: null, token, remoteId, sid: null, loginShell: remote?.loginShell, startedAt: Date.now() },
       started: false,
       closed: false,
       // What each marker asks for, until it has been sent.
