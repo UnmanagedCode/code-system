@@ -224,17 +224,9 @@ export function maxChannelsPayload(text, mode) {
  * @returns {null|string}
  */
 export function mirrorSummary(remote) {
-  if (remote?.mirrorWithheld === true) return 'no mirror (Windows)';
   const m = remote?.mirror;
   if (!m || typeof m !== 'object' || typeof m.root !== 'string') return null;
   return `mirror ${m.root}`;
-}
-
-/** What the card says under a withheld mirror, or null. */
-export function mirrorNote(remote) {
-  if (remote?.mirrorWithheld !== true) return null;
-  return 'This host runs Windows, where / does not list the drives. code-system advertises no mirror instead,'
-    + ' so workers see only their project folder. To let them reach more, set Mirror root to a drive such as /c.';
 }
 
 /**

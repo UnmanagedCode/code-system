@@ -14,10 +14,10 @@ import {
 } from './protocol.mjs';
 import { admits } from './admission.mjs';
 import { readFileOp, shellQuote, writeFileOp } from './fileops.mjs';
-import { HOST_LINE, windowsHostFrom } from './hostos.mjs';
 import { feedStdin, makeRunner, stdinFor } from './run.mjs';
 import { Terminals } from './terminal.mjs';
 import { withinRoot } from './remotes.mjs';
+import { completeRootListing } from './rootlisting.mjs';
 
 // THE ONE CWD A FENCE MUST NOT REFUSE, and it is cc's placeholder, not a
 // location: every derived operation (`stat`, `readDir`, `realpath`, `mkdir`,
@@ -280,11 +280,19 @@ export class Session {
       token,
       loginShell: remote?.loginShell,
     };
+    const verdict = admits(f);
+    // Before the routing, so a channel and the per-op spawn send the same command.
+    // Any host not known to be something else: a host that is not Windows has
+    // nothing to add.
+    if (req.argv && this.#transport.mayBeWindows === true && req.loginShell !== 'posix') {
+      try { req.argv = completeRootListing(verdict.op, req.argv); }
+      catch (e) { this.#fail(id, e?.code ?? 'EUNKNOWN', errMsg(e)); return; }
+    }
 
     // THE HELD-OPEN CHANNEL, when this frame is one of cc's own derivations.
     // Everything else — every user command, every frame carrying a deadline or a
     // real cwd, and `removeTree` — falls through to the per-op spawn, unchanged.
-    if (this.#channels && this.#routeToChannel(f, id, remote, req)) return;
+    if (this.#channels && this.#routeToChannel(f, id, remote, req, verdict)) return;
     this.#spawnExec(f, id, remote, req);
   }
 
@@ -416,8 +424,7 @@ export class Session {
    * `state.ac` — it never reaches a channel, so a command cc abandoned can never
    * run later. Once dispatched, it is a channel op like any other.
    */
-  #routeToChannel(f, id, remote, req) {
-    const verdict = admits(f);
+  #routeToChannel(f, id, remote, req, verdict) {
     if (!verdict.ok) {
       if (verdict.drift) this.#warnDrift(f.argv);
       return false;
@@ -459,7 +466,7 @@ export class Session {
     // channel runner has ONE input shape — identical to `makeRunner`'s
     // `['/bin/sh','-c',script]`. A path containing a quote or a newline is safe:
     // it sits inside the quoted operand.
-    const script = verdict.argv.map(shellQuote).join(' ');
+    const script = req.argv.map(shellQuote).join(' ');
     const run = this.#channels.tryRun({
       config: state.config,
       remoteId: state.handle.remoteId,
@@ -852,40 +859,7 @@ export class Session {
       this.#fail(id, 'EUNSUPPORTED', 'this provider advertises no mirror descriptors');
       return;
     }
-    const m = await this.#source.mirrorFor(remote?.remoteId ?? null);
-    if (m.hostUnknown && this.#transport.mayBeWindows === true) {
-      // Detached, like a file operation: the round trip must not serialise every
-      // other id behind it.
-      const { op, runner } = this.#openFileOp(id, remote);
-      void this.#describeAfterCheck(id, remote.remoteId, m, runner, op.ac.signal);
-      return;
-    }
-    this.#writeDescriptor(id, m);
-  }
-
-  // Asks the host its OS before advertising a root that hides a Windows host's
-  // drives. A check that determined nothing is an ERROR, never a descriptor: cc
-  // memoises a descriptor for the whole connection, and asks again after an
-  // error. No timer of our own: cc's backstop sends `close`.
-  async #describeAfterCheck(id, remoteId, m, runner, signal) {
-    let windowsHost;
-    let failure = null;
-    try {
-      const res = await runner({ script: HOST_LINE, signal });
-      windowsHost = windowsHostFrom(res.stdout);
-      if (windowsHost === undefined) {
-        failure = { message: res.stderr.trim() || `the check exited ${res.code} with no answer` };
-      }
-    } catch (e) { failure = e; }
-    if (!this.#fileOps.has(id)) return; // cc closed it while we were away
-    this.#fileOps.delete(id);
-    if (failure) {
-      this.#fail(id, failure.code ?? 'EUNKNOWN', `remote '${remoteId}': could not check whether this host`
-        + " runs Windows, which decides whether mirror root '/' can be advertised:"
-        + ` ${errMsg(failure.message)}. Retry when the host answers, or set the mirror on the remote's card.`);
-      return;
-    }
-    this.#writeDescriptor(id, windowsHost ? { mirrorRoot: null, exclude: [] } : m);
+    this.#writeDescriptor(id, await this.#source.mirrorFor(remote?.remoteId ?? null));
   }
 
   // THE SINGLE PLACE A DESCRIPTOR IS SHAPED: a source that advertises nothing

@@ -41,7 +41,8 @@ an absolute path — which is what forces the store location below.
 | `src/launcher/ptyhost.mjs` | the host pty: the python3 probe and a driver for the vendored `ptyHelper.py` (a byte-for-byte copy of cc's) |
 | `src/launcher/fileops.mjs` | `readFile`/`writeFile`, derived over `exec`, once for every kind |
 | `src/launcher/run.mjs` | run one script on a target — shared by fileops and the probe |
-| `src/launcher/hostos.mjs` | what the target's OS answer means: the one script (`HOST_LINE`), whether it is Git Bash on Windows (`windowsHostFrom`, shared by the probe and the launcher's `describeRemote` check), which login shell answered (`loginShellFrom`), and the words for a login shell that cannot be used |
+| `src/launcher/hostos.mjs` | what the target's OS answer means: the one script (`HOST_LINE`), which login shell answered (`loginShellFrom`), and the words for a login shell that cannot be used |
+| `src/launcher/rootlisting.mjs` | cc's listing of `/`, completed with the drives of a Windows host (`docs/protocol.md` → "The listing of `/` on a Windows host") |
 | `src/launcher/remotes.mjs` | `RemoteSource`: store-backed (production) and flag-backed (conformance) — `lookup` resolves a named target, `list` answers its configured set (`listRemotes`), both from one configuration predicate |
 | `src/launcher/kinds/` | one file per kind, plus the registry, the kill-relay script (`reapscript.mjs`) shared by `docker`, `ssh` and `agent`, and the terminal trampoline (`ptyscript.mjs`) shared by every kind |
 | `agent/agent.py` | the dial-in agent, one stdlib-only Python file; its `PROTOCOL` block is the agent wire's single source of truth |
@@ -89,8 +90,9 @@ It is in the `ExecRequest`, in `channelPlan`'s and `ptyPlan`'s request and in
 Wire form: `docs/protocol.md` →
 "`ssh` — what goes on the wire".
 
-`mayBeWindows` (ssh only) lets `describeRemote` ask the host its OS before
-advertising a mirror rooted at `/`; absent means no check.
+`mayBeWindows` (ssh only) has the baseline probe record `loginShell`, and has the
+session complete cc's listing of `/` unless that is `posix`
+(`src/launcher/rootlisting.mjs`).
 
 **Adding a kind is one file under `kinds/` plus one line in `kinds/index.mjs`.**
 Nothing in `registration.mjs` or `store.mjs` changes.
@@ -547,17 +549,12 @@ it out of `sameConfig` (`src/api.mjs`), so editing a mirror — which names the
 same target — does not reset the gate and the baseline the way a config change
 does. Validated once, at the API's front door, by `src/mirror.mjs`.
 
-**`baseline.windowsHost`** is the probe's answer to the host question. Absent is
-the one spelling of "not determined", so no record needs migrating. It is reset
-with the rest of the baseline by a config change.
-
 **`baseline.loginShell`** (ssh only) is how a command string has to be sent to
 this host; its values are the `LoginShell` typedef in
-`src/launcher/kinds/index.mjs`. Absent is "not determined" here too, and a record
-without it is served, so none needs migrating. The two fields differ on purpose:
-`windowsHost` decides the mirror, for every kind, and only `posix` lifts the
-protections against `cmd.exe`, so a host that merely is not Git Bash does not
-get it.
+`src/launcher/kinds/index.mjs`. Absent is the one spelling of "not determined", and
+a record without it is served, so none needs migrating. It is reset with the rest of
+the baseline by a config change. Only `posix` lifts the protections against
+`cmd.exe` and has cc's listing of `/` sent as it came.
 
 **`maxChannels` sits beside `mirror`**, for the same reasons: the remote's
 channel cap (see "The held-open channel") is kind-agnostic operator policy, and
@@ -1067,7 +1064,7 @@ specified in `docs/protocol.md` → "The held-open channel".
 
 **What rides it.** Admitted `exec` frames — cc's own derivations, by exact
 command vector — plus the launcher's own scripts (`readFile`/`writeFile`, the
-resize relay, ssh's host check), which reach it through `makeRunner` and are
+resize relay), which reach it through `makeRunner` and are
 admitted by **provenance**: the launcher authors them, nothing frame-supplied
 reaches them except as a quoted operand, and they background nothing. The backend's baseline probe passes no pool: it is a
 one-off call with no shutdown path to close a channel on.
@@ -1428,7 +1425,8 @@ admitted, or excluded by name. It also reds when:
   `REVIEWED_TYPES` (a new input can reshape an argv with no branch), or those
   parameters name a type `REVIEWED_TYPES` does not list;
 - `#derive` or `#deriveOk` is used other than by calling it, or a command is sent
-  around `#derive`.
+  around `#derive`;
+- a listing of `/` is spelled in a way `completeRootListing` does not complete.
 
 It covers commands built inside `ProviderSystem`, not frames cc sends through the
 public `exec`, and not an argv shaped by the handle's own state.

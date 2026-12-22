@@ -31,6 +31,7 @@ import { shellQuote } from '../src/launcher/fileops.mjs';
 import { ChannelPool } from '../src/launcher/channel.mjs';
 import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
+import { readDirsArgv } from './ccReadDirs.mjs';
 import { settle, tempDir } from './dockerFixture.mjs';
 import { HOSTILE, batches, randomWords, tracingWords } from './hostileWords.mjs';
 import { Launcher, record, tempStore, writeRecord } from './helpers.mjs';
@@ -181,6 +182,44 @@ for (const channel of ['1', '0']) {
     if (channel === '1') assert.match(l.stderr, /channel carried 5 of 5 admitted ops/);
     else assert.doesNotMatch(l.stderr, /channel carried/);
     assert.doesNotMatch(l.stderr, /reap failed/);
+  });
+}
+
+// The names `/` must list: every top-level folder something is mounted on.
+const MOUNTED = `while read -r _ m _; do case $m in /|/*/*) ;; *) printf '%s\\n' "\${m#/}" ;; esac; done < /proc/mounts`;
+
+for (const channel of ['1', '0']) {
+  test(`/ is advertised, and both listings of it name every drive (channel ${channel === '1' ? 'on' : 'off'})`, { skip: SKIP || (EXPECT === 'none' && NOT('cmd')), timeout: 60_000 }, async (t) => {
+    const rig = await probed(t);
+    const mirror = { root: '/', exclude: ['/proc'] };
+    await writeRecord(rig.store.dir, record('known', { kind: 'ssh', config: CONFIG, baseline: rig.baseline, mirror }));
+    const l = launch(t, rig, channel);
+    await l.hello();
+    l.send({ type: 'describeRemote', id: 'd', remoteId: 'known' });
+    assert.deepEqual(await l.waitFor(f => f.id === 'd'), { type: 'remoteDescriptor', id: 'd', mirrorRoot: '/', exclude: ['/proc'] });
+
+    const out = async (id, argv) => {
+      l.send({ type: 'exec', id, remoteId: 'known', cwd: '/', argv, stdin: 'ignore' });
+      const end = await l.waitFor(f => f.id === id && ['exit', 'error'].includes(f.type), { timeoutMs: 20_000 });
+      const of = (type) => Buffer.concat(l.frames.filter(f => f.id === id && f.type === type).map(f => Buffer.from(f.dataB64, 'base64'))).toString();
+      assert.deepEqual([end.type, end.code, of('stderr')], ['exit', 0, ''], JSON.stringify(end));
+      return of('stdout');
+    };
+    const mounted = (await out('m', ['/bin/sh', '-c', MOUNTED])).split('\n').filter(Boolean);
+    assert.ok(mounted.includes('c'), JSON.stringify(mounted));
+
+    const one = (await out('one', ['env', 'LC_ALL=C', 'find', '/./.', '-mindepth', '1', '-maxdepth', '1', '-printf', '%y\\t%m\\t%s\\t%T@\\t%l\\t%f\\n']))
+      .split('\n').filter(Boolean).map(line => line.split('\t')).map(f => [f[0], f.at(-1)]);
+    // `#r`, the folder itself, `#s0` and its text, then three records an entry.
+    const records = (await out('many', readDirsArgv('L/.'))).split('\0');
+    const end = records.indexOf('#l0');
+    assert.ok(end > 6, JSON.stringify(records));
+    const many = [];
+    for (let i = 6; i < end; i += 3) many.push([records[i][0], records[i + 2]]);
+    assert.deepEqual(many.sort(), one.sort(), 'the two commands agree');
+    const names = many.map(([, name]) => name);
+    assert.equal(new Set(names).size, names.length, 'no name twice');
+    for (const name of mounted) assert.ok(many.some(([kind, n]) => kind === 'd' && n === name), `${name} in ${names}`);
   });
 }
 

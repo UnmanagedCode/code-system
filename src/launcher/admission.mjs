@@ -171,7 +171,8 @@ function derivationShaped(argv) {
  *   matched, so a test can prove no row shadows another. Never used in
  *   production.
  * @returns {{ok:true, op:string, argv:string[]}
- *          |{ok:false, reason:'envelope'|'excluded'|'oversize'|'no-row', drift:boolean}}
+ *          |{ok:false, reason:'envelope'|'excluded'|'oversize'|'no-row', op?:string, drift:boolean}}
+ *   `op` on a refusal is `oversize`'s: the row matched, and the command is that one.
  */
 export function admits(f, { all = false } = {}) {
   if (all) {
@@ -182,7 +183,7 @@ export function admits(f, { all = false } = {}) {
   const argv = f.argv;
   for (const row of ROWS) {
     if (!matches(row, argv)) continue;
-    if (!withinBounds(row, argv)) return { ok: false, reason: 'oversize', drift: false };
+    if (!withinBounds(row, argv)) return { ok: false, reason: 'oversize', op: row.op, drift: false };
     return { ok: true, op: row.op, argv };
   }
   for (const row of EXCLUDED) {

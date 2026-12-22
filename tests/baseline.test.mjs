@@ -246,14 +246,6 @@ test('the probe script\'s own busybox arms execute and produce the right verdict
 const probeAnswering = (stdout) => probeBaseline(null, { config: {}, remoteId: 'a' }, 'fp',
   { run: async () => ({ code: 0, stdout, stderr: '' }) });
 
-// Invariant: the probe records the host line's verdict either way, and records NO
-// key when the line never came, which is the one spelling of "not determined".
-test('the probe stores windowsHost, and no key without a HOST line', async () => {
-  assert.equal((await probeAnswering(`${GNU_OUT}HOST\tMINGW64_NT-10.0\n`)).windowsHost, true);
-  assert.equal((await probeAnswering(`${GNU_OUT}HOST\tLinux\n`)).windowsHost, false);
-  assert.equal(Object.hasOwn(await probeAnswering(GNU_OUT), 'windowsHost'), false);
-});
-
 // Invariant: the host line is not a capability, so it moves neither the verdict nor
 // `missing`, and it alone does not count as an answered probe.
 test('the HOST line leaves the tooling verdict unchanged', async () => {
@@ -269,8 +261,9 @@ test('the HOST line leaves the tooling verdict unchanged', async () => {
 
 // Invariant: the real probe script asks the question, so a real run records it.
 test('the probe script, really run, records this host as not Windows', async () => {
-  const baseline = await probeBaseline(createHostTransport(), { config: {}, remoteId: 'a' }, 'fp');
-  assert.equal(baseline.windowsHost, false);
+  const transport = { ...createHostTransport(), mayBeWindows: true };
+  const baseline = await probeBaseline(transport, { config: {}, remoteId: 'a' }, 'fp');
+  assert.equal(baseline.loginShell, 'posix');
 });
 
 // ── which login shell answers ────────────────────────────────────────
@@ -296,13 +289,12 @@ test('the probe records the login shell from the host line, for ssh only', async
     assert.equal(b.state, 'ok');
     return b;
   };
-  for (const [host, want, windowsHost] of [
-    ['Linux 6.1.0', 'posix', false], ['MINGW64_NT-10.0-26200 3.6.10', 'git-bash', true],
-    ['Linux 5.15.90.1-microsoft-standard-WSL2', 'git-bash', false], ['CYGWIN_NT-10.0 3.5.3', 'git-bash', false],
+  for (const [host, want] of [
+    ['Linux 6.1.0', 'posix'], ['MINGW64_NT-10.0-26200 3.6.10', 'git-bash'],
+    ['Linux 5.15.90.1-microsoft-standard-WSL2', 'git-bash'], ['CYGWIN_NT-10.0 3.5.3', 'git-bash'],
   ]) {
     const b = await of(windowsKind, host);
     assert.equal(b.loginShell, want, host);
-    assert.equal(b.windowsHost, windowsHost, `${host}: the mirror's question is a different one`);
   }
   assert.equal(Object.hasOwn(await of(windowsKind, ''), 'loginShell'), false);
   assert.equal(Object.hasOwn(await of({}, 'Linux 6.1.0'), 'loginShell'), false, 'docker, agent and host');

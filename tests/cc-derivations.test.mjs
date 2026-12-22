@@ -21,6 +21,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseSync } from 'vite';
 import { admits } from '../src/launcher/admission.mjs';
+import { completeRootListing } from '../src/launcher/rootlisting.mjs';
 import { DERIVATIONS_SKIP, PROVIDER_SYSTEM_REL, derivationsCheckout } from './ccCheckout.mjs';
 import { readDirsArgv } from './ccReadDirs.mjs';
 
@@ -30,11 +31,12 @@ const NOTICE = path.join(HERE, 'derivationsNotice.mjs');
 const found = derivationsCheckout();
 
 // Every member of `ProviderSystem` that sends a derived command, with the calls
-// that reach each shape of it. `frames: 0` marks a call that sends none.
+// that reach each shape of it. `frames: 0` marks a call that sends none, `root` one
+// that lists `/`.
 const DRIVE = {
   stat: [(s) => s.stat('/a')],
   lstat: [(s) => s.lstat('/a')],
-  readDir: [(s) => s.readDir('/a')],
+  readDir: [(s) => s.readDir('/a'), Object.assign((s) => s.readDir('/'), { root: true })],
   readlink: [(s) => s.readlink('/a')],
   realpath: [(s) => s.realpath('/a')],
   removeTree: [(s) => s.removeTree('/a')],
@@ -45,7 +47,7 @@ const DRIVE = {
   chmod: [(s) => s.chmod('/a', 0o100644)],
   readDirs: [
     Object.assign((s) => s.readDirs([]), { frames: 0 }),
-    (s) => s.readDirs([{ path: '/' }, { path: '/a/f', statOnly: true }]),
+    Object.assign((s) => s.readDirs([{ path: '/' }, { path: '/a/f', statOnly: true }]), { root: true }),
   ],
   assertRemoteKnown: [(s) => s.assertRemoteKnown()],
 };
@@ -232,8 +234,8 @@ function enclosing(functions, offset) {
     ?.functionName;
 }
 
-// PINS that cc cannot move a derived command without this repo's next test run
-// going red.
+// PINS that cc cannot move a derived command, nor the way it spells a listing of `/`,
+// without this repo's next test run going red.
 test('every derived command cc sends is admitted or excluded by name, and none goes undriven',
   { skip: found.skip }, async (t) => {
     const { checkout } = found;
@@ -277,11 +279,14 @@ test('every derived command cc sends is admitted or excluded by name, and none g
         for (const frame of sent) {
           const failure = driftFailure({ checkout, member, frame });
           if (failure) assert.fail(failure);
+          assert.equal(completeRootListing(admits(frame).op, frame.argv) !== frame.argv, call.root === true,
+            `ProviderSystem.${member} sent ${JSON.stringify(frame.argv)}: exactly a listing of '/' is completed on a`
+              + ' Windows host. Teach src/launcher/rootlisting.mjs how this cc spells it.');
           if (member === 'readDirs') readDirsSent = frame.argv;
         }
       }
     }
-    assert.deepEqual(readDirsSent, readDirsArgv('L/', 'S/a/f'), 'tests/ccReadDirs.mjs is no longer cc\'s argv');
+    assert.deepEqual(readDirsSent, readDirsArgv('L/.', 'S/a/f'), 'tests/ccReadDirs.mjs is no longer cc\'s argv');
 
     const { result } = await inspector.post('Profiler.takePreciseCoverage');
     const functions = result.find(s => s.url === url)?.functions;

@@ -38,12 +38,12 @@ if [ "$own" = own ] && [ -e "$CTL/refuse" ]; then echo 'ssh: connect to host h p
 exec /bin/sh -c "$last"
 `;
 
-// `uname`, which the host check runs, blocks while `$CTL/gate` exists and adds
-// its pid to `$CTL/uname.pids`.
-const UNAME = `#!/bin/sh
-echo $$ >> "$CTL/uname.pids"
+// `stat`, which a file read starts with, blocks while `$CTL/gate` exists and adds
+// its pid to `$CTL/stat.pids`.
+const STAT = `#!/bin/sh
+echo $$ >> "$CTL/stat.pids"
 while [ -e "$CTL/gate" ]; do sleep 0.02; done
-exec /bin/uname "$@"
+exec /usr/bin/stat "$@"
 `;
 
 async function rig(t, env = {}, over = {}) {
@@ -56,7 +56,7 @@ async function rig(t, env = {}, over = {}) {
   });
   const ssh = path.join(dir, 'ssh');
   await fs.writeFile(ssh, STAND_IN, { mode: 0o755 });
-  await fs.writeFile(path.join(dir, 'uname'), UNAME, { mode: 0o755 });
+  await fs.writeFile(path.join(dir, 'stat'), STAT, { mode: 0o755 });
   const store = await tempStore();
   t.after(() => store.cleanup());
   await writeRecord(store.dir, record('alpha', { kind: 'ssh', config: { host: 'h' }, enabled: true, ...over }));
@@ -138,18 +138,6 @@ test('when no channel can open, ops answer over the master', async (t) => {
   const calls = await r.calls();
   assert.ok(calls.includes('own'), 'a channel was tried');
   assert.equal(calls.filter(c => c === 'shared').length, 12);
-  await finish(r);
-});
-
-// PINS that ssh's live host check is one of the channel's ops: asking twice costs
-// one connection.
-test('the host check of describeRemote rides the held shell', async (t) => {
-  const r = await rig(t, {}, { mirror: { root: '/', exclude: [] } });
-  for (const id of ['h1', 'h2']) {
-    r.l.send({ type: 'describeRemote', id, remoteId: 'alpha' });
-    assert.equal((await r.l.waitFor(f => f.id === id)).type, 'remoteDescriptor');
-  }
-  assert.deepEqual(await r.calls(), ['own']);
   await finish(r);
 });
 
@@ -291,56 +279,54 @@ test('an unreachable host answers an admitted exec as the per-op path does, afte
   assert.deepEqual(await answer({}), without);
 });
 
-// The host check on the held shell. A mirror rooted at `/` with no stored
-// verdict is what asks for it.
-const HOST_CHECK = { mirror: { root: '/', exclude: [] } };
-const ask = (r, id) => r.l.send({ type: 'describeRemote', id, remoteId: 'alpha' });
-const answered = (r, id) => r.l.waitFor(f => f.id === id);
+const READ_DONE = ['end', 'error'];
+const readEnd = (r, id) => r.l.waitFor(f => f.id === id && READ_DONE.includes(f.type));
 
-// PINS that a check whose channel dies is an error, and that a later ask answers.
-test('a host check whose channel dies is an error, and the next ask answers', async (t) => {
-  const r = await rig(t, {}, HOST_CHECK);
+// PINS that a file operation whose channel dies is an error, and that a later one
+// answers.
+test('a read whose channel dies is an error, and the next read answers', async (t) => {
+  const r = await rig(t);
   await r.set('gate');
-  ask(r, 'h1');
-  await until(async () => (await r.lines('uname.pids')).length === 1, 'the check to run');
+  r.l.send(readFrame('h1'));
+  await until(async () => (await r.lines('stat.pids')).length === 1, 'the read to run');
   process.kill(Number((await r.lines('own'))[0]), 'SIGKILL');
-  const err = await answered(r, 'h1');
-  assert.equal(err.type, 'error');
-  assert.equal(err.code, 'ETRANSPORT');
-  assert.match(err.message, /could not check whether this host runs Windows/);
+  const err = await readEnd(r, 'h1');
+  assert.deepEqual([err.type, err.code], ['error', 'ETRANSPORT']);
   await r.clear('gate');
-  ask(r, 'h2');
-  assert.equal((await answered(r, 'h2')).type, 'remoteDescriptor');
+  r.l.send(readFrame('h2'));
+  assert.equal((await readEnd(r, 'h2')).type, 'end');
   await finish(r);
 });
 
-// PINS that `close` on a check running on the channel kills it and silences its id.
-test('close while the host check runs on the channel ends it with no frame', async (t) => {
-  const r = await rig(t, {}, HOST_CHECK);
+// PINS that `close` on a file operation running on the channel kills it and silences
+// its id.
+test('close while a read runs on the channel ends it with no frame', async (t) => {
+  const r = await rig(t);
   await r.set('gate');
-  ask(r, 'h1');
-  await until(async () => (await r.lines('uname.pids')).length === 1, 'the check to run');
-  const pid = Number((await r.lines('uname.pids'))[0]);
+  r.l.send(readFrame('h1'));
+  await until(async () => (await r.lines('stat.pids')).length === 1, 'the read to run');
+  const pid = Number((await r.lines('stat.pids'))[0]);
   r.l.send({ type: 'close', id: 'h1' });
-  await until(() => !alive(pid), 'the check to die');
+  await until(() => !alive(pid), 'the read to die');
   await r.clear('gate');
-  ask(r, 'h2');
-  assert.equal((await answered(r, 'h2')).type, 'remoteDescriptor');
+  r.l.send(readFrame('h2'));
+  assert.equal((await readEnd(r, 'h2')).type, 'end');
   assert.deepEqual(r.l.frames.filter(f => f.id === 'h1'), []);
   await finish(r);
 });
 
-// PINS that `close` on a check still waiting for its channel means it never runs.
-test('close while the host check waits for the open: it never runs and says nothing', async (t) => {
-  const r = await rig(t, {}, HOST_CHECK);
+// PINS that `close` on a file operation still waiting for its channel means it never
+// runs.
+test('close while a read waits for the open: it never runs and says nothing', async (t) => {
+  const r = await rig(t);
   await r.set('hold');
-  ask(r, 'h1');
+  r.l.send(readFrame('h1'));
   await until(async () => (await r.lines('own')).length === 1, 'the open to start');
   r.l.send({ type: 'close', id: 'h1' });
   await r.clear('hold');
-  ask(r, 'h2');
-  assert.equal((await answered(r, 'h2')).type, 'remoteDescriptor');
-  assert.equal((await r.lines('uname.pids')).length, 1, 'only the second ask ran it');
+  r.l.send(readFrame('h2'));
+  assert.equal((await readEnd(r, 'h2')).type, 'end');
+  assert.equal((await r.lines('stat.pids')).length, 1, 'only the second read ran');
   assert.deepEqual(r.l.frames.filter(f => f.id === 'h1'), []);
   await finish(r);
 });

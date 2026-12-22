@@ -867,23 +867,28 @@ live('the fixture image PASSES the tooling baseline, so the suite above is not v
   assert.deepEqual(parsed.missing, []);
 });
 
-// PINS: a real Linux sshd with no stored verdict is asked, and still answers the
-// stored `/` and its excludes.
-live('a Linux host with no verdict still advertises its stored /', async (t, g) => {
+// PINS that completing cc's listing of `/` adds nothing on a real Linux host: one never
+// checked, which is sent the function, lists what one known to be Linux lists.
+live('a Linux host never checked lists / as one known to be Linux does', async (t, g) => {
   const target = await withSshTarget(t, g);
   const store = await tempStore();
   t.after(() => store.cleanup());
-  const mirror = { root: '/', exclude: ['/proc', '/dev', '/sys'] };
-  await writeRecord(store.dir, sshRecord('alpha', target.alias, { mirror }));
+  const known = { state: 'ok', fingerprint: 'fp', missing: [], checkedAt: null, loginShell: 'posix' };
+  await writeRecord(store.dir, sshRecord('unchecked', target.alias));
+  await writeRecord(store.dir, sshRecord('linux', target.alias, { baseline: known }));
   const l = launcherFor(t, store, target.sshEnv);
   await l.hello();
-  const before = await authCount(g.cli, target.name);
-  l.send({ type: 'describeRemote', id: 'd1', remoteId: 'alpha' });
-  const d = await l.waitFor(f => f.id === 'd1');
-  assert.deepEqual(d, { type: 'remoteDescriptor', id: 'd1', mirrorRoot: '/', exclude: mirror.exclude },
-    `stderr=${l.stderr}`);
-  assert.equal(await settle(async () => (await authCount(g.cli, target.name)) === before + 1), true,
-    'the answer came from asking the host');
+  const readDir = ['env', 'LC_ALL=C', 'find', '/./.', '-mindepth', '1', '-maxdepth', '1', '-printf', '%y\\t%m\\t%s\\t%T@\\t%l\\t%f\\n'];
+  const names = async (remoteId) => {
+    const id = `ls-${remoteId}`;
+    l.send({ type: 'exec', id, remoteId, cwd: '/', argv: readDir, stdin: 'ignore' });
+    const end = await l.waitFor(f => f.id === id && ['exit', 'error'].includes(f.type));
+    assert.deepEqual([end.type, end.code, textOf(l.frames, id, 'stderr')], ['exit', 0, ''], JSON.stringify(end));
+    return textOf(l.frames, id).split('\n').filter(Boolean).map(line => line.split('\t').at(-1)).sort();
+  };
+  const linux = await names('linux');
+  assert.ok(linux.includes('etc'), JSON.stringify(linux));
+  assert.deepEqual(await names('unchecked'), linux);
 });
 
 // ── transports whose `env` lacks `--chdir`, and the failure rows ──────
@@ -1423,7 +1428,6 @@ for (const [shell, image] of [
     await tr.connect(target.config);
     const baseline = await probeBaseline(tr, { config: target.config, remoteId: 'alpha' }, 'fp');
     assert.equal(baseline.loginShell, 'posix');
-    assert.equal(baseline.windowsHost, false);
 
     const store = await tempStore();
     t.after(() => store.cleanup());

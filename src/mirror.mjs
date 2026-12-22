@@ -12,8 +12,7 @@
 // rather than cc's MIRROR_ADVERTISEMENT_INVALID (502) at session start. The
 // launcher passes what is stored through unvalidated, exactly as it already
 // does for `config`: one validator, no divergence risk, and a hand-edited store
-// file still gets a loud refusal from the authority that owns the rule. Its one
-// exception is `rootHidesDrives` on a Windows host, where nothing is advertised.
+// file still gets a loud refusal from the authority that owns the rule.
 //
 // THE RULES MIRROR cc's OWN (`$CC_CHECKOUT/src/systems/mirror.ts`,
 // `validateAdvertisement` / `normalAbsolute`) deliberately, plus exactly one of
@@ -123,12 +122,4 @@ export function validateMirror(raw) {
   // Order preserved: the operator typed this list, and reordering it would make
   // the form's text and the stored value two different things.
   return { ok: true, mirror: { root, exclude } };
-}
-
-// Is this a mirror that cannot work on a Windows host? Git Bash lists `/`
-// without the drives, and cc reads a listing as proof of absence. Only a VALID
-// mirror: a malformed one stays cc's to refuse.
-export function rootHidesDrives(mirror) {
-  const v = validateMirror(mirror);
-  return v.ok && v.mirror?.root === '/';
 }

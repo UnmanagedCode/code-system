@@ -28,7 +28,7 @@
 // mark the whole row broken. It is per-remote and belongs on the card.
 
 import {
-  CMD_SHELL, HOST_LINE, LOGIN_SHELL_CAPABILITY, NO_GIT_BASH, POWERSHELL_TEXT, loginShellFrom, windowsHostFrom,
+  CMD_SHELL, HOST_LINE, LOGIN_SHELL_CAPABILITY, NO_GIT_BASH, POWERSHELL_TEXT, loginShellFrom,
 } from './launcher/hostos.mjs';
 import { makeRunner } from './launcher/run.mjs';
 
@@ -158,14 +158,12 @@ export async function probeBaseline(transport, record, fingerprint, { run = null
   }
   parsed ??= parseProbeOutput(res);
   if (transport?.mayBeWindows) loginShell ??= loginShellFrom(res?.stdout);
-  // Not a capability: absent is the one spelling of "not determined".
-  const windowsHost = windowsHostFrom(res?.stdout);
   return {
     state: parsed.state,
     fingerprint: fingerprint ?? null,
     missing: parsed.missing,
     checkedAt: new Date().toISOString(),
-    ...(windowsHost !== undefined ? { windowsHost } : {}),
+    // Not a capability: absent is the one spelling of "not determined".
     ...(loginShell !== undefined ? { loginShell } : {}),
   };
 }

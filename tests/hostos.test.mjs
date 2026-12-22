@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { HOST_LINE, loginShellFrom, windowsHostFrom } from '../src/launcher/hostos.mjs';
+import { HOST_LINE, loginShellFrom } from '../src/launcher/hostos.mjs';
 
 const run = (PATH = process.env.PATH) => execFileSync('/bin/sh', ['-c', HOST_LINE],
   { env: { PATH }, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -19,23 +19,21 @@ async function shimmedUname(t, answer) {
   return dir;
 }
 
-// Invariant: on this Linux the script answers a HOST line that reads as not Windows.
+// Invariant: on this Linux the script answers a HOST line that reads as `posix`.
 test('this host is not Windows', () => {
   const out = run();
   assert.match(out.toString('utf8'), /^HOST\tLinux \S+\n$/);
-  assert.equal(windowsHostFrom(out), false);
   assert.equal(loginShellFrom(out), 'posix');
 });
 
-// Invariant: Git Bash's two uname prefixes read as Windows, and nothing else does.
-test('MINGW and MSYS are Windows; any other value, an empty one included, is not', async (t) => {
-  for (const [answer, want] of [
-    ['MINGW64_NT-10.0-26200', true], ['MSYS_NT-10.0-19045', true],
-    ['CYGWIN_NT-10.0', false], ['Darwin', false], ['not-MINGW', false], ['', false],
-  ]) {
-    const dir = await shimmedUname(t, answer);
-    assert.equal(windowsHostFrom(run(`${dir}:${process.env.PATH}`)), want, JSON.stringify(answer));
-  }
+// Invariant: the script reports the host's own `uname`, and a host without one
+// answers a HOST line that determines nothing.
+test('the script carries what uname answers, and no uname determines nothing', async (t) => {
+  const dir = await shimmedUname(t, 'MINGW64_NT-10.0-26200');
+  assert.equal(loginShellFrom(run(`${dir}:${process.env.PATH}`)), 'git-bash');
+  const none = run('/nonexistent-xyz');
+  assert.match(String(none), /^HOST\t\n$/);
+  assert.equal(loginShellFrom(none), undefined);
 });
 
 // Invariant: `posix`, which lifts every protection, is said only of a machine that
@@ -51,23 +49,10 @@ test('loginShellFrom: posix is never said of a Windows machine, nor of no answer
   assert.equal(loginShellFrom('HOST\tLinux 6.1\nHOST\tMINGW64_NT-10.0 3.6\n'), 'git-bash', 'a banner does not decide');
 });
 
-// Invariant: a host with no `uname` answered, and its answer is "not Windows".
-test('no uname is a HOST line that reads as not Windows', () => {
-  assert.equal(windowsHostFrom(run('/nonexistent-xyz')), false);
-});
-
-// Invariant: with no HOST line at all nothing is determined, which is not `false`.
-test('output with no HOST line is undefined', () => {
-  for (const out of ['', 'OK\treadDir\n', 'HOSTNAME\tMINGW\n', Buffer.from('boom')]) {
-    assert.equal(windowsHostFrom(out), undefined, JSON.stringify(String(out)));
-  }
-  assert.equal(windowsHostFrom('OK\tshell\nHOST\tMINGW64_NT\n'), true, 'found among other lines');
-});
-
-// Invariant: the answer is the LAST HOST line, so a login banner that starts with
-// `HOST` cannot decide it.
-test('a banner line starting with HOST does not decide the answer', () => {
-  assert.equal(windowsHostFrom('HOST\nOK\tshell\nHOST\tMINGW64_NT\n'), true, 'a bare HOST banner');
-  assert.equal(windowsHostFrom('HOST\tsomething\nHOST\tMINGW64_NT\n'), true, 'a banner on a Windows host');
-  assert.equal(windowsHostFrom('HOST\tMINGW64_NT\nHOST\tLinux\n'), false, 'a Windows-looking banner on Linux');
+// Invariant: only a line whose tag is HOST answers, and the LAST one does, so a login
+// banner that starts with `HOST` cannot decide it.
+test('neither a similar tag nor a banner line decides the answer', () => {
+  assert.equal(loginShellFrom(Buffer.from('HOSTNAME\tMINGW\n')), undefined);
+  assert.equal(loginShellFrom('HOST\nOK\tshell\nHOST\tMINGW64_NT\n'), 'git-bash', 'a bare HOST banner');
+  assert.equal(loginShellFrom('HOST\tMINGW64_NT\nHOST\tLinux 6.1\n'), 'posix', 'a Windows-looking banner on Linux');
 });

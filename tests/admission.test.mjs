@@ -205,7 +205,7 @@ test('a `readDirs` that differs from cc\'s in head or operand shape is refused a
 });
 
 // PINS the two bounds, and that exceeding one is a quiet fallback rather than
-// drift. The byte bound counts bytes, not characters.
+// drift, which still names the operation. The byte bound counts bytes, not characters.
 test('a `readDirs` over the operand or byte bound is `oversize`, not drift', () => {
   const cases = [
     ['65 operands', Array(65).fill('L/a')],
@@ -214,7 +214,7 @@ test('a `readDirs` over the operand or byte bound is `oversize`, not drift', () 
   ];
   for (const [what, operands] of cases) {
     assert.deepEqual(admits(derivation(readDirsArgv(...operands))),
-      { ok: false, reason: 'oversize', drift: false }, what);
+      { ok: false, reason: 'oversize', op: 'readDirs', drift: false }, what);
   }
 });
 

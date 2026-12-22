@@ -6,7 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
 import { CredRow } from '@/components/CredRow';
 import {
-  baselineNotice, cardAlert, gateCopy, gateStatus, mirrorNote, mirrorSummary, own, probeStatus, stripeClass,
+  baselineNotice, cardAlert, gateCopy, gateStatus, mirrorSummary, own, probeStatus, stripeClass,
 } from '@/lib/cardState.mjs';
 import { DANGER_BUTTON, DOT, GATE_ON_BUTTON, TONE } from '@/lib/tone';
 import { cn } from '@/lib/utils';
@@ -47,7 +47,6 @@ export function RemoteCard({ remote, descriptor, busy, onGate, onEdit, onDelete,
   const alert = cardAlert(remote);
   const notice = baselineNotice(remote);
   const mirror = mirrorSummary(remote);
-  const withheldNote = mirrorNote(remote);
   const baselineState = remote.baseline?.state ?? 'unknown';
   // Own-property lookups only: a record's kind and baseline state are whatever its file says.
   const gateNote = gateCopy(remote.kind);
@@ -85,7 +84,6 @@ export function RemoteCard({ remote, descriptor, busy, onGate, onEdit, onDelete,
         {mirror && <Badge variant="secondary" className="font-mono">{mirror}</Badge>}
       </div>
 
-      {withheldNote && <p className="text-xs text-muted-foreground">{withheldNote}</p>}
 
       {/* The transport's OWN words, never a paraphrase: for ssh the ControlPath, for docker the image. */}
       {probe.detail && <p className="text-xs break-words text-muted-foreground">{probe.detail}</p>}

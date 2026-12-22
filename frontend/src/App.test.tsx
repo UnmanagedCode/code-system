@@ -176,21 +176,6 @@ describe('cards', () => {
     for (const id of ['on-up', 'on-down', 'off-up']) expect(card(id).queryByText(/^mirror /)).toBeNull();
   });
 
-  // Invariant: a withheld mirror is stated on the card, as a badge and a plain note rather than an
-  // alert, and only on the card the backend marked.
-  it('a withheld mirror shows its badge and note', async () => {
-    const marked: WorkingRemote = {
-      remoteId: 'winbox', kind: 'ssh', label: 'Win', enabled: false, config: { host: 'w' },
-      mirror: { root: '/', exclude: [] }, mirrorWithheld: true, baseline: { state: 'ok', windowsHost: true },
-      reachability: { connected: false, detail: 'no master' },
-    };
-    await renderApp({ remotes: [marked, ...REMOTES] });
-    expect(card('winbox').getByText('no mirror (Windows)').getAttribute('data-slot')).toBe('badge');
-    const note = card('winbox').getByText(/This host runs Windows, where \/ does not list the drives/);
-    expect(note.closest('[role="note"], [role="alert"]')).toBeNull();
-    expect(card('ssh-down').queryByText(/This host runs Windows/)).toBeNull();
-  });
-
   // Invariant: the target's own words reach the card: the probe detail and each baseline line.
   it("the target's own words reach the card, not a paraphrase", async () => {
     await renderApp();
