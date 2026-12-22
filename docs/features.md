@@ -164,13 +164,38 @@ target needs **GNU coreutils, GNU findutils and a POSIX shell**.
 
 An **ssh** target also needs a POSIX `/bin/sh` and a `/usr/bin/env` that accepts
 `-i` and `--` (BusyBox's does), and its login shell must be a POSIX shell
-or fish; tcsh and csh are not supported. It does not need GNU `env --chdir`.
+or fish, or Windows' `cmd.exe` (below); tcsh and csh are not supported. It does
+not need GNU `env --chdir`.
 
 **Windows (Win32-OpenSSH + Git for Windows).** An ssh target can be a Windows
 host when:
 
-- sshd's `DefaultShell` (registry `HKLM\SOFTWARE\OpenSSH\DefaultShell`) is Git's `bash.exe`;
+- [Git for Windows](https://gitforwindows.org) is installed there, for all users or for the ssh user;
 - project paths are given in POSIX form (`/c/Users/...`).
+
+sshd needs no setting. Its default shell (registry
+`HKLM\SOFTWARE\OpenSSH\DefaultShell`) may be:
+
+| Default shell | Works |
+|---|---|
+| none set, which is `cmd.exe` | yes: code-system starts Git Bash through it |
+| Git's `bin\bash.exe` | yes |
+| PowerShell | no. The card says that the default ssh shell is PowerShell and how to change it |
+
+- **Where Git Bash is looked for**, when the shell is `cmd.exe`, in this order:
+  `%LOCALAPPDATA%\Programs\Git`, `%ProgramFiles%\Git`, then beside the `git.exe`
+  on `PATH`. Git in any other folder is found once its `cmd` folder is on `PATH`.
+  When there is none, the card says so and names these places.
+- **After changing the default shell, or installing or moving Git, Disconnect and
+  Connect the card.** The shell is checked when a new connection is made. Until
+  then a command may be refused with a message that says to reconnect; it has not
+  run.
+- **Going through `cmd.exe` costs next to nothing.** `/bin/true` over an open
+  connection took as long as with Git Bash as the default shell: a median difference
+  under 1 ms in 51 alternating runs, where single runs differ by about 20 ms. A
+  9,000-character command took about 23 ms more than a short one.
+- **A `cmd.exe` AutoRun command that prints anything breaks the check** (registry
+  `Software\Microsoft\Command Processor\AutoRun`), as its output comes before ours.
 
 The card's mirror may stay at its default. There `/` does not list the drives, so
 code-system advertises **no mirror** instead and a worker sees its project only.
@@ -186,8 +211,7 @@ Known limits, found live:
 - Git Bash ignores a literal CR in **script text** (a shell command), as it does locally. Arguments, environment values, paths and file contents keep theirs.
 - Git Bash rewrites POSIX paths in the arguments of a **native Windows program** it starts (`git.exe` sees `/usr/bin` as `C:/…/Git/usr/bin`), as it does locally.
 - A command over 1 MiB is refused with an error that says so. The same limit holds for any ssh host until its card has been checked once. Put the data in a file or on stdin. A Linux host takes less, and nothing runs past its limit: about 128 KiB for any command once the card has been checked, and before that for a shell command or one with a CR in an argument. The errors are in `docs/protocol.md` → "`ssh` — what goes on the wire".
-- A terminal's command line is limited to about 8,000 characters, also until the host has been checked.
-- Terminals are untested.
+- Terminals do not work when the default shell is `cmd.exe`, and are refused with a message that says so. Under Git Bash they are untested, and a terminal's command line is limited to about 8,000 characters there. That limit also holds for any ssh host until its card has been checked.
 
 A **Docker** target specifically needs GNU coreutils and findutils, a POSIX
 `/bin/sh`, an executable **`/bin/bash`** (the `shell` exec form is a login
