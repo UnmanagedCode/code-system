@@ -238,15 +238,23 @@ test('a child that ignores SIGTERM is dead by the time the answer arrives', asyn
   assert.equal(deadAtAnswer, true);
 });
 
-// PINS: an answer given at the bound says descendants may survive even where the
-// group kill works, because something out of its reach still holds the output.
-test('a group kill that cannot reach the holder answers descendantsMaySurvive', async (t) => {
+// A background process in the shell's own group, its pid recorded, holding none
+// of the streams. It starts before CLIENT, so it is up by `ready`.
+const JOB = 'sleep 20 >/dev/null 2>&1 &\necho $! >> "$1/pids"; echo $! > "$1/job"\n';
+
+// PINS: a `processGroup` signal reaches the whole local process group, and the
+// answer at the bound still says descendants may survive: something outside the
+// group holds the output.
+test('a group signal kills the whole group, and a holder outside it is still reported', async (t) => {
   const r = await rig(t, { detached: true, reapDeadlineMs: 50 });
-  await r.held();
+  await r.exec('x', ['/bin/sh', '-c', JOB + CLIENT, 'sh', r.dir, HOLDER]);
   assert.ok(await r.ready());
+  const job = Number(readFileSync(r.at('job'), 'utf8'));
+  assert.ok(job > 1 && !dead(job), 'the premise: the background process is up');
   await r.send({ type: 'signal', id: 'x', signal: 'SIGTERM', processGroup: true });
   const exit = await r.exitOf('x');
   assert.ok(exit, 'answered');
+  assert.ok(await until(() => dead(job)), 'the background process in the group is dead');
   assert.ok(r.holderAlive(), 'the premise: the holder left the group');
   assert.equal(exit.descendantsMaySurvive, true);
 });
