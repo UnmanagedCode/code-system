@@ -1296,6 +1296,44 @@ live('channel: a 1 MiB write takes its own exec, and it and the read are byte-ex
   assert.deepEqual((await readFileOp(runner, { path: '/tmp/cc-big' })).data, data);
 });
 
+// ── the command string's spelling ────────────────────────────────────
+
+// PINS that the one spelling every host gets is still exact on a real Linux
+// sshd: backslash runs, both quotes and a CR, as argv and as an environment value.
+live('hostile words reach a real host byte-exact, as argv and in the environment', async (t, g) => {
+  const target = await withSshTarget(t, g);
+  const l = launcherFor(t, await storeFor(t, target), target.sshEnv);
+  await l.hello();
+  const words = [
+    ...Array.from({ length: 6 }, (_, i) => '\\'.repeat(i + 1)).flatMap(r => [r, `${r}a`, `${r}"`, `${r}'`, `${r}$HOME`, `${r}\n`]),
+    'a\rb', '\r\n', '\\\\\r', '`id`', '*', 'é😀',
+  ];
+  l.send({ type: 'exec', id: 'a', remoteId: 'alpha', cwd: '/', argv: ['printf', '%s\\0', ...words], stdin: 'ignore' });
+  assert.equal((await l.waitFor(f => f.type === 'exit' && f.id === 'a')).code, 0, textOf(l.frames, 'a', 'stderr'));
+  assert.deepEqual(textOf(l.frames, 'a').split('\0').slice(0, -1), words);
+
+  const env = Object.fromEntries(words.map((w, i) => [`V${i}`, w]));
+  l.send({ type: 'exec', id: 'e', remoteId: 'alpha', cwd: '/', argv: ['/usr/bin/env', '-0'], env, stdin: 'ignore' });
+  assert.equal((await l.waitFor(f => f.type === 'exit' && f.id === 'e')).code, 0, textOf(l.frames, 'e', 'stderr'));
+  assert.deepEqual(textOf(l.frames, 'e').split('\0').filter(v => /^V\d+=/.test(v)), words.map((w, i) => `V${i}=${w}`));
+});
+
+// PINS that the way round the Windows limit is safe before the host is known: a
+// Linux host with no stored verdict gets a long command whole, and the command
+// reads end of input.
+live('a long command arrives whole on a host with no windowsHost verdict', async (t, g) => {
+  const target = await withSshTarget(t, g);
+  const l = launcherFor(t, await storeFor(t, target), target.sshEnv);
+  await l.hello();
+  const words = Array.from({ length: 60 }, (_, i) => `${i}:`.padEnd(1_000, '\\'));
+  l.send({
+    type: 'exec', id: 'n', remoteId: 'alpha', cwd: '/', stdin: 'ignore',
+    argv: ['/bin/sh', '-c', 'cat; printf "%s\\0" "$@"', 'sh', ...words],
+  });
+  assert.equal((await l.waitFor(f => f.type === 'exit' && f.id === 'n')).code, 0, textOf(l.frames, 'n', 'stderr'));
+  assert.deepEqual(textOf(l.frames, 'n').split('\0').slice(0, -1), words);
+});
+
 // ── registration, and the count proof ────────────────────────────────
 
 let ran = 0;

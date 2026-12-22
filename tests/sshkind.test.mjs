@@ -1656,6 +1656,21 @@ test('spawnPlan: arbitrary argv round-trips byte-exact through a real POSIX shel
   assert.deepEqual(r.stdout.toString('utf8').split('\0').slice(0, -1), values);
 });
 
+// PINS that a host known not to be Windows is dialled as if the Windows limit did
+// not exist, whatever the length, and that a short command never takes the way
+// round it on any verdict.
+test('spawnPlan: a long command to a host known not to be Windows is the plain argv, with no stdinHead', async (t) => {
+  await withTmpdir(t);
+  const argv = ['/bin/echo', 'x'.repeat(50_000)];
+  const p = plan({ argv, windowsHost: false });
+  assert.equal(remoteOf(p), wire('/w', ['--', 'CC_REMOTE=r1', 'CC_EXEC_TOKEN=tok', ...argv]));
+  assert.equal(p.stdinHead, undefined);
+  for (const windowsHost of [true, false, undefined]) {
+    assert.deepEqual(plan({ windowsHost }), plan(), `windowsHost ${windowsHost}`);
+    assert.equal(plan({ windowsHost }).stdinHead, undefined);
+  }
+});
+
 // ── the held-open channel: channelPlan ───────────────────────────────
 
 const channelPlan = (config = CONFIG, ctx = { remoteId: 'r1' }, env) =>
