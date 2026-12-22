@@ -613,11 +613,10 @@ test('a disabled pool offers nothing at all, and does not even count', async (t)
   assert.deepEqual(head(p.stats()), { admitted: 0, carried: 0, channels: 0 });
 });
 
-// PINS that a kind which offers no `channelPlan` is untouched — `ssh` and `host`
-// must be byte-identical after this change, and the seam is optional for exactly
-// that reason.
+// PINS that a kind which offers no `channelPlan`, as `host` does not, is never
+// given a channel: the seam is optional.
 test('a transport with no channelPlan is never given a channel', async (t) => {
-  const p = new ChannelPool({ transport: { kind: 'ssh' } });
+  const p = new ChannelPool({ transport: { kind: 'host' } });
   t.after(() => p.close());
   assert.equal(p.tryRun({ ...REQ, script: ':' }), null);
   assert.deepEqual(head(p.stats()), { admitted: 0, carried: 0, channels: 0 });

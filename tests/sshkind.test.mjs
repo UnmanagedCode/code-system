@@ -1655,3 +1655,60 @@ test('spawnPlan: arbitrary argv round-trips byte-exact through a real POSIX shel
   assert.equal(r.status, 0, String(r.stderr));
   assert.deepEqual(r.stdout.toString('utf8').split('\0').slice(0, -1), values);
 });
+
+// ── the held-open channel: channelPlan ───────────────────────────────
+
+const channelPlan = (config = CONFIG, ctx = { remoteId: 'r1' }, env) =>
+  createSshTransport({ cli: ['ssh', '-F', '/cfg'], ...(env ? { env } : {}) }).channelPlan(config, ctx);
+
+// The channel's remote command: the trampoline at `/`, then the held shell.
+const heldShell = (...assignments) => wire('/', ['--', ...assignments, '/bin/sh']);
+
+// PINS the whole channel argv: a connection of its own (never a session on the
+// master), no tty, one remote element that starts with a space, CC_REMOTE and no
+// per-op token, and nothing per-op that would split the pool's buckets.
+test('channelPlan: the whole argv, its own connection, CC_REMOTE and no token', () => {
+  const p = channelPlan();
+  assert.equal(p.file, 'ssh');
+  assert.deepEqual(p.args, [
+    '-F', '/cfg', '-T',
+    '-o', 'BatchMode=yes',
+    '-o', 'StrictHostKeyChecking=accept-new',
+    '-o', 'ConnectTimeout=5',
+    '-o', 'ControlPath=none',
+    '-o', 'ControlMaster=no',
+    '-o', 'ControlPersist=600',
+    '--', DEST, heldShell('CC_REMOTE=r1'),
+  ]);
+  assert.equal(p.env, undefined);
+  assert.equal(p.probeIdle, true);
+  assert.ok(Number.isInteger(p.maxPayloadBytes) && p.maxPayloadBytes > 0);
+  assert.equal(channelPlan(CONFIG, { remoteId: null }).args.at(-1), heldShell(), 'unrouted');
+  assert.equal(JSON.stringify(p).includes('CC_EXEC_TOKEN'), false);
+});
+
+// PINS that each credential reaches a channel as it reaches every other
+// invocation, and that a password is only ever in the client's environment.
+test('channelPlan: password, key and port remotes', () => {
+  const env = { PATH: '/usr/bin' };
+  const pw = channelPlan({ ...CONFIG, password: 'pw with $x' }, { remoteId: 'r1' }, env);
+  assert.equal(pw.env.CODE_SYSTEM_SSH_PASSWORD, 'pw with $x');
+  assert.equal(pw.env.SSH_ASKPASS_REQUIRE, 'force');
+  assert.ok(pw.args.includes('BatchMode=no'));
+  assert.ok(pw.args.includes('NumberOfPasswordPrompts=1'));
+  assert.equal(JSON.stringify(pw.args).includes('pw with'), false);
+  const key = channelPlan({ ...CONFIG, identityFile: '/k/id' });
+  assert.ok(runIndex(key.args, ['-i', '/k/id']) !== -1);
+  assert.ok(key.args.includes('IdentitiesOnly=yes'));
+  const port = channelPlan({ ...CONFIG, port: 2222 });
+  assert.ok(runIndex(port.args, ['-p', '2222']) !== -1);
+});
+
+// PINS what the far login shell makes of the remote string: the held shell
+// starts at `/`, knows its remote, and reads commands from its stdin.
+test('channelPlan: the remote string, through a real shell, holds a shell at / that knows its remote', () => {
+  const run = spawnSync('/bin/sh', ['-c', channelPlan().args.at(-1)],
+    { input: 'pwd; printf "%s\\n" "$CC_REMOTE"\n', encoding: 'utf8', cwd: os.tmpdir() });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, '/\nr1\n');
+});

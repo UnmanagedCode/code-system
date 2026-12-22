@@ -11,9 +11,9 @@
 // container already provides — the same dependency every derived file operation
 // already has (`tail`/`head`/`base64` in fileops.mjs).
 //
-// THE SEAM IS `Transport.channelPlan`, and it is OPTIONAL. `ssh` and `host`
-// implement none, so every call here answers "no channel" for them and they take
-// today's path unchanged.
+// THE SEAM IS `Transport.channelPlan`, and it is OPTIONAL. `host` implements
+// none, so every call here answers "no channel" for it and it takes the per-op
+// path.
 //
 // ONE RESPONSIBILITY: the pool, the framing and the op state machine. Which
 // FRAMES may ride it is admission.mjs's question, and reaping is the kind's.
@@ -89,6 +89,17 @@ export const CHANNEL_WAIT_MS = 20_000;
 // would keep every stale bucket's shell alive for ever.
 export const CHANNEL_LINGER_MS = 60_000;
 
+// THE IDLE PROBE, for a plan with `probeIdle`. A channel idle for this long is
+// STALE: before it is handed an op it answers one builtin-only round trip, and
+// is closed if it does not within `CHANNEL_PROBE_MS`. An op that finds no fresh
+// idle channel, new or queued, has every stale idle one of its bucket probed AT
+// ONCE and takes the first to answer; if none does, a new one is opened. So dead
+// idle connections cost one probe limit and one open whatever the cap, and never
+// an op. A healthy round trip is around a millisecond, with a worst measured one
+// of 13 ms.
+export const CHANNEL_PROBE_AFTER_MS = 5_000;
+export const CHANNEL_PROBE_MS = 2_000;
+
 // AFTER THE n-TH CONSECUTIVE FAILED OPEN, no open is attempted for
 // `min(firstMs·2^(n-1), maxMs)`; a successful open resets the count.
 //
@@ -108,14 +119,16 @@ export const LATENCY_BUCKETS_MS = Object.freeze([1, 2, 5, 10, 20, 50, 100, 200, 
 //
 // `default`: a single `sh` is strictly sequential, so without growth any
 // concurrency in cc's lookups would queue every op behind one channel. Four
-// idle shells per container is the same order as the transient exec clients
-// the per-op path creates and destroys.
+// idle shells per target is the same order as the transient exec clients the
+// per-op path creates and destroys. On `ssh` each is a login of its own, and a
+// bucket opens at most `cap - 1` at once, inside OpenSSH's default
+// `MaxStartups`.
 //
 // `min` IS 1, NOT 0: `CODE_SYSTEM_CHANNEL=0` is the one off switch, and the
 // conformance suite's off arm rests on it being the only one.
 //
 // `max`: each channel holds one host process for its whole life (a docker CLI
-// client, or a node bridge for `agent`), and each agent channel also holds one
+// or ssh client, or a node bridge for `agent`), and each agent channel also holds one
 // stream of the agent's `maxStreamsPerSession` (agent/agent.py `PROTOCOL`). The
 // ceiling sits well below that stream limit.
 export const CHANNEL_CAP = Object.freeze({ min: 1, default: 4, max: 16 });
@@ -210,12 +223,12 @@ const END = 'CCEND';
  * ENOENT. The redirect is on a group INSIDE the compound command, so both end
  * markers go to the real stderr.
  *
- * @param {{nonce:string, token:string, script:string, payloadBytes:number|null}} o
+ * @param {{nonce:string, token:string|null, script:string|null, payloadBytes:number|null}} o
  */
 export function buildOpCommand({ nonce, token, script, payloadBytes = null }) {
-  const q = shellQuote(script);
   const parts = [];
-  const op = `${TOKEN_VAR}=${token} /bin/sh -c ${q}`;
+  // With no script, the shell's own `:` — the probe's round trip.
+  const op = script === null ? ':' : `${TOKEN_VAR}=${token} /bin/sh -c ${shellQuote(script)}`;
   const run = payloadBytes !== null
     ? `head -c ${payloadBytes} 2>&3 3>&- | ${op} 2>&3 3>&-`
     : `${op} < /dev/null 2>&3 3>&-`;
@@ -297,6 +310,8 @@ export class ChannelPool {
   #waitMs;
   #lingerMs;
   #backoff;
+  #probeAfterMs;
+  #probeMs;
   #now;
   #buckets = new Map();
   #closed = false;
@@ -312,6 +327,7 @@ export class ChannelPool {
     maxPerTarget = CHANNEL_CAP.default, enabled = true,
     waitMs = CHANNEL_WAIT_MS, lingerMs = CHANNEL_LINGER_MS,
     backoff = CHANNEL_OPEN_BACKOFF, now = Date.now,
+    probeAfterMs = CHANNEL_PROBE_AFTER_MS, probeMs = CHANNEL_PROBE_MS,
   }) {
     this.#transport = transport;
     this.#idleMs = idleMs;
@@ -320,6 +336,8 @@ export class ChannelPool {
     this.#waitMs = waitMs;
     this.#lingerMs = lingerMs;
     this.#backoff = backoff;
+    this.#probeAfterMs = probeAfterMs;
+    this.#probeMs = probeMs;
     this.#now = now;
   }
 
@@ -389,6 +407,8 @@ export class ChannelPool {
     try { plan = this.#transport.channelPlan(config ?? {}, { remoteId }); }
     catch { return null; }
     if (!plan) return null;
+    // A larger payload than the channel can carry takes its own exec.
+    if (stdinData && stdinData.length > (plan.maxPayloadBytes ?? Infinity)) return null;
     this.#n.admitted += 1;
     const startedAt = this.#now();
     const opts = { script, stdinData, token, signal, collect, onStdout, onStderr, onDispatch, onLost };
@@ -397,9 +417,9 @@ export class ChannelPool {
     const bucket = this.#bucketFor(plan);
     bucket.cap = cap;
     this.#trim(bucket);
-    // THE FIRST idle channel in array order, always: the hot set stays compact,
-    // so a surplus channel ages out under steady load.
-    const ch = bucket.channels.find(isIdle);
+    // THE FIRST fresh idle channel in array order, always: the hot set stays
+    // compact, so a surplus channel ages out under steady load.
+    const ch = this.#fresh(bucket);
     if (ch) return this.#carry(ch, opts, startedAt);
     if (bucket.channels.length === 0 && bucket.opening === 0 && this.#now() < bucket.retryAt) {
       this.#n.released += 1;
@@ -442,6 +462,9 @@ export class ChannelPool {
       };
       this.#buckets.set(key, bucket);
     }
+    // The key is the argv alone, and a password rides in `env`: the next open
+    // takes the latest.
+    bucket.plan = plan;
     return bucket;
   }
 
@@ -456,6 +479,24 @@ export class ChannelPool {
     return run;
   }
 
+  #stale(ch) {
+    return ch.bucket.plan.probeIdle === true && this.#now() - ch.idleSince >= this.#probeAfterMs;
+  }
+
+  // The channel an op may be handed at once, if any.
+  #fresh(bucket) {
+    return bucket.channels.find(c => isIdle(c) && !this.#stale(c));
+  }
+
+  // The channel is BUSY while it is probed, so nothing is handed to it, and it
+  // goes on to the head waiter when it answers. Not a carried op.
+  async #probe(ch) {
+    if (ch.lingerTimer) { clearTimeout(ch.lingerTimer); ch.lingerTimer = null; }
+    ch.probing = true;
+    try { await this.#dispatch(ch, { script: null, token: null, collect: false, idleMs: this.#probeMs }); }
+    catch { /* unanswered: the watchdog has already closed the channel */ }
+  }
+
   #enqueue(bucket, opts, startedAt) {
     return new Promise((resolve, reject) => {
       const w = { resolve, reject, opts, startedAt, enqueuedAt: this.#now(), waitTimer: null, onAbort: null };
@@ -467,6 +508,8 @@ export class ChannelPool {
         w.onAbort = () => this.#withdraw(bucket, w);
         opts.signal.addEventListener('abort', w.onAbort, { once: true });
       }
+      // Before growing: it starts the probes, which `#grow` counts.
+      this.#serve(bucket);
       this.#grow(bucket);
     });
   }
@@ -512,15 +555,21 @@ export class ChannelPool {
     }
   }
 
-  // HANDOFF, synchronous: while a waiter and an idle channel both exist, the
-  // head waiter takes the channel. So an idle channel never coexists with a
-  // non-empty queue. Over-cap idle channels are retired first, so a lowered cap
-  // is never handed past.
+  // HANDOFF, synchronous: while a waiter and a fresh idle channel both exist,
+  // the head waiter takes the channel; with only stale ones, all are probed. So
+  // an idle channel never coexists with a non-empty queue. Over-cap idle channels
+  // are retired first, so a lowered cap is never handed past.
   #serve(bucket) {
     this.#trim(bucket);
     while (bucket.waiters.length > 0) {
-      const ch = bucket.channels.find(isIdle);
-      if (!ch) return;
+      const ch = this.#fresh(bucket);
+      if (!ch) {
+        // Found again each time: a probe that cannot be written closes its
+        // channel, and that may have probed others already.
+        let stale;
+        while ((stale = bucket.channels.find(isIdle))) void this.#probe(stale);
+        return;
+      }
       const w = bucket.waiters.shift();
       this.#unhook(w);
       this.#n.waited += 1;
@@ -554,7 +603,9 @@ export class ChannelPool {
   #grow(bucket) {
     if (this.#closed || this.#now() < bucket.retryAt) return;
     const limit = bucket.channels.length === 0 ? 1 : bucket.cap - bucket.channels.length;
-    while (bucket.opening < Math.min(bucket.waiters.length, limit)
+    // A channel being probed will take a waiter, so it asks for no open.
+    const probing = bucket.channels.filter(c => c.probing).length;
+    while (bucket.opening < Math.min(bucket.waiters.length - probing, limit)
       && bucket.channels.length + bucket.opening < bucket.cap) {
       bucket.opening += 1;
       void this.#open(bucket).then((ch) => {
@@ -569,6 +620,7 @@ export class ChannelPool {
     bucket.failures = 0;
     bucket.retryAt = 0;
     ch.ready = true;
+    ch.idleSince = this.#now();
     bucket.channels.push(ch);
     this.#n.channels += 1;
     let live = 0;
@@ -608,6 +660,8 @@ export class ChannelPool {
     } catch { return null; }
     const ch = {
       proc, bucket, ready: false, busy: false, dead: false, op: null, timer: null, lingerTimer: null,
+      // When it last went idle, and whether it is answering the probe now.
+      idleSince: 0, probing: false,
     };
     proc.stdin.on('error', () => { /* a dead far side is reported by the op, not here */ });
     proc.stdout.on('data', b => this.#onData(ch, 'out', b));
@@ -632,7 +686,7 @@ export class ChannelPool {
 
   #dispatch(ch, {
     script, stdinData = null, token, signal = null, collect = true, onStdout = null, onStderr = null,
-    onLost = null,
+    onLost = null, idleMs = this.#idleMs,
   }) {
     const nonce = makeNonce();
     return new Promise((resolve, reject) => {
@@ -642,6 +696,7 @@ export class ChannelPool {
         onStdout,
         onStderr,
         onLost,
+        idleMs,
         out: new Scan(`${END}-${nonce} `),
         err: new Scan(`${END}-${nonce}\n`),
         rdy: stdinData ? new Scan(`${RDY}-${nonce}\n`) : null,
@@ -691,9 +746,10 @@ export class ChannelPool {
   // one constant here and not two.
   #arm(ch) {
     if (ch.timer) clearTimeout(ch.timer);
+    const { idleMs } = ch.op;
     ch.timer = setTimeout(() => {
-      this.#kill(ch, `no output for ${this.#idleMs}ms — the channel is idle and presumed desynced`);
-    }, this.#idleMs);
+      this.#kill(ch, `no output for ${idleMs}ms — the channel is idle and presumed desynced`);
+    }, idleMs);
     ch.timer.unref?.();
   }
 
@@ -798,6 +854,8 @@ export class ChannelPool {
     if (ch.timer) { clearTimeout(ch.timer); ch.timer = null; }
     ch.busy = false;
     ch.op = null;
+    ch.probing = false;
+    ch.idleSince = this.#now();
     if (!op.orphaned) {
       op.resolve({
         code: op.code,
@@ -875,6 +933,7 @@ export class ChannelPool {
     // Only a REGISTERED channel's death changes what the bucket can serve; a
     // channel still in its handshake is accounted for by its open's outcome.
     if (i !== -1 && ch.bucket.waiters.length > 0) {
+      this.#serve(ch.bucket);
       this.#grow(ch.bucket);
       this.#releaseIfStranded(ch.bucket);
     }

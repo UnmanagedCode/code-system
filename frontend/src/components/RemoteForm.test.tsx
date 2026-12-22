@@ -40,7 +40,7 @@ describe('the add form', () => {
     expect(within(tile).getByRole('heading', { name: 'New remote' })).toBeTruthy();
     expect(controlIds(tile)).toEqual(['f-id', 'f-kind', 'f-label', 'f-container', 'f-user', 'f-max-channels', 'f-mirror-on', 'f-mirror-root', 'f-mirror-exclude']);
     await user.selectOptions(byId<HTMLSelectElement>(tile, 'f-kind')!, 'ssh');
-    expect(controlIds(addTile())).toEqual(['f-id', 'f-kind', 'f-label', 'f-host', 'f-user', 'f-port', 'f-password', 'f-identityFile', 'f-mirror-on', 'f-mirror-root', 'f-mirror-exclude']);
+    expect(controlIds(addTile())).toEqual(['f-id', 'f-kind', 'f-label', 'f-host', 'f-user', 'f-port', 'f-password', 'f-identityFile', 'f-max-channels', 'f-mirror-on', 'f-mirror-root', 'f-mirror-exclude']);
     expect(within(addTile()).getByText('User (optional)')).toBeTruthy();
     expect(within(addTile()).getByText('Host')).toBeTruthy();
     expect([...byId<HTMLSelectElement>(addTile(), 'f-kind')!.options].map((o) => o.textContent)).toEqual(KINDS.map((k) => k.label));
@@ -253,7 +253,7 @@ describe('the edit form', () => {
   // and keeps the gate-reset warning visible.
   it('opens inline on its own card, pre-filled, and warns about the gate', async () => {
     const { form } = await openEdit('ssh-down');
-    expect(controlIds(form)).toEqual(['f-label', 'f-host', 'f-user', 'f-port', 'f-password', 'f-identityFile', 'f-mirror-on', 'f-mirror-root', 'f-mirror-exclude']);
+    expect(controlIds(form)).toEqual(['f-label', 'f-host', 'f-user', 'f-port', 'f-password', 'f-identityFile', 'f-max-channels', 'f-mirror-on', 'f-mirror-root', 'f-mirror-exclude']);
     expect(byId(form, 'f-host')!.value).toBe('box');
     expect(byId(form, 'f-user')!.value).toBe('me');
     expect(byId(form, 'f-label')!.value).toBe('Box');
@@ -307,7 +307,7 @@ describe('the edit form', () => {
     const { user, form, calls } = await openEdit('ssh-plain', { remotes: [remote] });
     await submit(user, form, 'Save');
     await waitFor(() => expect(lastBody(calls, 'PATCH', 'api/remotes/ssh-plain')).toEqual({
-      label: 'Plain', config: { host: 'h', port: 2222 }, mirror: STORED_MIRROR,
+      label: 'Plain', config: { host: 'h', port: 2222 }, mirror: STORED_MIRROR, maxChannels: null,
     }));
   });
 
@@ -509,9 +509,16 @@ describe('Max parallel channels', () => {
     expect(visibleText(tile)).not.toMatch(/never queued/);
   });
 
-  // Invariant: a kind with no channel pool (`channelCap: null`) offers no field.
-  it('ssh has no Max parallel channels field', async () => {
+  // Invariant: an ssh remote takes a cap, and its tip says what one costs there.
+  it('ssh holds Max parallel channels, its tip naming the login each one is', async () => {
     const { tile } = await openAdd({ kinds: SSH_FIRST });
+    const input = within(detailsOf(tile)).getByLabelText(LABEL);
+    expect(document.getElementById(input.getAttribute('aria-describedby')!)!.textContent).toMatch(/one login/);
+  });
+
+  // Invariant: a kind with no channel pool (`channelCap: null`) offers no field.
+  it('a kind with no pool has no Max parallel channels field', async () => {
+    const { tile } = await openAdd({ kinds: [{ ...REAL_SSH, channelCap: null }, DOCKER] });
     expect(within(tile).queryByLabelText(LABEL)).toBeNull();
     expect(byId(tile, 'f-max-channels')).toBeNull();
   });

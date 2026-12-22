@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { ChannelPool } from '../src/launcher/channel.mjs';
 import { controlDir, controlPathFor, createSshTransport } from '../src/launcher/kinds/ssh.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import {
@@ -156,6 +157,18 @@ live('an alias-only remote keeps the pre-credentials ControlPath', async (t, g) 
   const transport = target.transport();
   await transport.connect(target.config);
   await fs.lstat(old);
+});
+
+// PINS that askpass answers for a channel too: a password remote's ops cost one
+// login, with no master.
+live('a password remote\'s ops on a held channel cost one login', async (t, g) => {
+  const { target, transport } = await credentialTarget(t, g);
+  const config = { host: target.ip, user: 'dev', password: PASSWORD };
+  const pool = new ChannelPool({ transport });
+  t.after(() => pool.close());
+  const runner = makeRunner(transport, config, 'alpha', { channels: pool });
+  for (let i = 0; i < 5; i++) assert.equal((await runner({ script: 'id -un' })).stdout.toString(), 'dev\n');
+  assert.equal(await authCount(g.cli, target.name, 'password for dev'), 1);
 });
 
 // ── registration, and the count proof ────────────────────────────────

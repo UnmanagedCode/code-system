@@ -38,6 +38,9 @@ RUN apt-get update \
       'if [ -n "$SSHD_PERMIT_TTY" ]; then' \
       '  printf "PermitTTY %s\n" "$SSHD_PERMIT_TTY" > /etc/ssh/sshd_config.d/00-tty.conf' \
       'fi' \
+      'if [ -n "$SSHD_MAX_SESSIONS" ]; then' \
+      '  printf "MaxSessions %s\n" "$SSHD_MAX_SESSIONS" > /etc/ssh/sshd_config.d/00-sessions.conf' \
+      'fi' \
       'if [ -n "$SSHD_PORTS" ]; then' \
       '  for p in $SSHD_PORTS; do printf "Port %s\n" "$p"; done > /etc/ssh/sshd_config.d/00-port.conf' \
       'fi' \

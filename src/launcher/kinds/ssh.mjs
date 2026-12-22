@@ -65,6 +65,9 @@ export const KIND_META = {
   // A mirror of the whole host is the useful default, as for a container. Applied AT
   // REGISTRATION ONLY (`mirrorsByDefault`).
   mirrorByDefault: true,
+  // THIS KIND OFFERS `channelPlan`, so its card carries a channel cap
+  // (`hasChannelPool`). tests/kindmeta.test.mjs pins the flag to the method.
+  channelPool: true,
   configFields: [
     {
       name: 'host',
@@ -204,6 +207,16 @@ const CHDIR_EXIT = 125;
 const CHDIR_REFUSED = 'code-system: cannot change directory to ';
 // `env`'s own exit for a command it could not exec (a missing binary).
 const ENV_EXEC_EXIT = 127;
+
+// THE HELD SHELL. The one shell every op already needs: `dash` is no faster and
+// the tooling baseline does not guarantee it.
+const CHANNEL_SHELL = '/bin/sh';
+
+// THE LARGEST PAYLOAD A CHANNEL CARRIES. The channel's watchdog counts the bytes
+// this side has handed over, and an ssh client takes about 2 MiB before the far
+// side reads them: the rest of a large upload then looks silent and a healthy
+// write is killed. This much stays inside the watchdog down to about 26 kB/s.
+const CHANNEL_MAX_PAYLOAD_BYTES = 256 * 1024;
 
 // The positional parameters are `<dir> [-i] -- <assignments…> <command…>`.
 // - `-P`: physical resolution, as chdir(2) does through `symlink/..`.
@@ -856,6 +869,35 @@ export function createSshTransport({ cli, env = process.env } = {}) {
       // spawn's stdio[0], so 'ignore' already gives ssh a closed stdin (it
       // cannot eat the launcher's frame stream) and 'pipe' is how writeFile's
       // base64 payload arrives and how EOF propagates. No `-n` and no `-i`.
+    },
+
+    // PURE, like `spawnPlan`. THE HELD SHELL OF src/launcher/channel.mjs, on a
+    // CONNECTION OF ITS OWN and never a session on the shared master:
+    // `MaxSessions` counts sessions per connection, so a channel can take none
+    // from an exec or terminal, and it works with no live master. An op sees the
+    // environment the per-op path gives it, at `/`. No `CC_EXEC_TOKEN` here: it
+    // rides on each op.
+    channelPlan(config, { remoteId = null } = {}) {
+      const auth = sshAuth(config, env);
+      const remote = remoteCommand([
+        CHDIR_SHELL, '-c', CHDIR_SCRIPT, 'sh', '/', '--',
+        ...(remoteId !== null ? [`CC_REMOTE=${remoteId}`] : []),
+        CHANNEL_SHELL,
+      ]);
+      return {
+        file: argv0[0],
+        args: [
+          ...argv0.slice(1),
+          ...sshBaseArgs('none', { master: 'no', config }),
+          ...auth.args,
+          '--', destFor(config), remote,
+        ],
+        env: auth.env,
+        maxPayloadBytes: CHANNEL_MAX_PAYLOAD_BYTES,
+        // A lost network or a suspended host leaves an idle connection looking
+        // healthy.
+        probeIdle: true,
+      };
     },
 
     // A TERMINAL (systems-protocol.md §5, "pty exec"). `child`, because a far

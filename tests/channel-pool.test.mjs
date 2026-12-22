@@ -14,6 +14,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { ChannelPool } from '../src/launcher/channel.mjs';
 import { buildReadScript, shellQuote } from '../src/launcher/fileops.mjs';
 import { buildReapScript } from '../src/launcher/kinds/reapscript.mjs';
@@ -754,6 +755,148 @@ test('onLost does not fire for an ended op, a queued op, or close()', async (t) 
   await assert.rejects(queued, (e) => e.code === 'ETRANSPORT');
   await busy.catch(() => {});
   assert.deepEqual(lost, []);
+});
+
+// ── large payloads, a changed credential ─────────────────────────────
+
+// PINS that a payload past the plan's limit never meets the channel's watchdog:
+// it is not admitted at all, and one at the limit is carried.
+test('a payload over maxPayloadBytes is refused to its own exec; one at the limit is carried', async (t) => {
+  const r = await rig(t);
+  const base = r.transport.channelPlan;
+  r.transport.channelPlan = (...a) => ({ ...base(...a), maxPayloadBytes: 1000 });
+  const p = pool(t, r);
+  await warm(p);
+  assert.equal(p.tryRun({ ...REQ, script: 'cat', stdinData: Buffer.alloc(1001, 0x61) }), null);
+  assert.equal(p.stats().admitted, 1);
+  const res = await p.tryRun({ ...REQ, script: 'cat', stdinData: Buffer.alloc(1000, 0x61) });
+  assert.equal(res.stdout.length, 1000);
+});
+
+// PINS that a changed password takes effect: the bucket is keyed on argv, which
+// the password is not part of, so the next open takes the latest plan.
+test('a plan with the same argv and a new env opens the next channel with the new env', async (t) => {
+  const r = await rig(t);
+  let password = 'old';
+  r.transport.channelPlan = () => ({ file: '/bin/sh', args: [], env: { ...process.env, PASSWORD_UNDER_TEST: password } });
+  const p = pool(t, r, { maxPerTarget: 1 });
+  const read = async () => (await p.tryRun({ ...REQ, script: 'printf %s "$PASSWORD_UNDER_TEST"' })).stdout.toString();
+  assert.equal(await read(), 'old');
+  password = 'new';
+  await assert.rejects(p.tryRun({ ...REQ, script: KILL_THE_CHANNEL }));
+  assert.equal(await read(), 'new');
+});
+
+// ── the idle probe ───────────────────────────────────────────────────
+
+const MUTE_RELAY = path.join(path.dirname(fileURLToPath(import.meta.url)), 'muteRelay.mjs');
+
+// Channels behind a relay the test can silence, on a clock the test steps.
+async function muted(t, { probeIdle = true, ...opts } = {}) {
+  const r = await rig(t);
+  r.transport.channelPlan = () => ({
+    file: process.execPath, args: [MUTE_RELAY, r.dir, '/bin/sh'], probeIdle,
+  });
+  const c = clock();
+  const p = pool(t, r, { now: c.now, probeAfterMs: 5_000, probeMs: 300, ...opts });
+  const relays = async () => (await fs.readFile(r.at('relays'), 'utf8')).trim().split('\n');
+  const commands = async () => (await fs.readFile(r.at('input'), 'utf8')).split('rc=$?').length - 1;
+  const silence = async () => Promise.all((await relays()).map(pid => r.set(`mute.${pid}`)));
+  return { r, p, c, relays, commands, silence };
+}
+
+// PINS that a dead idle connection costs a bounded probe, never an op: the op
+// runs once, on a new channel, long before the watchdog.
+test('a stale channel that no longer answers is replaced, and the op runs once on the new one', async (t) => {
+  const { r, p, c, silence } = await muted(t, { maxPerTarget: 1, idleMs: 8_000 });
+  await warm(p);
+  await silence();
+  c.step(5_000);
+  const ran = shellQuote(r.at('ran'));
+  const started = Date.now();
+  const res = await p.tryRun({ ...REQ, script: `printf x >> ${ran}; printf ok` });
+  assert.equal(res.stdout.toString(), 'ok');
+  assert.ok(Date.now() - started < 4_000, `${Date.now() - started} ms`);
+  assert.equal(await fs.readFile(r.at('ran'), 'utf8'), 'x');
+  assert.equal(p.stats().channels, 2);
+});
+
+// Fill the bucket with `n` live, idle channels.
+async function fill(p, n) {
+  await warm(p);
+  await Promise.all(Array.from({ length: n }, () => p.tryRun({ ...REQ, script: 'sleep 0.3' })));
+  assert.equal(p.stats().live, n);
+}
+
+// PINS that silent idle channels are probed together, never one after another:
+// whatever the cap, the op waits about one probe limit and one open, runs once,
+// and answers on a new channel. No open starts while the probes are out.
+test('silent idle channels, as after a suspend, cost one probe limit and one open', async (t) => {
+  const { r, p, c, relays, silence } = await muted(t, { maxPerTarget: 4, idleMs: 8_000, probeMs: 1_000 });
+  await fill(p, 3);
+  await silence();
+  c.step(5_000);
+  const ran = shellQuote(r.at('ran'));
+  const started = Date.now();
+  const run = p.tryRun({ ...REQ, script: `printf x >> ${ran}; printf ok` });
+  assert.equal(await until(async () => (await relays()).length > 3, 300), null, 'no open beside the probes');
+  assert.equal((await run).stdout.toString(), 'ok');
+  const took = Date.now() - started;
+  assert.ok(took >= 1_000 && took < 2_000, `one probe limit, not three: ${took} ms`);
+  assert.equal(await fs.readFile(r.at('ran'), 'utf8'), 'x');
+  assert.equal((await relays()).length, 4, 'one new channel');
+  assert.equal(p.stats().live, 1);
+});
+
+// PINS that one healthy channel among silent ones serves the op as soon as it
+// answers: nothing waits for the dead ones' probes to expire.
+test('a healthy channel among silent ones serves the op without waiting for them', async (t) => {
+  const { r, p, c, relays } = await muted(t, { maxPerTarget: 3, idleMs: 8_000, probeMs: 3_000 });
+  await fill(p, 3);
+  const [a, b] = await relays();
+  await r.set(`mute.${a}`);
+  await r.set(`mute.${b}`);
+  c.step(5_000);
+  const started = Date.now();
+  assert.equal((await p.tryRun({ ...REQ, script: 'printf ok' })).stdout.toString(), 'ok');
+  assert.ok(Date.now() - started < 1_500, `${Date.now() - started} ms`);
+  assert.equal((await relays()).length, 3, 'and opened nothing');
+});
+
+// PINS that a probe of a healthy channel costs one round trip and no login.
+test('an op on a stale live channel is probed first, and opens no second channel', async (t) => {
+  const { p, c, commands } = await muted(t);
+  await warm(p);
+  const before = await commands();
+  c.step(5_000);
+  assert.equal((await p.tryRun({ ...REQ, script: 'printf ok' })).stdout.toString(), 'ok');
+  assert.equal(await commands() - before, 2, 'the probe and the op');
+  assert.equal(p.stats().channels, 1);
+});
+
+// PINS that only a plan that asks is probed: docker and agent channels are
+// handed their op at once, however long they sat.
+test('without probeIdle nothing is probed', async (t) => {
+  const { p, c, commands } = await muted(t, { probeIdle: false });
+  await warm(p);
+  const before = await commands();
+  c.step(60_000);
+  assert.equal((await p.tryRun({ ...REQ, script: ':' })).code, 0);
+  assert.equal(await commands() - before, 1);
+});
+
+// PINS the login bound: a burst filling a proven bucket to its cap never has
+// more than cap - 1 opens in progress.
+test('a burst with cap waiters has at most cap - 1 opens in progress', async (t) => {
+  const r = await rig(t);
+  const p = pool(t, r, { maxPerTarget: 4 });
+  await warm(p);
+  await r.set('hold');
+  const runs = Array.from({ length: 5 }, () => p.tryRun({ ...REQ, script: 'sleep 0.3' }));
+  assert.ok(await until(async () => (await r.opens()) === 4, 2_000), 'three opens beside the live channel');
+  assert.equal(await until(async () => (await r.opens()) > 4, 300), null);
+  await r.clear('hold');
+  await Promise.all(runs);
 });
 
 // PINS that a reap arriving after its op settled touches nothing: tokens are per

@@ -396,7 +396,7 @@ differently on save:
 | **Run as** (docker only) | a **connection config** field the kind validates and stores | **switches the remote off**, like any other config change |
 | **Port** / **Password** / **Private key file** (ssh only) | **connection config** fields the kind validates and stores | **switches the remote off**, like any other config change |
 | **Mirror root** / **Excluded paths** | operator policy beside the config | leaves the gate and the baseline alone |
-| **Max parallel channels** (docker, agent) | operator policy beside the config | leaves the gate and the baseline alone |
+| **Max parallel channels** (docker, ssh, agent) | operator policy beside the config | leaves the gate and the baseline alone |
 
 ### What a worker can see: the mirror root
 
@@ -458,9 +458,9 @@ session root is the local image of.
 
 ### How many operations run at once: Max parallel channels
 
-**Max parallel channels** caps how many held-open channels code-system keeps for
-one remote — the shells that carry file reads and writes and code-conductor's own
-file lookups (`docs/architecture.md` → "The held-open channel").
+**Max parallel channels** (docker, SSH and agent remotes) caps how many held-open
+channels code-system keeps for one remote — the shells that carry file reads and
+writes and code-conductor's own file lookups (`docs/architecture.md` → "The held-open channel").
 
 - **Beyond the cap, operations wait briefly for a free channel**, first come
   first served. One fails with a timeout (`ETIMEDOUT`, and it never ran) only if
@@ -479,8 +479,11 @@ file lookups (`docs/architecture.md` → "The held-open channel").
   toward the new cap; **lowering it closes idle channels above the new cap** on
   the next operation, while a busy one finishes its work first.
 - **Editing it does not switch the remote off.**
-- **docker and agent only.** An ssh remote has no channel pool, so its form has
-  no such field.
+- **On SSH each channel is one login** to the server, separate from the shared
+  connection that commands and terminals use. A large file upload takes its own
+  session instead of a channel.
+- **After Disconnect** a switched-off remote refuses commands at once; an idle
+  channel still open to it closes within `CHANNEL_LINGER_MS`.
 - **`CODE_SYSTEM_CHANNEL=0` overrides it**: with the pool switched off for the
   whole launcher, every operation is a one-off command and this field does
   nothing.

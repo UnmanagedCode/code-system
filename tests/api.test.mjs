@@ -1279,16 +1279,26 @@ test('POST without maxChannels stores no key', async (t) => {
 
 // PINS that a kind with no channel pool refuses the field rather than storing
 // a value that would do nothing; `null` (the default) is harmless everywhere.
-test('POST maxChannels on ssh is refused by kind', async (t) => {
-  const { call } = await withApi(t);
-  const bad = await call('POST', '/remotes', {
-    remoteId: 's', kind: 'ssh', config: { host: 'h' }, maxChannels: CHANNEL_CAP.default,
-  });
+// Every registered kind has a pool, so the record is a hand-written one of an
+// unknown kind.
+test('PATCH maxChannels on a kind with no pool is refused by kind', async (t) => {
+  const { call, store } = await withApi(t);
+  await writeRecord(store.dir, record('s', { kind: 'telnet', config: { host: 'h' } }));
+  const bad = await call('PATCH', '/remotes/s', { maxChannels: CHANNEL_CAP.default });
   assert.equal(bad.status, 400);
-  assert.match(bad.body.error, /'ssh'/);
-  assert.equal((await readRemote('s')).reason, 'absent');
-  const ok = await call('POST', '/remotes', { remoteId: 's', kind: 'ssh', config: { host: 'h' }, maxChannels: null });
-  assert.equal(ok.status, 201);
+  assert.match(bad.body.error, /'telnet' has no channel pool/);
+  assert.equal(Object.hasOwn(await stored(store, 's'), 'maxChannels'), false);
+  assert.equal((await call('PATCH', '/remotes/s', { maxChannels: null })).status, 200);
+});
+
+// PINS that an ssh remote takes a channel cap.
+test('POST maxChannels on ssh is stored', async (t) => {
+  const { call, store } = await withApi(t);
+  const ok = await call('POST', '/remotes', {
+    remoteId: 's', kind: 'ssh', config: { host: 'h' }, maxChannels: CHANNEL_CAP.max,
+  });
+  assert.equal(ok.status, 201, JSON.stringify(ok.body));
+  assert.equal((await stored(store, 's')).maxChannels, CHANNEL_CAP.max);
 });
 
 // PINS the PATCH contract: the cap rides OUTSIDE `config`, so it resets
@@ -1329,12 +1339,12 @@ test('PATCH maxChannels keeps the gate and the baseline', async (t) => {
 
 // PINS that the form's bounds come from the ONE constant, served only for a
 // kind that has a pool to cap.
-test('GET /api/kinds serves channelCap for pool kinds only', async (t) => {
+test('GET /api/kinds serves channelCap for pool kinds', async (t) => {
   const { call } = await withApi(t);
   const kinds = Object.fromEntries((await call('GET', '/kinds')).body.kinds.map(k => [k.kind, k]));
   assert.deepEqual(kinds.docker.channelCap, CHANNEL_CAP);
   assert.deepEqual(kinds.agent.channelCap, CHANNEL_CAP);
-  assert.equal(kinds.ssh.channelCap, null);
+  assert.deepEqual(kinds.ssh.channelCap, CHANNEL_CAP);
 });
 
 // ── a stored `/` on a Windows host, backend side ─────────────────────

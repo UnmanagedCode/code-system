@@ -200,8 +200,10 @@ const verdict = (windowsHost) => ({ state: 'ok', fingerprint: 'f', missing: [], 
 const sshRecord = (id, over = {}) =>
   record(id, { kind: 'ssh', config: { host: id }, mirror: DEFAULT, ...over });
 
-// A reap is answered as proved; a `held` destination blocks until `gate` is gone;
-// everything else answers what `answer()` last wrote.
+// A dial for a held-open channel is refused, so the check takes the per-op path
+// (tests/ssh-channel.test.mjs has it on a channel). A reap is answered as proved;
+// a `held` destination blocks until `gate` is gone; everything else answers what
+// `answer()` last wrote.
 async function hostStub(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-hoststub-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
@@ -215,6 +217,7 @@ async function hostStub(t) {
   await answer();
   await fs.writeFile(at('ssh'), [
     '#!/bin/sh',
+    'case "$*" in *ControlPath=none*) exit 255 ;; esac',
     `case "$*" in *CCREAP*) echo reap >> ${q(at('reaps'))}; printf 'CCREAP ok 0 7\\n'; exit 0 ;; esac`,
     `printf '%s\\n' "$*" >> ${q(at('runs'))}`,
     `case " $* " in *" -- held "*) echo $$ > ${q(at('pid'))}; while [ -e ${q(at('gate'))} ]; do sleep 0.02; done ;; esac`,
