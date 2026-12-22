@@ -7,8 +7,11 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { admits } from '../src/launcher/admission.mjs';
+import { spawnSync } from 'node:child_process';
+import { admits, derivedCommand } from '../src/launcher/admission.mjs';
+import { buildOpCommand } from '../src/launcher/channel.mjs';
 import { shellQuote } from '../src/launcher/fileops.mjs';
+import { shortReadDirs } from '../src/launcher/listingforms.mjs';
 import { readDirsArgv } from './ccReadDirs.mjs';
 
 // The envelope every cc derivation carries on the wire (code-conductor
@@ -235,4 +238,24 @@ test('`readDirs` operands of exactly the byte bound are admitted, and one byte m
   const operands = (bytes) => ['L/a', `L/${'a'.repeat(bytes - 5)}`];
   assert.equal(admits(derivation(readDirsArgv(...operands(16 * 1024)))).ok, true);
   assert.equal(admits(derivation(readDirsArgv(...operands(16 * 1024 + 1)))).reason, 'oversize');
+});
+
+// PINS that the table's byte bound still holds with a short form in front: the largest
+// call it admits, made of quotes, which quoting makes longest, is one a shell can start.
+test('the largest admitted `readDirs` starts with its short form in front', () => {
+  const requests = Array.from({ length: 64 }, () => `S/${"'".repeat(254)}`);
+  const argv = readDirsArgv(...requests);
+  assert.equal(admits(derivation(argv)).ok, true);
+  assert.equal(admits(derivation(readDirsArgv(...requests.slice(1), `${requests[0]}'`))).ok, false, 'it is the largest');
+  for (const drives of [false, true]) {
+    const form = shortReadDirs(argv, { drives });
+    const text = buildOpCommand({ nonce: 'n', token: 'tok', argv: derivedCommand(form.argv) });
+    for (const shell of ['/bin/dash', '/bin/bash']) {
+      const r = spawnSync(shell, { input: text });
+      assert.match(r.stdout.toString('latin1'), /\nCCEND-n 0\n$/, r.stderr.toString());
+      const { fellBack, out } = form.parse(r.stdout.subarray(0, r.stdout.lastIndexOf('\nCCEND-n')));
+      assert.equal(fellBack, false);
+      assert.equal(out.toString('latin1').split('#s1\0').length - 1, 64, 'every request is answered');
+    }
+  }
 });

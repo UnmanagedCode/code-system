@@ -12,7 +12,7 @@ import {
   CHUNK_BYTES, DEFAULT_KILL_GRACE_MS, MAX_FILE_BYTES, PROTOCOL_VERSION,
   REQUEST_FRAMES, classifySpawnError,
 } from './protocol.mjs';
-import { admits } from './admission.mjs';
+import { admits, derivedCommand } from './admission.mjs';
 import { readFileOp, shellQuote, writeFileOp } from './fileops.mjs';
 import { feedStdin, makeRunner, stdinFor } from './run.mjs';
 import { Terminals } from './terminal.mjs';
@@ -472,22 +472,19 @@ export class Session {
       signalName: null,
       release: () => this.#spawnExec(f, id, remote, req),
     };
-    // The argv becomes a script through the same quoter fileops.mjs uses, so the
-    // channel runner has ONE input shape — identical to `makeRunner`'s
-    // `['/bin/sh','-c',script]`. A path containing a quote or a newline is safe:
-    // it sits inside the quoted operand.
-    //
     // A listing may go as its short form; `req` keeps today's command, for the
     // op's own exec.
     const short = verdict.op === 'readDirs' ? shortReadDirs(req.argv, { drives: req.drives })
       : verdict.op === 'readDir' && req.drives ? shortRootReadDir(req.argv) : null;
-    const script = (short?.argv ?? req.argv).map(shellQuote).join(' ');
+    const argv = short?.argv ?? req.argv;
+    // The liveness probe alone has no command of its own behind `env LC_ALL=C`.
+    const command = derivedCommand(argv);
     const run = this.#channels.tryRun({
       config: state.config,
       remoteId: state.handle.remoteId,
       maxChannels: remote?.maxChannels,
       loginShell: remote?.loginShell,
-      script,
+      ...(command ? { argv: command } : { script: argv.map(shellQuote).join(' ') }),
       token: req.token,
       // STREAMED, not collected: the frames go out as the bytes arrive, exactly
       // as the spawn path's stream handlers do, so a large `readDir` is not

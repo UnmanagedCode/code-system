@@ -17,6 +17,7 @@ import { CHANNEL_CAP, ChannelPool, buildOpCommand, validateMaxChannels } from '.
 import { makeNonce, readFileOp, shellQuote, writeFileOp } from '../src/launcher/fileops.mjs';
 import { buildReapScript } from '../src/launcher/kinds/reapscript.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
+import { readDirsArgv } from './ccReadDirs.mjs';
 
 // A Transport offering a channel that is just this machine's `/bin/sh` — which
 // is exactly what `docker exec -i <container> /bin/sh` hands the pool, minus
@@ -129,7 +130,91 @@ test('the op command frames by byte count with a per-call nonce and a per-op tok
   assert.ok(noPayload.includes('< /dev/null'),
     'and the op cannot read the channel\'s own command stream');
   assert.equal(noPayload.includes(a), false, 'two ops never share a nonce');
+
+  // The same framing around a program the held shell starts itself.
+  const direct = buildOpCommand({ nonce: b, token: 'TOK', argv: ['stat', '--', "/it's"] });
+  assert.ok(direct.includes(`CC_EXEC_TOKEN=TOK LC_ALL=C 'stat' '--' '/it'\\''s' < /dev/null`),
+    'the token and the locale are that program\'s env prefix, and every word is quoted');
+  assert.ok(direct.includes(`CCEND-${b} %s`) && direct.includes(`printf '\\nCCEND-${b}\\n' >&2`), 'both sentinels');
 });
+
+// ── a program the held shell starts itself ───────────────────────────
+
+const FIELDS = '%y\\t%m\\t%s\\t%T@\\t%l';
+// cc's commands by admission row, each on a folder that holds `d` (a folder with `f`
+// in it), `f`, `it's`, `l` (a link to `f`) and `e` (an empty folder): what succeeds and
+// what fails.
+const ADMITTED = {
+  stat: [(d) => ['-L', '-c', '%f %s %.3Y', '--', `${d}/f`], (d) => ['-L', '-c', '%f %s %.3Y', '--', `${d}/no`]],
+  lstat: [(d) => [`${d}/it's`, '-maxdepth', '0', '-printf', `${FIELDS}\\n`], (d) => [`${d}/no`, '-maxdepth', '0', '-printf', `${FIELDS}\\n`]],
+  readDir: [(d) => [`${d}/d/.`, '-mindepth', '1', '-maxdepth', '1', '-printf', `${FIELDS}\\t%f\\n`],
+    (d) => [`${d}/f/.`, '-mindepth', '1', '-maxdepth', '1', '-printf', `${FIELDS}\\t%f\\n`]],
+  readlink: [(d) => ['-v', '--', `${d}/l`], (d) => ['-v', '--', `${d}/f`]],
+  realpath: [(d) => ['-e', '--', `${d}/l`], (d) => ['-e', '--', `${d}/no`]],
+  mkdir: [(d) => ['--', `${d}/new`], (d) => ['--', `${d}/d`]],
+  'mkdir -p': [(d) => ['-p', '--', `${d}/a/b`], (d) => ['-p', '--', `${d}/f/x`]],
+  chmod: [(d) => ['0750', '--', `${d}/f`], (d) => ['0750', '--', `${d}/no`]],
+  unlink: [(d) => ['--', `${d}/f`], (d) => ['--', `${d}/d`]],
+  removeEntry: [(d) => ['-d', '--', `${d}/e`], (d) => ['-d', '--', `${d}/d`]],
+  symlink: [(d) => ['-sfnT', '--', 'f', `${d}/l`], (d) => ['-sfnT', '--', 'f', `${d}/d`]],
+  readDirs: [(d) => readDirsArgv(`L${d}/d`, `S${d}/no`).slice(3), (d) => ['-c', 'exit 7', d]],
+};
+const PROGRAM = { lstat: 'find', readDir: 'find', 'mkdir -p': 'mkdir', removeEntry: 'rm', symlink: 'ln', readDirs: 'sh' };
+const programOf = (row) => PROGRAM[row] ?? row;
+
+for (const shell of ['/bin/dash', '/bin/bash']) {
+  // PINS that leaving out `sh` and `env` changes no answer: the same output, error
+  // text and status, and the same effect.
+  test(`a command answers as it does behind env LC_ALL=C (${shell})`, async (t) => {
+    const { p } = shellPool(t, shell, { ...process.env, LC_ALL: 'C.UTF-8' });
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-direct-'));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const made = async (name) => {
+      const d = path.join(root, name);
+      for (const folder of ['d', 'e']) await fs.mkdir(path.join(d, folder), { recursive: true });
+      for (const file of ['f', "it's", 'd/f']) await fs.writeFile(path.join(d, file), 'x');
+      await fs.symlink('f', path.join(d, 'l'));
+      for (const e of ['d/f', 'd', 'e', 'f', "it's"]) await fs.utimes(path.join(d, e), 1, 1);
+      await fs.lutimes(path.join(d, 'l'), 1, 1);
+      return d;
+    };
+    const after = (d) => execFileSync('find', [d, '-printf', '%P %y %m %l\n'], { encoding: 'utf8' }).split('\n').sort();
+    for (const [row, [hit, miss]] of Object.entries(ADMITTED)) {
+      for (const [what, words] of [['hit', hit], ['miss', miss]]) {
+        // Folder names of one length, so that no size differs.
+        const [a, b] = [await made(`${programOf(row)}-direct`), await made(`${programOf(row)}-behind`)];
+        const direct = await onChannel(p, { argv: [programOf(row), ...words(a)] });
+        const behind = spawnSync('env', ['LC_ALL=C', programOf(row), ...words(b)]);
+        const text = (s) => s.toString('latin1').replaceAll(a, 'DIR').replaceAll(b, 'DIR');
+        assert.deepEqual([direct.code, text(direct.stdout), text(direct.stderr)],
+          [behind.status, text(behind.stdout), text(behind.stderr)], `${row}, ${what}`);
+        assert.equal(direct.code === 0, what === 'hit', `${row}: the ${what} is one`);
+        assert.deepEqual(after(a), after(b), `${row}, ${what}: the folder afterwards`);
+        for (const d of [a, b]) await fs.rm(d, { recursive: true });
+      }
+    }
+  });
+
+  // PINS that the reap still reaches the op and only the op: the program carries the
+  // token, and the shell that started it does not.
+  test(`only the command itself carries the token (${shell})`, async (t) => {
+    const { p } = shellPool(t, shell);
+    const res = await onChannel(p, {
+      token: 'feedface',
+      argv: ['sh', '-c', 'printf "%s %s\n" "$CC_EXEC_TOKEN" "$LC_ALL"; tr "\\0" "\\n" < /proc/$PPID/environ | grep -c feedface'],
+    });
+    assert.equal(res.stdout.toString(), 'feedface C\n0\n');
+  });
+
+  // PINS that no command is run by the held shell itself, where no reap could end it.
+  test(`no command cc sends is a builtin (${shell})`, () => {
+    for (const program of new Set(Object.keys(ADMITTED).map(programOf))) {
+      const said = execFileSync(shell, ['-c', `type ${program}`], { encoding: 'utf8' });
+      assert.match(said, /\/\S*/, said);
+      assert.doesNotMatch(said, /builtin|function|alias/, said);
+    }
+  });
+}
 
 // PINS the `$?` capture: the exit code rides the stdout sentinel, so every code
 // cc branches on has to survive the round trip.

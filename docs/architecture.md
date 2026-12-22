@@ -1261,8 +1261,8 @@ script's own refusal 2, a missing binary 126 or 127) costs no reopen. It is safe
 because a shell that exits by itself has waited for its foreground children, and
 a killed shell is reported as 128+n:
 
-- **single-command rows**: the shell forks one process (`env`, which execs the
-  tool), so the shell exiting means the tool is gone;
+- **single-command rows**: the held shell starts the tool itself and waits for it, so
+  the end marker means the tool is gone;
 - **`writeFile`, the resize relay**: only foreground commands, pipelines and
   `$(…)`, so a killed stage under a surviving shell still leaves the script
   waiting for its last writer;
@@ -1612,7 +1612,7 @@ own timeout.
 op has no host-side child at all — it is a command inside a shell that is already
 running — so `#terminate` cannot signal anything and the reap relay *is* its
 kill. That works because the token rides as the far-side **command's environment
-prefix** (`CC_EXEC_TOKEN=<tok> /bin/sh -c …`), never on the channel's own
+prefix** (`CC_EXEC_TOKEN=<tok> …`), never on the channel's own
 `docker exec -e`: measured, the channel shell's `/proc/<pid>/environ` carries
 zero tokens, the unmodified `buildReapScript` answers `CCREAP ok` having killed
 the op's tree alone, the relay spares the channel shell, and the reaped op still

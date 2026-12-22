@@ -24,12 +24,15 @@ import { readDirsArgv } from './ccReadDirs.mjs';
 import { readLauncherDiagnostics } from './launcherDiagnostics.mjs';
 
 // The channel fails its open (exit 3) while `<dir>/down` or `<dir>/nochannel`
-// exists. Its PATH puts `<dir>/bin` first, where an `env` wrapper blocks while
+// exists. Its PATH puts `<dir>/bin` first, where a `mkdir` wrapper blocks while
 // `<dir>/slow` exists — how a test keeps a DISPATCHED admitted op in flight.
 // `spawnPlan` runs the frame's argv locally, failing exit 3 while `<dir>/down`
 // exists, which `classifyFailure` reads as the target being down.
 const CHANNEL_SCRIPT = '[ -e "$1/down" ] && exit 3; [ -e "$1/nochannel" ] && exit 3; exec /bin/sh';
 const SPAWN_SCRIPT = 'd=$1; shift; [ -e "$d/down" ] && { echo "target is down" >&2; exit 3; }; exec "$@"';
+
+const realTool = (name) => execFileSync('/bin/sh', ['-c', `command -v ${name}`], { encoding: 'utf8' }).trim();
+const MKDIR = realTool('mkdir');
 
 // Feed a FIFO without blocking: a reader still parked on it gets its byte and
 // ends; with no reader the open fails ENXIO and there is nothing to free.
@@ -44,7 +47,7 @@ async function rig(t, poolOpts = {}, sessionOpts = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-chsess-'));
   const fifos = [];
   // ONE cleanup, in order, and on the FAILURE path too: a far-side reader left
-  // parked on a FIFO (or an `env` wrapper spinning on `slow`) outlives its
+  // parked on a FIFO (or a `mkdir` wrapper spinning on `slow`) outlives its
   // channel — the fake `reap` kills nothing — and holds this process's pipes,
   // so without it a failed assertion hangs the runner instead of failing.
   let session = null;
@@ -55,8 +58,8 @@ async function rig(t, poolOpts = {}, sessionOpts = {}) {
     await fs.rm(dir, { recursive: true, force: true });
   });
   await fs.mkdir(path.join(dir, 'bin'));
-  await fs.writeFile(path.join(dir, 'bin', 'env'),
-    `#!/bin/sh\nwhile [ -e ${JSON.stringify(path.join(dir, 'slow'))} ]; do sleep 0.01; done\nexec /usr/bin/env "$@"\n`,
+  await fs.writeFile(path.join(dir, 'bin', 'mkdir'),
+    `#!/bin/sh\nwhile [ -e ${JSON.stringify(path.join(dir, 'slow'))} ]; do sleep 0.01; done\nexec ${MKDIR} "$@"\n`,
     { mode: 0o755 });
   const reaps = [];
   const out = { reap: async (_config, handle) => { reaps.push(handle); } };
@@ -308,19 +311,22 @@ const stdoutOf = (r, id) => r.of(id).filter(f => f.type === 'stdout')
   .map(f => Buffer.from(f.dataB64, 'base64').toString('utf8')).join('');
 
 // PINS that the session path retires the channel of a killed exec, whatever its
-// row. The `env` shim, which every derivation runs through, kills the first op
-// and leaves a writer on the channel, which speaks once the next op runs.
-for (const [row, frame] of [
-  ['lstat', (r, id) => lstatFrame(id, r.dir)],
-  ['readDirs', (r, id) => derivationFrame(id, readDirsArgv('L/usr'))],
+// row. A shim of the program the held shell starts kills the first op and leaves a
+// writer on the channel, which speaks once the next op runs.
+for (const [row, tool, frame] of [
+  ['lstat', 'find', (r, id) => lstatFrame(id, r.dir)],
+  ['readDirs', 'sh', (r, id) => derivationFrame(id, readDirsArgv('L/usr'))],
 ]) {
   test(`a killed \`${row}\` retires its channel, and the exec queued behind it answers cleanly`, async (t) => {
     const r = await rig(t);
     const q = (name) => JSON.stringify(r.at(name));
     const waitFor = (name) => `i=0; while [ ! -e ${q(name)} ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done`;
-    await fs.writeFile(path.join(r.dir, 'bin', 'env'), [
+    // The next op is an `lstat`; for `readDirs` its `find` waits for the writer too.
+    const next = (name) => `if [ -e ${q('armed')} ]; then : > ${q('go')}; ${waitFor('done')}; exec ${realTool(name)} "$@"; fi`;
+    if (tool !== 'find') await fs.writeFile(path.join(r.dir, 'bin', 'find'), `#!/bin/sh\n${next('find')}\n`, { mode: 0o755 });
+    await fs.writeFile(path.join(r.dir, 'bin', tool), [
       '#!/bin/sh',
-      `if [ -e ${q('armed')} ]; then : > ${q('go')}; ${waitFor('done')}; exec /usr/bin/env "$@"; fi`,
+      next(tool),
       `: > ${q('armed')}`,
       `( trap '' PIPE; ${waitFor('go')}; printf STRAY; printf STRAY >&2; : > ${q('done')} ) &`,
       'kill -9 $$',
@@ -353,7 +359,7 @@ test('a failed `lstat` keeps its channel', async (t) => {
 // Put `tool` on the channel's PATH so that, while `<dir>/slow-<tag>` exists, a
 // run of it records its op's token and its pid and waits there, silent.
 async function stall(r, tool) {
-  const real = execFileSync('/bin/sh', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).trim();
+  const real = realTool(tool);
   const q = (name) => `${JSON.stringify(r.dir)}/${name}`;
   await fs.writeFile(path.join(r.dir, 'bin', tool), [
     '#!/bin/sh',
@@ -381,7 +387,7 @@ const writeFrames = (id, p) => [
 // PINS that an op whose channel dies under it is reaped, once, by its own token:
 // the far side does not end it by itself.
 for (const [what, tool, frames] of [
-  ['exec', 'env', (r) => [mkdirFrame('e', r.at('made'))]],
+  ['exec', 'mkdir', (r) => [mkdirFrame('e', r.at('made'))]],
   ['read', 'base64', (r) => [{ type: 'readFile', id: 'e', remoteId: 'alpha', path: r.at('file') }]],
   ['write', 'base64', (r) => writeFrames('e', r.at('written'))],
 ]) {
@@ -409,7 +415,7 @@ for (const [what, tool, frames] of [
 // PINS that a detached command is left alone when its channel dies.
 test('a detached channel exec whose channel dies is not reaped', async (t) => {
   const r = await rig(t, { idleMs: 800 });
-  await stall(r, 'env');
+  await stall(r, 'mkdir');
   await r.set('slow-a');
   await r.send(mkdirFrame('e', r.at('made')));
   await running(r, 'a');
@@ -431,7 +437,7 @@ test('a lost op\'s late reap kills that op and spares the one running after it',
     execFileSync('/bin/sh', ['-c', buildReapScript(handle.token)]);
     r.reaps.push(handle);
   };
-  await stall(r, 'env');
+  await stall(r, 'mkdir');
   await r.set('slow-a');
   await r.send(mkdirFrame('a', r.at('made-a')));
   const a = await running(r, 'a');
@@ -487,7 +493,7 @@ for (const [what, body] of [['fails', 'exit 1'], ['answers what cannot be read',
   test(`a short listing whose find ${what} ends in today's answer, and is counted`, async (t) => {
     const r = await rig(t);
     await fs.writeFile(path.join(r.dir, 'bin', 'find'),
-      `#!/bin/sh\ncase "$*" in *%d*) ${body} ;; esac\nexec ${execFileSync('/bin/sh', ['-c', 'command -v find'], { encoding: 'utf8' }).trim()} "$@"\n`,
+      `#!/bin/sh\ncase "$*" in *%d*) ${body} ;; esac\nexec ${realTool('find')} "$@"\n`,
       { mode: 0o755 });
     const frame = readDirsFrame('e', 'L/usr', 'S/etc');
     await r.send(frame);

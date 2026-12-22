@@ -231,12 +231,18 @@ const END = 'CCEND';
  * ENOENT. The redirect is on a group INSIDE the compound command, so both end
  * markers go to the real stderr.
  *
- * @param {{nonce:string, token:string|null, script:string|null, payloadBytes:number|null}} o
+ * AN OP IS A `script` FOR `/bin/sh -c`, OR AN `argv` that the held shell starts itself,
+ * under the `LC_ALL=C` cc asks for: two program starts fewer. The program must not be a
+ * builtin of the shell, which would run in it, without the token. With neither, the op
+ * is the shell's own `:`, the probe's round trip.
+ *
+ * @param {{nonce:string, token:string|null, script?:string|null, argv?:string[]|null, payloadBytes?:number|null}} o
  */
-export function buildOpCommand({ nonce, token, script, payloadBytes = null }) {
+export function buildOpCommand({ nonce, token, script = null, argv = null, payloadBytes = null }) {
   const parts = [];
-  // With no script, the shell's own `:` — the probe's round trip.
-  const op = script === null ? ':' : `${TOKEN_VAR}=${token} /bin/sh -c ${shellQuote(script)}`;
+  let op = ':';
+  if (argv !== null) op = `${TOKEN_VAR}=${token} LC_ALL=C ${argv.map(shellQuote).join(' ')}`;
+  else if (script !== null) op = `${TOKEN_VAR}=${token} /bin/sh -c ${shellQuote(script)}`;
   const run = payloadBytes !== null
     ? `head -c ${payloadBytes} 2>&3 3>&- | ${op} 2>&3 3>&-`
     : `${op} < /dev/null 2>&3 3>&-`;
@@ -421,6 +427,8 @@ export class ChannelPool {
  * op may still be running on the far side: its owner reaps it. Not at
  * `close()`, where the launcher has already reaped every op it holds.
    *
+   * The op is `script` or `argv` (`buildOpCommand`).
+   *
    * `loginShell` is this remote's stored fact, for `channelPlan`.
    *
    * `maxChannels` IS THIS REMOTE'S CAP, read off its record on every request
@@ -430,7 +438,7 @@ export class ChannelPool {
    * @returns {Promise<{code:number, stdout:Buffer, stderr:string}|null>|null}
    */
   tryRun({
-    config, remoteId = null, script, stdinData = null, token,
+    config, remoteId = null, script = null, argv = null, stdinData = null, token,
     signal = null, collect = true, onStdout = null, onStderr = null, maxChannels = undefined,
     onDispatch = null, onLost = null, loginShell = undefined,
   }) {
@@ -443,7 +451,7 @@ export class ChannelPool {
     if (stdinData && stdinData.length > (plan.maxPayloadBytes ?? Infinity)) return null;
     this.#n.admitted += 1;
     const startedAt = this.#now();
-    const opts = { script, stdinData, token, signal, collect, onStdout, onStderr, onDispatch, onLost };
+    const opts = { script, argv, stdinData, token, signal, collect, onStdout, onStderr, onDispatch, onLost };
 
     const cap = channelCapOf(maxChannels, this.#maxPerTarget);
     const bucket = this.#bucketFor(plan);
@@ -827,7 +835,7 @@ export class ChannelPool {
   }
 
   #dispatch(ch, {
-    script, stdinData = null, token, signal = null, collect = true, onStdout = null, onStderr = null,
+    script = null, argv = null, stdinData = null, token, signal = null, collect = true, onStdout = null, onStderr = null,
     onLost = null, idleMs = this.#idleMs,
   }) {
     const nonce = makeNonce();
@@ -874,7 +882,7 @@ export class ChannelPool {
       this.#arm(ch);
       try {
         ch.proc.stdin.write(buildOpCommand({
-          nonce, token, script, payloadBytes: stdinData ? stdinData.length : null,
+          nonce, token, script, argv, payloadBytes: stdinData ? stdinData.length : null,
         }));
       } catch (e) {
         this.#kill(ch, `the channel could not be written to: ${e?.message ?? e}`);

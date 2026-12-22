@@ -544,6 +544,17 @@ With no stdin payload there is no `CCRDY` clause, and the inner group is
 matching the spawn path's `stdin: 'ignore'`, and keeping the channel's own
 command stream out of reach of the op.
 
+**An admitted `exec` frame is sent without that `sh`, and without cc's `env`**: behind
+`env LC_ALL=C` its argv is the program itself, so the shell starts it with both
+variables as its prefix, `CC_EXEC_TOKEN=<tok> LC_ALL=C '<word>' … < /dev/null 2>&3 3>&-`.
+The scripts of `readFile` and `writeFile`, and the liveness probe `true`, which is a
+builtin, keep the `/bin/sh -c` form. cc can tell the difference in two cases:
+
+| Case | On a channel | On its own exec |
+|---|---|---|
+| the target lacks the program | exit 127 with the shell's `<program>: not found` (or `command not found`), which cc reads as `EUNKNOWN` | exit 127, `env: … No such file or directory`: `ENOENT` |
+| one word is longer than the target's limit for an argument, or for a path | the tool's own `File name too long` as long as the word fits an argument | the same words, or exit 126 with `Argument list too long`, because quoting makes the script one longer argument |
+
 | Element | Rule |
 |---|---|
 | `<nonce>` | **per call**, from `fileops.mjs`'s `makeNonce`. Never a fixed string: a command that echoed one could otherwise settle its own call early |
