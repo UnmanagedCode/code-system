@@ -642,13 +642,16 @@ answers the same bytes, exit status and error text, or ends in today's command.
 |---|---|---|---|
 | `readDirs` | one `find` for every requested path, translated on the host (`src/launcher/listingforms.mjs`) | a path other than `/` and `/.` that has an empty, `.` or `..` segment, a slash at its end or a newline | a folder cannot be read or searched; `find` fails for any reason; for a listing of `/` with drives, `/proc/mounts` cannot be read |
 | `readDir` of `/` on a host whose drives are added | one `find` over `/` and those drives | every other `readDir` | `find` fails for any reason; `/proc/mounts` cannot be read |
-| `readFile` of a whole file | one `tar` of that file, unpacked on the host (`src/launcher/fileforms.mjs`, `shortRead`) | a remote whose stored `baseline.loginShell` is not `git-bash` or `cmd`; a frame with an `offset` or `length` | the path is not a readable regular file; `tar` is missing or fails for any reason, a file over `SHORT_READ_MAX_KIB` or one that changed while it was read included |
+| `readFile` of a whole file | one `tar` of that file, unpacked on the host (`src/launcher/fileforms.mjs`, `shortRead`) | a remote whose stored `baseline.loginShell` is not `git-bash` or `cmd`; a frame with a `length`, or an `offset` other than 0 | the path is not a readable regular file; `tar` is missing or fails for any reason, a file that changed while it was read and one whose archive is over `SHORT_READ_ARCHIVE_KIB` included |
 | `writeFile` with `atomic` | `printf` to the temp file by the held shell, then `chmod` and `mv` (`src/launcher/fileforms.mjs`, `shortWrite`) | a remote whose stored `baseline.loginShell` is not `git-bash` or `cmd`; `exclusive` and plain writes; a path as in the first row; a body over `SHORT_WRITE_MAX_BYTES` as the shell reads it | always by second dispatch: the parent is missing or not writable, the target is a folder, `printf`, `chmod` or `mv` fails, or the shell is not Git Bash (`NOT_GIT_BASH`; that remote is then not offered it again for the life of the launcher) |
 
 **The short read** answers only from an archive that is whole: a header whose checksum
 holds, all of the data, the zero block behind it and exit status 0. The mode is the
 archive's, with the type bits of a regular file. `tar` is not a requirement on any host.
-A file over the bound costs the bound extra, then goes as today. One that was killed is
+The bound is the archive's: the file padded to whole
+blocks, its header, the end blocks and a long name's own entry. So the largest file read
+this way is a little smaller than the bound. One that does not fit costs the bound
+extra, then goes as today. One that was killed is
 refused as today's read is, and is not dispatched again.
 
 **The commit step.** The held shell carries no token, so nothing can kill what it runs

@@ -13,9 +13,10 @@ import { spawnSync } from 'node:child_process';
 import { promises as fs, readdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { ChannelPool } from '../src/launcher/channel.mjs';
 import { REGISTERED_KINDS, createTransport } from '../src/launcher/kinds/index.mjs';
 import { shortReadDirs, shortRootReadDir } from '../src/launcher/listingforms.mjs';
-import { FIND_FUNCTION, completeRootListing } from '../src/launcher/rootlisting.mjs';
+import { FIND_FUNCTION, MOUNTS_FUNCTION, completeRootListing } from '../src/launcher/rootlisting.mjs';
 import { Session } from '../src/launcher/session.mjs';
 import { readDirsArgv } from './ccReadDirs.mjs';
 
@@ -262,6 +263,38 @@ test('docker, agent and host are sent cc\'s exact listing of /', async () => {
       }
       if (kind === 'ssh') assert.ok(sent.length === 2 && sent.every(a => a[4].startsWith(FIND_FUNCTION)), 'ssh is sent the function');
       else assert.deepEqual(sent, cc, kind);
+      await session.shutdown();
+    }
+  }
+});
+
+// PINS the same on a held channel: `readDir` of `/` has a short form, and `readDirs` one
+// that looks for drives, only on ssh and only while the host may be Windows.
+test('on a held channel only a host that may be Windows is sent a listing of / with drives', async () => {
+  for (const kind of [...REGISTERED_KINDS, 'host']) {
+    for (const loginShell of [undefined, 'git-bash', 'cmd', 'posix']) {
+      const sent = [];
+      // The kind itself, with only what it would start replaced.
+      const transport = { ...createTransport(kind), channelPlan: () => null, spawnPlan: () => ({ file: 'true', args: [] }) };
+      const channels = new ChannelPool({ transport });
+      channels.tryRun = (req) => { sent.push(req.argv); return Promise.resolve({ code: 0, stdout: Buffer.alloc(0), stderr: '' }); };
+      const session = new Session({
+        transport, channels,
+        source: { async lookup() { return { ok: true, remote: { remoteId: 'r', config: {}, root: null, loginShell } }; } },
+        capabilities: {}, write: () => {}, warn: () => {}, onFatal: (m) => { throw new Error(m); },
+      });
+      await session.handle({ type: 'hello' });
+      for (const [i, argv] of [readDirArgv('/./.'), readDirsArgv('L/.')].entries()) {
+        await session.handle({ type: 'exec', id: `x${i}`, remoteId: 'r', cwd: '/', argv, stdin: 'ignore' });
+      }
+      const [one, many] = sent;
+      const what = `${kind} ${loginShell}`;
+      if (kind === 'ssh' && loginShell !== 'posix') {
+        for (const argv of [one, many]) assert.ok(argv[2].includes(MOUNTS_FUNCTION), what);
+      } else {
+        assert.deepEqual(one, readDirArgv('/./.').slice(2), what);
+        assert.ok(!many.join(' ').includes('/proc/mounts'), what);
+      }
       await session.shutdown();
     }
   }

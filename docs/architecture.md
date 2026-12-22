@@ -1358,8 +1358,9 @@ sets it to milliseconds rather than sleeping.
 
 **`readDirs` has a silent step**: today's command (behind the short form, and on the
 op's own exec) counts a directory's entries against cc's entry fence and prints
-nothing meanwhile; the short form's glob is silent the same way. Each request prints its own record before the count,
-so the silence is bounded by one directory's count (about 120 ms for 200,000
+nothing meanwhile; the short form's glob is silent the same way. Between two such steps a record is printed,
+the request's own ahead of its count in today's command and behind its glob in the short
+form, so the silence is bounded by one directory (about 120 ms for a count of 200,000
 entries). A directory slow enough to exceed `CHANNEL_IDLE_MS` holds its channel
 until then; cc has stopped waiting long before.
 
@@ -1488,7 +1489,7 @@ code-system launcher: channel carried <carried> of <admitted> admitted ops on <c
 | `queued` | `queued` | waiters now |
 | `wait_p50_ms` / `wait_p95_ms` / `wait_max_ms` | `waitP50Ms` / `waitP95Ms` / `waitMaxMs` | over ops that waited; max is exact |
 | `op_p50_ms` / `op_p95_ms` | `opP50Ms` / `opP95Ms` | over carried ops, from the `tryRun` call to settle (wait included) |
-| `fell_back` | — (`Session`'s own count) | short forms (`src/launcher/fallback.mjs`) that ended in today's command, in the same dispatch or a second one. A second dispatch is also one more `admitted` and `carried` op |
+| `fell_back` | — (`Session`'s own count) | short forms (`src/launcher/fallback.mjs`) that ended in today's command, in the same dispatch or a second one. The second dispatch of a file operation is also one more `admitted` op; that of a listing goes to its own exec, past the pool, and is not |
 
 - **Percentiles** come from the fixed histogram `LATENCY_BUCKETS_MS`
   (`src/launcher/channel.mjs`) and are reported as the **upper bound** of the

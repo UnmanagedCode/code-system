@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { buildOpCommand } from '../src/launcher/channel.mjs';
-import { NOT_GIT_BASH, SHORT_WRITE_MAX_BYTES, shortRead, shortWrite } from '../src/launcher/fileforms.mjs';
+import { NOT_GIT_BASH, SHORT_READ_ARCHIVE_KIB, SHORT_WRITE_MAX_BYTES, shortRead, shortWrite } from '../src/launcher/fileforms.mjs';
 import { readFileOp, writeFileOp } from '../src/launcher/fileops.mjs';
 import { MAX_FILE_BYTES } from '../src/launcher/protocol.mjs';
 import { gitBash, gitBashSession, realTool, treeOf, until } from './gitBash.mjs';
@@ -255,6 +255,46 @@ test("a short read that cannot be done gives today's answer in the same op", asy
   }
 });
 
+// PINS where the bound lies: it is the archive's, so the largest file that goes as the
+// short form is smaller by its header, the end blocks and, for a long name, that name's
+// entry. One byte more is today's.
+test('the bound of a short read is that of its archive', async (t) => {
+  const g = await gitBash(t);
+  const BLOCK = 512;
+  for (const name of ['f', 'n'.repeat(150)]) {
+    const file = g.at(name);
+    const nameBlocks = file.length > 100 ? 1 + Math.ceil((file.length + 1) / BLOCK) : 0;
+    const largest = SHORT_READ_ARCHIVE_KIB * KIB - (1 + 2 + nameBlocks) * BLOCK;
+    for (const [size, fell] of [[largest, 0], [largest + 1, 1]]) {
+      await fs.writeFile(file, Buffer.alloc(size, 'x'));
+      const { answer, ...how } = await readBothWays(g, { path: file });
+      assert.equal(answer.size, size);
+      assert.deepEqual(how, { offered: true, dispatches: 1, fell }, `${name}, ${size} bytes`);
+    }
+  }
+});
+
+// PINS that a file which changes while the real `tar` reads it is not answered from the
+// archive, but read again by today's script. The change comes after `tar` has written
+// its first record, and an append is repeated until the change time shows it.
+test("a short read of a file that changes under it gives today's answer", async (t) => {
+  const old = Buffer.alloc(100 * KIB, 'x');
+  for (const [what, change] of Object.entries({
+    grows: 'c=$(stat -c %z "$F"); while [ "$(stat -c %z "$F")" = "$c" ]; do printf more >> "$F"; done',
+    shrinks: 'truncate -s 50000 "$F"',
+  })) {
+    const g = await gitBash(t);
+    await fs.writeFile(g.at('f'), old);
+    await fs.writeFile(path.join(g.root, 'change'), `F='${g.at('f')}'\n${change}\n`);
+    await g.shim('tar', `exec "$REAL" --checkpoint=1 --checkpoint-action="exec=[ -e '${g.root}/changed' ] || { : > '${g.root}/changed'; sh '${g.root}/change'; }" "$@"`);
+    const { answer, ...how } = await readBothWays(g, { path: g.at('f') });
+    const now = await fs.readFile(g.at('f'));
+    assert.notEqual(now.length, old.length, `it ${what}`);
+    assert.equal(answer.data, now.toString('latin1'), what);
+    assert.deepEqual(how, { offered: true, dispatches: 1, fell: 1 }, what);
+  }
+});
+
 // PINS the same for a `tar` that is missing, or fails before, in the middle of or after
 // its output.
 test('a short read without a working tar is today\'s', async (t) => {
@@ -320,6 +360,7 @@ test('a short read that is killed is refused', async (t) => {
 test('a ranged read is not offered the short form', async (t) => {
   const g = await gitBash(t);
   await fs.writeFile(g.at('f'), 'some contents');
+  assert.equal((await readBothWays(g, { path: g.at('f'), offset: 0 })).offered, true, 'offset 0 is the whole file');
   for (const range of [{ offset: 3 }, { length: 4 }, { offset: 2, length: 3 }, { length: 0 }]) {
     const { offered, dispatches } = await readBothWays(g, { path: g.at('f'), ...range });
     assert.deepEqual([offered, dispatches], [false, 1], JSON.stringify(range));

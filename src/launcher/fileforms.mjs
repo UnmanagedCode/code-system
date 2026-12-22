@@ -75,14 +75,18 @@ elif [ "$cc_made" ]; then ${start(['rm', '-f', '--', tmpPath])}; fi`,
 
 const BLOCK = 512;
 
-// The largest file read this way, in KiB. `tar` stops there by itself, so a larger one
-// costs that much extra and is then read by today's script.
-const SHORT_READ_MAX_KIB = 512;
+/**
+ * The largest archive a short read may be, in KiB: the file, padded to whole blocks,
+ * with its header, the two blocks that end an archive and, for a long name, the entry
+ * that carries it. So the largest file is a little smaller. `tar` stops there by itself,
+ * and a file that does not fit costs that much extra and is then read by today's script.
+ */
+export const SHORT_READ_ARCHIVE_KIB = 512;
 
 /**
  * A whole-file read as one `tar`, in front of today's read script, which runs when
- * `tar` is missing or fails for any reason: a file that changed under it, one over the
- * bound, an option it does not know.
+ * `tar` is missing or fails for any reason: a file that changed under it, one whose
+ * archive is over the bound, an option it does not know.
  *
  * `parse` answers `{fellBack:true, out}` with what today's script printed, or the file;
  * `file` is null when the output is not a whole one.
@@ -102,7 +106,7 @@ export function shortRead({ path, script }) {
     script: `LC_ALL=C; export LC_ALL
 p=${shellQuote(path)}
 if [ -f "$p" ] && [ -r "$p" ] && command -v tar >/dev/null; then
-  TAR_OPTIONS= tar --no-unquote --numeric-owner --format=gnu -b64 -ML${SHORT_READ_MAX_KIB} -chPf - -- "$p" 2>/dev/null && exit 0
+  TAR_OPTIONS= tar --no-unquote --numeric-owner --format=gnu -b64 -ML${SHORT_READ_ARCHIVE_KIB} -chPf - -- "$p" 2>/dev/null && exit 0
 fi
 printf '${mark}'
 ${script}`,
