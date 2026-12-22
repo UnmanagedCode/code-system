@@ -411,19 +411,34 @@ test('findMarker reads a marker that ends in BEL, and stops at it', () => {
   assert.equal(findMarker('\x1b]0;abc OVERLAY', 'abc'), null, 'not before it is whole');
 });
 
+const typedBlobScript = (entries) => Buffer.from(/echo ([A-Za-z0-9+/=]+)\|/
+  .exec(typedBlob(overlayBlob(entries)).toString('latin1'))[1], 'base64').toString();
+
 // PINS the typed environment: one line of ASCII, and no CR in what it decodes to,
 // because Git Bash ignores one in script text. A CR still reaches the program.
 test('the typed environment is one ASCII line that evaluates to the exact values', () => {
   const values = ['plain', 'a\rb\r', '\r\n', "'\r'", 'it\'s "q" $HOME `x` \\\\ %PATH% ^&!', 'é😀\n\n', '', '\\\r'];
-  const line = typedBlob(overlayBlob(values.map((v, i) => [`V${i}`, v]))).toString('latin1');
+  const entries = values.map((v, i) => [`V${i}`, v]);
+  const line = typedBlob(overlayBlob(entries)).toString('latin1');
   assert.match(line, /^[\x20-\x7e]+\n$/);
-  const script = Buffer.from(/echo ([A-Za-z0-9+/=]+)\|/.exec(line)[1], 'base64').toString();
-  assert.doesNotMatch(script, /\r/);
+  assert.doesNotMatch(typedBlobScript(entries), /\r/);
   for (const shell of ['/bin/bash', '/bin/sh']) {
     const r = spawnSync(shell, ['-c', `${line}printf '%s\\0' ${values.map((_, i) => `"$V${i}"`).join(' ')}; env | grep -c _ccp_`]);
     const seen = r.stdout.toString().split('\0');
     assert.deepEqual(seen.slice(0, -1), values, shell);
     assert.equal(seen.at(-1), '0\n', 'nothing of ours is exported');
+  }
+});
+
+// PINS that no name the environment or the host can set changes how a CR is spelled.
+test('a CR in the typed environment survives a variable of any name of ours', () => {
+  const names = [...new Set(typedBlobScript([['V', '\r']]).match(/_ccp_\w+/g)), '_ccp_cr', '_ccp_b'];
+  const entries = [...names.map(n => [n, 'X']), ['V', 'a\rb'], ['W', '1\r2']];
+  for (const shell of ['/bin/bash', '/bin/dash', '/bin/sh']) {
+    for (const env of [process.env, { ...process.env, ...Object.fromEntries(names.map(n => [n, 'H'])) }]) {
+      const r = spawnSync(shell, ['-c', `${typedBlob(overlayBlob(entries))}printf '%s\\0' "$V" "$W" "$#" "$1"`, 'sh', 'kept'], { env });
+      assert.deepEqual(r.stdout.toString().split('\0').slice(0, -1), ['a\rb', '1\r2', '1', 'kept'], `${shell} ${r.stderr}`);
+    }
   }
 });
 

@@ -131,13 +131,15 @@ export function cmdReads(s) {
  *
  * UNDER `-tt` a Windows host is one with a console: its title comes first, the login
  * shell gets what `conhostLine` leaves, the far `tty` is a console's, the client stays
- * until nothing of the session is left, and it always exits 0. `sessions` is a shared
- * connection with no room for this one: `own-login` gets in on another, and `refused`
- * does not. `shell` parses the string on a host with `windows: false`.
+ * until nothing of the session is left, and it exits 0 whatever ran. `tty` names that tty.
+ * `relays: false` runs nothing but terminals, so a kill relay is logged and does nothing.
+ * `sessions` is a shared connection with no room for this one: `own-login` gets in on
+ * another, and `refused` does not. `shell` parses the string on a host with `windows: false`.
  */
-export async function stubWindowsSsh(t, { windows = true, cmd = false, gitBash = true, ownConnections = true, sessions = null, shell = '/bin/bash' } = {}) {
+export async function stubWindowsSsh(t, { windows = true, cmd = false, gitBash = true, ownConnections = true, sessions = null, shell = '/bin/bash', tty = '/dev/cons0', relays = true } = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-winssh-'));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  // Retried: a relay outlives the launcher that sent it, and may still write here.
+  t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   const bin = path.join(dir, 'ssh');
   const log = path.join(dir, 'argv.ndjson');
   const ranLog = path.join(dir, 'ran.ndjson');
@@ -145,10 +147,10 @@ export async function stubWindowsSsh(t, { windows = true, cmd = false, gitBash =
   await fs.mkdir(home);
   const farBin = path.join(dir, 'bin');
   await fs.mkdir(farBin);
-  await fs.writeFile(path.join(farBin, 'tty'), '#!/bin/sh\necho /dev/cons0\n', { mode: 0o755 });
+  await fs.writeFile(path.join(farBin, 'tty'), `#!/bin/sh\necho ${tty}\n`, { mode: 0o755 });
   await fs.writeFile(bin, `#!${process.execPath}\n`
     + `import(${JSON.stringify(import.meta.url)}).then(m => m.sshMain(process.argv.slice(2),`
-    + ` ${JSON.stringify({ log, ranLog, windows, cmd, gitBash, ownConnections, sessions, shell, home, farBin })}));\n`);
+    + ` ${JSON.stringify({ log, ranLog, windows, cmd, gitBash, ownConnections, sessions, shell, home, farBin, relays })}));\n`);
   await fs.chmod(bin, 0o755);
   return {
     cli: [bin],
@@ -170,8 +172,9 @@ export async function stubWindowsSsh(t, { windows = true, cmd = false, gitBash =
   };
 }
 
-export function sshMain(argv, { log, ranLog, windows, cmd, gitBash, ownConnections, sessions, shell, home, farBin }) {
+export function sshMain(argv, { log, ranLog, windows, cmd, gitBash, ownConnections, sessions, shell, home, farBin, relays }) {
   appendFileSync(log, `${JSON.stringify(argv)}\n`);
+  if (!relays && !argv.includes('-tt')) return;
   if (!ownConnections && argv.includes('ControlPath=none')) { process.exitCode = 1; return; }
   if (windows && argv.includes('-tt')) { consoleMain(argv.at(-1), { ranLog, cmd, gitBash, sessions, home, farBin }); return; }
   if (cmd) { cmdMain(argv.at(-1), { ranLog, gitBash, home }); return; }

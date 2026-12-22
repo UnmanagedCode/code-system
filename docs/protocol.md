@@ -415,14 +415,14 @@ characters per terminal.
 
 On a remote whose stored `loginShell` is `cmd` or `git-bash`, a console host stands
 between the trampoline and ssh. It sends what a screen shows, not the bytes written,
-and ssh's exit status is always 0. `ptyTrampolineArgv({…, viaConsole: true})` and
+and ssh's exit status is 0 for any command that ran; a login that fails still gives 255. `ptyTrampolineArgv({…, viaConsole: true})` and
 `src/launcher/terminal.mjs` therefore differ from the above in this:
 
 | What | Console form |
 |---|---|
 | every marker | a window title, `ESC ] 0 ; <marker> BEL`, which comes through whole. `findMarker` takes both endings |
 | the command | `<nonce> COMMAND` first: Git Bash is there, raw and `-echo`; the launcher types the plan's `typed` ("`ssh` — what goes on the wire") |
-| the environment | on `OVERLAY`, one line of ASCII, `eval "$(echo <base64>\|base64 -d)"` (`typedBlob`), of which `<N>` is the length. A CR in a value is spelled as a variable, because Git Bash ignores a literal one in script text |
+| the environment | on `OVERLAY`, one line of ASCII, `eval "$(echo <base64>\|base64 -d)"` (`typedBlob`), of which `<N>` is the length. A CR in a value is spelled as `$1` of a function, because Git Bash ignores a literal one in script text and a variable could be one the environment sets |
 | the size | not set by the trampoline: ssh has set it |
 | the start | after `STARTED` the trampoline waits for one byte. The launcher sends `\n`, ahead of any held input; then the terminal's settings come back, the screen is cleared and the program starts |
 | the exit code | a last title, `<nonce> EXIT <code>` |
@@ -921,7 +921,10 @@ g=$(stty -g); stty raw -echo; echo -ne '\033]0;<nonce> COMMAND\007'; s=$(head -c
   }
   ```
 
-  A copy cut short is a syntax error, and nothing runs.
+  A copy that loses any part of the closing brace or what is before it is a syntax
+  error, and nothing runs. One that loses only the last few characters of the base64 can
+  still hold the whole group: then the trampoline runs, and **no program starts**,
+  because it waits for the environment and the go.
 - **A master with no room for another session** costs one more login: the client then
   connects on its own, and the terminal does not notice.
 
@@ -1144,8 +1147,9 @@ once, in `.wiki/gotchas/ssh-controlmaster-transport.md` §1.
 **A terminal that ended before any marker, on a host that may be Windows**
 (`terminal: true`), is read first by these rows, in this order. They look anywhere in
 `stderrTail`, because no command has run whose output it could be, and for the console
-title in `stderr` too, because a bash prints all its variables after it. They look at
-the exit status only where it is named, because it is always 0 there. All are `EUNKNOWN`.
+title in `stderr` too, because a bash prints all its variables after it. A line the console host wrapped while
+its screen scrolled is joined again first (`joinWrapped`). They look at
+the exit status only where it is named, because it is 0 there for any command that ran. All are `EUNKNOWN`.
 
 | Text | Message |
 |---|---|

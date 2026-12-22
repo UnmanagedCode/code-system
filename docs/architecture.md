@@ -1932,11 +1932,11 @@ global.
   the measured rule for what Git Bash behind Win32-OpenSSH does to a command
   string, and `stubWindowsSsh` is an `ssh` that applies it and runs the result in
   a local bash. With `cmd: true` it is a host whose shell is `cmd.exe`: `cmdReads`
-  stops at the first newline and accepts only the two fixed lines, spelled out
-  there and not imported, and `gitBash: false` leaves none to find. Under `-tt` it has a
+  stops at the first newline and accepts only the guard, the starter and the terminal's
+  starter, spelled out there and not imported, and `gitBash: false` leaves none to find. Under `-tt` it has a
   console: `conhostLine` is the measured rule for what a console host does to the line,
-  the terminal's starter is the one line accepted, spelled out as well, the far tty is
-  `/dev/cons0`, and the client always exits 0, once nothing of its session is left.
+  the far tty is `/dev/cons0` unless `tty` names another, and the client exits 0 whatever
+  ran, once nothing of its session is left. `relays: false` runs nothing but terminals.
   `sessions` makes the shared connection full. `tests/ssh-windows.test.mjs` drives the builders and the real
   launcher through it. A change to the rule starts with a measurement on a real
   host; `tests/ssh-windows-live.test.mjs` runs there, gated by

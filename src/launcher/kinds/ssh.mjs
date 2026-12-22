@@ -170,7 +170,9 @@ function terminalStarter(nonce, bytes) {
 const terminalReader = (nonce, bytes) => `g=$(stty -g); stty raw -echo; echo -ne '\\033]0;${nonce} COMMAND\\007';`
   + ` s=$(head -c ${bytes} | base64 -d); stty $g; IFS=; set -f; eval $s`;
 
-// What it reads. The braces and `SHELL` are `starterHead`'s, for the same reasons.
+// What it reads. The braces and `SHELL` are `starterHead`'s, for the same reasons. A cut
+// that takes only the closing newline, or the padding, still leaves the whole group: then
+// the trampoline runs, and no program starts, as it waits for the environment and the go.
 function typedCommand(plain) {
   const typed = Buffer.from(Buffer.from(`{ export SHELL="\${BASH:-$SHELL}"\nexec${plain}\n}\n`).toString('base64'));
   if (typed.length > PTY_INPUT_WINDOW_BYTES) {
@@ -813,6 +815,9 @@ const PTY_REFUSED = /^PTY allocation request failed/;
 const SESSION_REFUSED = 'Session open refused by peer';
 // How a Windows console host names itself before it runs anything.
 const CONSOLE_TITLE = 'conhost.exe\x07';
+// A printed line that is wrapped while the screen scrolls: the console host ends the row,
+// goes back to its last column and paints that character again before the rest.
+const joinWrapped = (text) => text.replace(/(.)\n\x1b\[\d+;\d+H\1/g, '$1');
 
 // The notice `accept-new` writes when it records an unknown key — FIRST on
 // stderr, ahead of an auth refusal on the same dial (measured, CRLF).
@@ -1475,11 +1480,12 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
 
       // A TERMINAL THAT ENDED BEFORE ANYTHING OF OURS SPOKE, on a host that may be
       // Windows. No command of a caller's has run, so the words may stand anywhere,
-      // and the exit code says nothing: under a tty that host's is always 0.
+      // and the exit code says nothing: under a tty that host's is 0 for whatever ran.
       if (terminal) {
         const answer = (message) => ({ code: 'EUNKNOWN', message });
-        if (stderrTail.includes(NO_GIT_BASH_MARKER)) return answer(NO_GIT_BASH_TEXT);
-        if (stderrTail.includes(CMD_MARKER)) return answer(cmdShellText(dest));
+        const printed = joinWrapped(stderrTail);
+        if (printed.includes(NO_GIT_BASH_MARKER)) return answer(NO_GIT_BASH_TEXT);
+        if (printed.includes(CMD_MARKER)) return answer(cmdShellText(dest));
         // Looked for at the start as well: a bash prints all its variables after it.
         if (stderr.includes(CONSOLE_TITLE) || stderrTail.includes(CONSOLE_TITLE)) return answer(changedShellText(dest));
         if (code === 255 && stderrTail.includes(SESSION_REFUSED)) {

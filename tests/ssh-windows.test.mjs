@@ -13,9 +13,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { PROBE_SCRIPT } from '../src/baseline.mjs';
 import { shellQuote } from '../src/launcher/fileops.mjs';
+import { ptyTrampolineArgv } from '../src/launcher/kinds/ptyscript.mjs';
 import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
 import { FS_ERROR_CODES, PTY_INPUT_WINDOW_BYTES, PTY_WINDOW_BYTES } from '../src/launcher/protocol.mjs';
-import { probePtyHelper } from '../src/launcher/ptyhost.mjs';
+import { probePtyHelper, spawnPty } from '../src/launcher/ptyhost.mjs';
 import { FIND_FUNCTION } from '../src/launcher/rootlisting.mjs';
 import { readDirsArgv } from './ccReadDirs.mjs';
 import { settle } from './dockerFixture.mjs';
@@ -303,13 +304,15 @@ const sshRecord = (id, loginShell) => record(id, {
 // stored fact, one that is not Windows, and a Windows host answering with cmd.exe.
 async function rig(t, { env = {}, ...host } = {}) {
   const store = await tempStore();
+  let l = null;
+  // Ahead of the stub's own, which removes the folder this launcher's ssh writes in.
+  t.after(async () => { l?.closeStdin(); await l?.exited; await store.cleanup(); });
   const stub = await stubWindowsSsh(t, host);
   await writeRecord(store.dir, sshRecord('yes', 'git-bash'));
   await writeRecord(store.dir, sshRecord('unset', undefined));
   await writeRecord(store.dir, sshRecord('no', 'posix'));
   await writeRecord(store.dir, sshRecord('cmd', 'cmd'));
-  const l = new Launcher(['--kind', 'ssh'], { CODE_SYSTEM_STORE: store.dir, CODE_SYSTEM_SSH: stub.env, ...env });
-  t.after(async () => { l.closeStdin(); await l.exited; await store.cleanup(); });
+  l = new Launcher(['--kind', 'ssh'], { CODE_SYSTEM_STORE: store.dir, CODE_SYSTEM_SSH: stub.env, ...env });
   await l.hello();
   return { l, stub, store };
 }
@@ -564,7 +567,6 @@ const openTerminal = (l, id, remoteId, argv, { pty: over = {}, cwd = '/' } = {})
   type: 'exec', id, remoteId, cwd, ...(argv ? { argv } : {}), pty: { cols: 80, rows: 24, term: 'xterm', ...over },
 });
 const typeInto = (l, id, text) => l.send({ type: 'input', id, dataB64: Buffer.from(text).toString('base64') });
-const started = (l, id) => l.waitFor(f => f.id === id && (f.type === 'ptyStarted' || f.type === 'error'), { timeoutMs: 15_000 });
 
 // PINS that a host with no stored fact, which may cut a command line, is never sent one
 // it could cut, and that a host known not to be Windows is sent any.
@@ -585,6 +587,20 @@ const WINDOWS = { cmd: { cmd: true }, 'git-bash': {} };
 const REMOTE = { cmd: 'cmd', 'git-bash': 'yes' };
 const ptyPlanOf = (over = {}) => createSshTransport({ cli: ['ssh'] })
   .ptyPlan(CONFIG, { command: ['x'], token: TOKEN, nonce: 'ab12', remoteId: 'r1', loginShell: 'cmd', ...over });
+// The ssh commands that are not a terminal: with no held channel, a kill relay each.
+const relays = async (stub) => (await stub.argvs()).filter(argv => !argv.includes('-tt'));
+const parentOf = (p) => Number(/^PPid:\t(\d+)$/m.exec(readFileSync(`/proc/${p}/status`, 'latin1'))?.[1]);
+const clientsOf = (stub) => holding('LogLevel=ERROR').filter(p => clientOf(stub, p));
+
+// A launcher whose ssh is the shell script `body`, with the terminal's nonce in `$n`.
+async function scripted(t, body) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-winsay-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, 'ssh');
+  await fs.writeFile(bin, `#!/bin/bash\ncase " $* " in *" -tt "*) ;; *) exit 0 ;; esac\n`
+    + `n=$(printf '%s' "\${@: -1}" | grep -oE '[0-9a-f]{24} COMMAND' | head -n 1 | cut -d' ' -f1)\n${body}\n`, { mode: 0o755 });
+  return (await rig(t, { env: { CODE_SYSTEM_SSH: JSON.stringify([bin]) } })).l;
+}
 const starters = async (stub) => (await stub.commands()).filter(s => s.startsWith('eval$IFS$1 '));
 
 for (const [name, host] of Object.entries(WINDOWS)) {
@@ -633,11 +649,28 @@ for (const [name, host] of Object.entries(WINDOWS)) {
     const { l, stub } = await rig(t, host);
     openTerminal(l, 'k', remoteId, ['/bin/sh', '-c', 'echo READY; exec cat']);
     await until(l, 'k', /READY/);
-    const [client] = holding('LogLevel=ERROR').filter(p => clientOf(stub, p));
+    const [client] = clientsOf(stub);
     safeKill(client, 'SIGKILL', { expect: 'LogLevel=ERROR' });
     const end = await ended(l, 'k');
     assert.deepEqual([end.type, end.code], ['error', 'ETRANSPORT'], JSON.stringify(end));
     assert.equal(framesOf(l, 'k').some(f => f.type === 'exit'), false);
+  });
+
+  // PINS each of the two things that clear up after a terminal, apart from the other:
+  // the hang-up of its client, on a host where the kill relay does nothing, and the relay.
+  test(`a terminal that ends is hung up, and the far side is told to reap it (${name})`, { skip: NO_PTY }, async (t) => {
+    const { l, stub } = await rig(t, { ...host, relays: false, env: { CODE_SYSTEM_CHANNEL: '0' } });
+    const marker = `7${process.pid}${Date.now() % 1e6}`;
+    t.after(() => { for (const p of holding(marker)) safeKill(p, 'SIGKILL', { expect: marker }); });
+    openTerminal(l, 'a', remoteId, ['/bin/sh', '-c', `sleep ${marker} & exit 6`]);
+    assert.equal((await ended(l, 'a')).code, 6);
+    assert.ok(await settle(() => holding(marker).length === 0 && clientsOf(stub).length === 0, 5_000), 'the hang-up ended both');
+    assert.ok(await settle(async () => (await relays(stub)).length === 1, 5_000), 'one relay after an exit');
+    openTerminal(l, 'k', remoteId, ['/bin/sh', '-c', 'echo READY; exec cat']);
+    await until(l, 'k', /READY/);
+    safeKill(clientsOf(stub)[0], 'SIGKILL', { expect: 'LogLevel=ERROR' });
+    assert.equal((await ended(l, 'k')).code, 'ETRANSPORT');
+    assert.ok(await settle(async () => (await relays(stub)).length === 2, 5_000), 'and one after a lost connection');
   });
 
   // PINS where a terminal ends: on the program's end, not on ssh's, which waits for a
@@ -652,7 +685,7 @@ for (const [name, host] of Object.entries(WINDOWS)) {
     const end = await l.waitFor(f => f.id === 'a' && (f.type === 'exit' || f.type === 'error'), { timeoutMs: 10_000 });
     assert.deepEqual([end.type, end.code], ['exit', 6], JSON.stringify(end));
     assert.ok(await settle(() => holding(marker).length === 0, 5_000), 'the job went with it');
-    assert.ok(await settle(() => holding('LogLevel=ERROR').filter(p => clientOf(stub, p)).length === 1, 5_000), 'and its client');
+    assert.ok(await settle(() => clientsOf(stub).length === 1, 5_000), 'and its client');
     typeInto(l, 'b', 'still here\n');
     await until(l, 'b', /got:still here/);
     for (const argv of await stub.argvs()) assert.equal(argv.includes('-O'), false, 'nothing is asked of the shared connection');
@@ -700,6 +733,33 @@ for (const [name, host] of Object.entries(WINDOWS)) {
     l.send({ type: 'ack', id: 'f', bytes: PTY_WINDOW_BYTES });
     assert.equal((await ended(l, 'f')).code, 5);
     assert.equal(outOf(l, 'f').toString().replaceAll(/[^x]/g, '').length, total);
+  });
+
+  // PINS the same when one read brings the last output and the exit code together: the
+  // helper is stopped until the program is gone, so it finds both.
+  test(`a program whose last output comes with its exit code still exits, once that is read (${name})`, { skip: NO_PTY }, async (t) => {
+    const { l, store } = await rig(t, host);
+    const go = path.join(store.dir, 'go');
+    const first = PTY_WINDOW_BYTES - 100;
+    openTerminal(l, 'f', remoteId, ['/bin/sh', '-c',
+      `head -c ${first} /dev/zero | tr '\\0' x; while [ ! -e "$0" ]; do sleep 0.02; done; head -c 200 /dev/zero | tr '\\0' y; exit 5`, go]);
+    const count = (c) => outOf(l, 'f').toString().split(c).length - 1;
+    assert.ok(await settle(() => count('x') === first, 10_000), `${count('x')}`);
+    const [helper] = holding('ptyHelper.py').filter(p => parentOf(p) === l.pid);
+    safeKill(helper, 'SIGSTOP', { expect: 'ptyHelper.py' });
+    t.after(() => safeKill(helper, 'SIGCONT', { expect: 'ptyHelper.py' }));
+    await fs.writeFile(go, '');
+    assert.ok(await settle(() => holding(go).length === 0, 5_000), 'the program is gone');
+    await new Promise(r => setTimeout(r, 200));
+    safeKill(helper, 'SIGCONT', { expect: 'ptyHelper.py' });
+    assert.ok(await settle(() => outOf(l, 'f').length === PTY_WINDOW_BYTES, 5_000), `${outOf(l, 'f').length}`);
+    assert.ok(count('y') > 0 && count('y') < 200, `the credit ran out inside the last output: ${count('y')}`);
+    await new Promise(r => setTimeout(r, 200));
+    assert.equal(framesOf(l, 'f').some(f => f.type === 'exit' || f.type === 'error'), false);
+    l.send({ type: 'ack', id: 'f', bytes: PTY_WINDOW_BYTES });
+    const end = await ended(l, 'f');
+    assert.deepEqual([end.type, end.code], ['exit', 5], JSON.stringify(end));
+    assert.equal(count('y'), 200);
   });
 
   // PINS a full shared connection: a client that then gets in is a terminal like any
@@ -761,8 +821,19 @@ for (const shell of ['/bin/bash', '/bin/dash']) {
   });
 }
 
-// PINS that what is typed is whole or runs nothing.
-test('a typed command that arrives cut runs nothing', async (t) => {
+// PINS that only a tty no other session can open goes without the relay.
+test('a resize is relayed to a Windows host whose tty is not a numbered console', { skip: NO_PTY }, async (t) => {
+  const { l, stub } = await rig(t, { tty: '/dev/console', relays: false, env: { CODE_SYSTEM_CHANNEL: '0' } });
+  openTerminal(l, 'r', 'yes', ['/bin/sh', '-c', 'echo READY; exec cat']);
+  await until(l, 'r', /READY/);
+  l.send({ type: 'resize', id: 'r', cols: 100, rows: 40 });
+  assert.ok(await settle(async () => (await stub.commands()).some(s => /stty -F .*\/dev\/console.* cols 100 rows 40/.test(s)), 5_000), 'relayed');
+  l.send({ type: 'close', id: 'r' });
+});
+
+// PINS that a cut inside the group runs not one command of it. A cut in the last
+// characters may leave the group whole, which is the next test's.
+test('a typed command cut before its closing brace runs nothing', async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-wincut-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const made = path.join(dir, 'ran');
@@ -774,6 +845,52 @@ test('a typed command that arrives cut runs nothing', async (t) => {
   }
   run(typed);
   await fs.stat(made);
+});
+
+// PINS that a command cut at any point never starts the program: where it still decodes
+// whole, the far side asks for the environment, which nobody sends any more.
+test('a terminal whose command arrives cut at any point never starts its program', { skip: NO_PTY }, async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-wincut-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const blob = Buffer.from('eval ""\n');
+  const nonce = 'ab12';
+  // The far bash with only `bytes` of the command ever arriving; `whole` gets the rest too.
+  const far = async (n, whole = false) => {
+    const made = path.join(dir, `ran${n}`);
+    const plan = ptyPlanOf({ nonce, command: ptyTrampolineArgv({
+      nonce, cwd: '/', cols: 80, rows: 24, mode: 'child', blobBytes: blob.length, argv: ['/usr/bin/touch', made], viaConsole: true,
+    }) });
+    const bytes = plan.typed.length + n;
+    const reader = cmdReads(plan.args.at(-1)).terminal.replace(/head -c \d+/, `head -c ${bytes}`);
+    let out = '';
+    let over = false;
+    const sent = new Set();
+    const p = spawnPty({
+      interpreter: pty.interpreter, argv: ['/bin/bash', '-c', reader], env: process.env, programEnv: {}, cwd: '/', cols: 80, rows: 24,
+      maxQueuedBytes: 1 << 20,
+    }, {
+      onStarted() {}, onWritten() {}, onExit() { over = true; }, onFailed() { over = true; },
+      onData(b) {
+        out += b.toString('latin1');
+        for (const [kind, answer] of [['COMMAND', plan.typed.subarray(0, bytes)], ...(whole ? [['OVERLAY', blob], ['STARTED', '\n']] : [])]) {
+          if (sent.has(kind) || !new RegExp(`${nonce} ${kind}[^\\x07]*\\x07`).test(out)) continue;
+          sent.add(kind);
+          p.write(Buffer.from(answer));
+        }
+      },
+    });
+    const asked = () => out.includes(`${nonce} OVERLAY`);
+    assert.ok(await settle(() => over || (!whole && asked()), 10_000), JSON.stringify(out));
+    p.close();
+    await new Promise(r => setTimeout(r, 150));
+    return { ran: await fs.stat(made).then(() => true, () => false), asked: asked(), length: plan.typed.length };
+  };
+  const { ran, length } = await far(0, true);
+  assert.equal(ran, true, 'uncut, and answered, it starts');
+  const cuts = [...Array.from({ length: 12 }, (_, i) => i + 1), ...[1, 2, 3].map(i => Math.floor(length * i / 4)), length];
+  const seen = await Promise.all(cuts.map(n => far(-n)));
+  for (const [i, { ran: started }] of seen.entries()) assert.equal(started, false, `cut by ${cuts[i]} of ${length}`);
+  assert.ok(seen[0].asked, 'a cut of the last character does reach the script');
 });
 
 // PINS the limit in bytes typed, and that nothing is started past it.
@@ -803,6 +920,45 @@ test('a terminal is refused by name with no Git Bash, and on a host the last che
     openTerminal(l, 't', 'unset', ['/bin/sh', '-c', 'x & echo made > frag.txt']);
     assertRefused(await ended(l, 't'), [...needles, /Nothing was run/, /Disconnect and Connect/]);
     assert.deepEqual(await stub.ran(), []);
+  }
+});
+
+// PINS a refusal the console host broke up: it wraps a line while its screen scrolls. The
+// bytes are what a real host sent to a terminal of 20 by 5, and to one of 7 by 3.
+test('a refusal wrapped on a small screen is still named', { skip: NO_PTY }, async (t) => {
+  const opening = '\\e[2J\\e[m\\e[H\\e]0;C:\\\\WINDOWS\\\\system32\\\\conhost.exe\\a\\e[?25h';
+  for (const [remoteId, bytes, needle] of [
+    ['cmd', 'operable program or \\r\\n\\e[4;20H batch file.\\r\\ncode-system: Git Bas\\r\\n\\e[4;20Hsh was not found     \\r\\e[?9001l\\n', /Git Bash was not found on this Windows host/],
+    ['cmd', 'code-sy\\r\\n\\e[2;7Hystem: G\\r\\n\\e[2;7HGit Bash\\r\\n\\e[2;7Hh was no\\r\\n\\e[2;7Hot found\\e[3;1H', /Git Bash was not found on this Windows host/],
+    ['unset', 'code-system: this log\\r\\n\\e[2;7Hgin shel\\r\\n\\e[2;7Hll is cm\\r\\n\\e[2;7Hmd.exe  \\r', /is cmd\.exe, which/],
+  ]) {
+    const l = await scripted(t, `printf '%b' '${opening}${bytes}'`);
+    openTerminal(l, 't', remoteId);
+    assertRefused(await ended(l, 't'), [needle]);
+  }
+});
+
+// PINS that a host known not to be Windows keeps its own reading of a failure, whatever
+// words of ours stand in it.
+test('a Linux host whose failure holds a refusal of ours is classified as before', { skip: NO_PTY }, async (t) => {
+  const down = await scripted(t, "printf 'ssh: connect to host box port 22: Connection refused\\r\\ncode-system: Git Bash was not found\\r\\n'; exit 255");
+  openTerminal(down, 't', 'no');
+  assert.equal((await ended(down, 't')).code, 'ENOREMOTE');
+  const said = await scripted(t, "printf 'code-system: this login shell is cmd.exe\\r\\n'; exit 1");
+  openTerminal(said, 't', 'no');
+  assert.match((await ended(said, 't')).message, /transport ended \(exit 1\).*: code-system: this login shell is cmd\.exe$/);
+});
+
+// PINS that once the far side has asked for the command, nothing it printed is read as a
+// reason or repeated to cc.
+test('a client that dies after it asked for the command is neither named nor quoted', { skip: NO_PTY }, async (t) => {
+  for (const text of ['Git Bash was not found', 'this login shell is cmd.exe']) {
+    const l = await scripted(t, `stty raw -echo; printf '\\033]0;%s COMMAND\\007' "$n"; head -c 8 >/dev/null; printf 'code-system: ${text}\\r\\n'; exit 0`);
+    openTerminal(l, 't', 'cmd');
+    const end = await ended(l, 't');
+    assert.equal(end.code, 'EUNKNOWN');
+    assert.match(end.message, /^the terminal's transport ended \(exit 0\) before the program started$/);
+    assert.equal(end.stderr, undefined);
   }
 });
 

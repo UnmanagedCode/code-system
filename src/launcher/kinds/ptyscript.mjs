@@ -41,7 +41,7 @@
 //
 // THE CONSOLE FORM (`viaConsole`) is for a terminal on a Windows host, where a
 // console host stands between this script and ssh. It redraws a screen instead of
-// passing bytes on, and ssh's exit status there is always 0 (both measured,
+// passing bytes on, and ssh's exit status is 0 for whatever ran there (both measured,
 // .wiki/gotchas/pty-transport.md). So:
 //  - EVERY MARKER IS A WINDOW TITLE, `ESC ] 0 ; <marker> BEL`: a printed line may be
 //    wrapped, repainted or never sent, and a title comes through whole.
@@ -190,14 +190,17 @@ export function overlayBlob(entries) {
 /**
  * `overlayBlob`'s bytes as they are typed into a Windows console: one ASCII line
  * that `eval`s to them.
- * - A CR is spelled as a variable, because Git Bash ignores a literal one in script
- *   text. Every one in a blob stands inside single quotes.
+ * - A CR is spelled as `$1` of a function, because Git Bash ignores a literal one in
+ *   script text. Not as a variable: the blob or the host may set one of any name.
+ *   Every CR in a blob stands inside single quotes.
  * @param {Buffer} blob
  * @returns {Buffer}
  */
 export function typedBlob(blob) {
   const text = blob.toString('latin1');
-  const script = text.includes('\r') ? `_ccp_cr=$(printf '\\r')\n${text.replaceAll('\r', `'"$_ccp_cr"'`)}` : text;
+  const script = text.includes('\r')
+    ? `_ccp_f() {\n${text.replaceAll('\r', `'"$1"'`)}}\n_ccp_f "$(printf '\\r')"\n`
+    : text;
   return Buffer.from(`eval "$(echo ${Buffer.from(script, 'latin1').toString('base64')}|base64 -d)"\n`);
 }
 
