@@ -345,7 +345,7 @@ export async function writeFileOp(runExec, { path, data, mode = null, atomic = f
   // Matched anywhere in stdout: a login shell may print a banner ahead of it.
   if (!String(stdout).includes(`${DONE_TAG}-${nonce}`)) {
     // A refusal of our own that arrived with exit 0 still says what happened.
-    if (readTag(stderr, nonce).code) throw refuse(stderr, code, nonce);
+    if (readTag(stderr, nonce).code) throw refuse(stderr, code, nonce, `write to '${path}' did not report completion`);
     throw new ProtocolError('ETRANSPORT',
       `write to '${path}' did not report completion; the target may or may not have been written`,
       { exitCode: code, stderr: String(stderr ?? '') });

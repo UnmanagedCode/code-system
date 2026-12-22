@@ -619,3 +619,16 @@ test('exit 0 with untagged stderr and no completion line is ETRANSPORT', async (
     return true;
   });
 });
+
+// INVARIANT: a tagged refusal under exit 0 whose stderr holds nothing but the
+// tag line still carries its code, and a message naming the path.
+test('a bare tag line reported as exit 0 keeps its code and names the path', async () => {
+  const bare = async ({ script }) => ({
+    code: 0, stdout: Buffer.alloc(0), stderr: `CCERR-${/CCERR-([0-9a-f]+) /.exec(script)[1]} EACCES\n`,
+  });
+  await assert.rejects(writeFileOp(bare, { path: '/some/target', data: Buffer.from('x') }), (e) => {
+    assert.equal(e.code, 'EACCES', e.message);
+    assert.match(e.message, /\/some\/target/);
+    return true;
+  });
+});
