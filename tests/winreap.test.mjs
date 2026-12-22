@@ -18,6 +18,7 @@ import path from 'node:path';
 import { TOKEN_VAR } from '../src/launcher/kinds/reapscript.mjs';
 import { buildWindowsReapScript, readWindowsReap } from '../src/launcher/kinds/winreap.mjs';
 import { settle } from './dockerFixture.mjs';
+import { safeKill } from './helpers.mjs';
 
 // Gone, or a zombie its parent has yet to collect.
 const dead = (pid) => {
@@ -25,6 +26,10 @@ const dead = (pid) => {
     const stat = readFileSync(`/proc/${pid}/stat`, 'latin1');
     return stat[stat.lastIndexOf(')') + 2] === 'Z';
   } catch { return true; }
+};
+const sessionOf = (pid) => {
+  const stat = readFileSync(`/proc/${pid}/stat`, 'latin1');
+  return Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[3]);
 };
 const TICKS = Number(execFileSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }));
 const uptimeMs = () => Number(readFileSync('/proc/uptime', 'utf8').split(' ')[0]) * 1000;
@@ -40,16 +45,21 @@ async function rig(t) {
     await fs.rm(dir, { recursive: true, force: true });
   });
   const entry = async (pid) => { await fs.mkdir(path.join(proc, String(pid))); return path.join(proc, String(pid)); };
+  const list = async (pid, env) => {
+    const at = await entry(pid);
+    await fs.writeFile(path.join(at, 'environ'), env.map(e => `${e}\0`).join(''));
+    await fs.symlink(`/proc/${pid}/stat`, path.join(at, 'stat'));
+  };
   return {
     dir, proc, token,
     at: (name) => path.join(dir, name),
-    /** A child of the test's, listed with the environment `env` and its own `stat`. */
+    /** Lists the process `pid` with the environment `env` and its own `stat`. */
+    list,
+    /** A child of the test's, listed the same way. */
     async child(env, { script = 'exec sleep 60', ...opts } = {}) {
       const c = spawn('/bin/sh', ['-c', script, 'sh', dir], { stdio: 'ignore', ...opts });
       children.push(c);
-      const at = await entry(c.pid);
-      await fs.writeFile(path.join(at, 'environ'), env.map(e => `${e}\0`).join(''));
-      await fs.symlink(`/proc/${c.pid}/stat`, path.join(at, 'stat'));
+      await list(c.pid, env);
       return c.pid;
     },
     /** A process whose environment cannot be read, `ageMs` old. Its number is no pid of ours. */
@@ -132,20 +142,25 @@ test('after three unreadable processes it gives up on the rest and says so', asy
 });
 
 // PINS a closed terminal's order and scope: its session is hung up first, what ignores that
-// is killed, and a process that left the session stays.
-test('a session is hung up before it is killed, and one that left it is spared', async (t) => {
+// is killed, and what stays is a process that left the session, and one in it without the token.
+test('a session is hung up before it is killed, and one that left it or has no token is spared', async (t) => {
   const r = await rig(t);
   const its = [`${TOKEN_VAR}=${r.token}`];
   const lead = await r.child(its, {
-    detached: true, script: 'trap \': > "$1/hung"\' HUP; : > "$1/up"; while :; do sleep 0.05; done',
+    detached: true, script: 'sleep 60 & echo $! > "$1/mate"; trap \': > "$1/hung"\' HUP; : > "$1/up"; while :; do sleep 0.05; done',
   });
   const left = await r.child(its, { detached: true });
   assert.ok(await settle(() => existsSync(r.at('up')), 5_000));
+  const mate = Number(readFileSync(r.at('mate'), 'utf8'));
+  t.after(() => safeKill(mate));
+  assert.equal(sessionOf(mate), lead, 'it is in the session');
+  await r.list(mate, ['A=1']);
   const { answer } = await r.run({ sid: String(lead) });
   assert.deepEqual(answer, { ended: 1, doubt: null });
   assert.ok(existsSync(r.at('hung')), 'it was hung up');
   assert.ok(await settle(() => dead(lead), 5_000), 'and killed');
   assert.equal(dead(left), false);
+  assert.equal(dead(mate), false, 'without the token it is not the command\'s');
   assert.deepEqual((await r.run({ sid: '999999999' })).answer, { ended: 0, doubt: null }, 'a session that has ended is not blindness');
   assert.throws(() => buildWindowsReapScript({ token: r.token, sid: '1; x' }, { ageMs: 0 }), /session id/);
 });
@@ -158,19 +173,22 @@ async function windowsRig(t, script) {
   const bin = r.at('System32/WindowsPowerShell/v1.0');
   await fs.mkdir(bin, { recursive: true });
   if (script !== null) {
-    await fs.writeFile(path.join(bin, 'powershell.exe'), `#!/bin/sh\n: > ${r.at('asked')}\n${script(r)}\n`, { mode: 0o755 });
+    await fs.writeFile(path.join(bin, 'powershell.exe'), `#!/bin/sh\necho $$ > ${r.at('asked')}\n${script(r)}\n`, { mode: 0o755 });
   }
   await r.child(['A=1']);
   const env = { OSTYPE: 'cygwin', SYSTEMROOT: r.dir };
   return {
     ...r,
     asked: () => existsSync(r.at('asked')),
+    /** The pid its PowerShell ran as, and keeps through an `exec`. */
+    powershell: () => Number(readFileSync(r.at('asked'), 'utf8')),
     look: (handle = { anyProgram: true }, over = {}) => r.run(handle, { env: { ...env, ...over } }),
   };
 }
 
 // PINS what each answer of the second look becomes: what it ended is counted, what it could
-// not end is said, and no answer it can be trusted on is never "nothing was there".
+// not end is said, and no answer it can be trusted on is never "nothing was there". And that
+// no PowerShell outlives it, least of all one that never answers.
 test('the second look: every way it can answer, or not', async (t) => {
   await Promise.all([
     ['ended two', () => 'printf "CCNATIVE 2 0\\r\\n"', 2, null],
@@ -187,6 +205,9 @@ test('the second look: every way it can answer, or not', async (t) => {
     if (doubt) assert.match(answer.doubt ?? '', doubt, name);
     else assert.equal(answer.doubt, null, name);
     assert.ok(await settle(() => r.readers().length === 0, 5_000), name);
+    if (script === null) return;
+    assert.ok(r.powershell() > 1, name);
+    assert.ok(await settle(() => dead(r.powershell()), 5_000), `${name}: its PowerShell is gone`);
   }));
 });
 

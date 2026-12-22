@@ -711,9 +711,11 @@ test('the reap script detects its own blindness rather than reporting success', 
   assert.doesNotMatch(script, /\bps\b|\bgrep\b/);
 });
 
-test('reap throws when it cannot prove it ran, and stays quiet when the container is simply gone', async (t) => {
+// PINS both ends of the answer: a proved reap resolves to how many processes it ended, which
+// decides whether another is sent, and one that is not proved throws.
+test('reap answers how many it ended, throws when it cannot prove it ran, and stays quiet when the container is simply gone', async (t) => {
   const good = await stubCli(t, { execStdout: 'CCREAP ok 2 9\n' });
-  await createDockerTransport({ cli: good.cli }).reap({ container: 'app' }, { token: 'tok', remoteId: 'r1' });
+  assert.equal(await createDockerTransport({ cli: good.cli }).reap({ container: 'app' }, { token: 'tok', remoteId: 'r1' }), 2);
 
   // BLIND: the script ran and said so.
   const blind = await stubCli(t, { execStdout: 'CCREAP blind\n', execExitCode: 3 });

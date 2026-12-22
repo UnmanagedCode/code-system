@@ -1939,7 +1939,9 @@ says so of the stored `loginShell`; a host not determined gets the shared script
 | `CCREAP partial … native=none` | warning: PowerShell did not answer, or may not compile |
 | `CCREAP partial … left=<n>` | warning: found, but could not be ended |
 
-A `partial` counts as a failed reap for the rule above. Pinned by
+A `partial` counts as a failed reap for the rule above, pinned by the
+`tests/sshkind.test.mjs` test "reap: every doubt in a Windows host's answer fails it, by
+name". What the script itself finds, ends and answers is pinned by
 `tests/winreap.test.mjs`, and on a real host by `tests/ssh-windows-live.test.mjs`.
 
 ## Test patterns

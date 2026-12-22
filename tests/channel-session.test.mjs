@@ -231,15 +231,18 @@ test('a dispatched channel exec is not aborted by close — it is reaped as befo
 // PINS that the one-reap rule holds for a dispatched channel exec and for a file
 // operation too: a second trigger joins the reap under way, and only one that ended
 // nothing is followed by another. And that neither is ever looked for among a target's
-// other programs, which costs that target far more.
+// other programs, which costs that target far more, but by when it was started.
 test('a channel exec and a file operation get one reap, and one more only if it ended nothing', async (t) => {
   for (const [ended, reaps] of [[1, 1], [0, 2]]) {
     const r = await rig(t);
     const calls = [];
     r.reap = (_config, handle) => { const p = Promise.withResolvers(); calls.push({ handle, ...p }); return p.promise; };
+    const between = (from, at, to) => at >= from && at <= to;
     await r.set('slow');
+    let asked = Date.now();
     await r.send(mkdirFrame('e', r.at('made')));
     assert.ok(await until(() => r.pool.stats().carried >= 1), 'the exec was dispatched');
+    let up = Date.now();
     await r.send({ type: 'signal', id: 'e', signal: 'SIGTERM' });
     await r.send({ type: 'signal', id: 'e', signal: 'SIGKILL' });
     await r.send({ type: 'close', id: 'e' });
@@ -248,6 +251,7 @@ test('a channel exec and a file operation get one reap, and one more only if it 
     await until(() => calls.length > 1, 100);
     assert.equal(calls.length, reaps);
     assert.equal(calls[0].handle.anyProgram, undefined, 'it runs our own tools only');
+    assert.ok(between(asked, calls[0].handle.startedAt, up));
     for (const c of calls) c.resolve(1);
     await r.clear('slow');
 
@@ -258,8 +262,10 @@ test('a channel exec and a file operation get one reap, and one more only if it 
     await stall(u, 'base64');
     await fs.writeFile(u.at('file'), 'content');
     await u.set('slow-a');
+    asked = Date.now();
     await u.send({ type: 'readFile', id: 'f', remoteId: 'alpha', path: u.at('file') });
     await running(u, 'a');
+    up = Date.now();
     await u.send({ type: 'close', id: 'f' });
     assert.equal(seen.length, 1);
     assert.ok(await until(() => u.pool.stats().live === 0), 'the channel died under it');
@@ -268,6 +274,7 @@ test('a channel exec and a file operation get one reap, and one more only if it 
     await until(() => seen.length > 1, 100);
     assert.equal(seen.length, reaps);
     assert.equal(seen[0].handle.anyProgram, undefined, 'so does this');
+    assert.ok(between(asked, seen[0].handle.startedAt, up));
     for (const c of seen) c.resolve(1);
     await u.clear('slow-a');
   }

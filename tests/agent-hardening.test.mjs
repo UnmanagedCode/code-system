@@ -425,8 +425,9 @@ test('the bridge refuses a malformed frame from the broker by name', async (t) =
 });
 
 // C4. PINS: a reap is proved only by `CCREAP ok` — a far command that exits 0
-// and prints nothing is NOT a proof, and `reap` says so.
-test('reap requires CCREAP ok, not just exit 0', async (t) => {
+// and prints nothing is NOT a proof, and `reap` says so. A proved one resolves to how many
+// processes it ended, which decides whether another is sent.
+test('reap requires CCREAP ok, not just exit 0, and answers how many it ended', async (t) => {
   const store = await agentStore(t);
   useStore(t, store);
   await fs.mkdir(path.join(store, 'agent'), { mode: 0o700 });
@@ -446,8 +447,8 @@ test('reap requires CCREAP ok, not just exit 0', async (t) => {
   const k = createAgentTransport();
   const handle = { pid: null, token: 'tok', remoteId: 'r' };
   await assert.rejects(k.reap({ secret: 'A'.repeat(43) }, handle), /could not be proved/);
-  say = 'CCREAP ok 0 3\n';
-  await k.reap({ secret: 'A'.repeat(43) }, handle);
+  say = 'CCREAP ok 2 3\n';
+  assert.equal(await k.reap({ secret: 'A'.repeat(43) }, handle), 2);
 });
 
 // C8. PINS: the bridge acknowledges output only once it is WRITTEN: with its
