@@ -208,10 +208,8 @@ async function detachable(t, { timeoutMs } = {}) {
 // reaps the background job cc told it to leave alone (§1 MUST 5; §5's "cc cannot
 // detect that" is why this test exists locally rather than only in cc's battery).
 //
-// It does NOT pin the `clearTimeout` calls in `#detach`: `state.closed` already
-// makes an expired timer a no-op, so those lines are hygiene and are commented
-// as such at the source. The claim here is the observable one — the deadline
-// passes and neither reports nor kills.
+// It pins the disarm in `#detach` through the reap log: `state.closed` keeps an
+// expired timer from signalling or answering, but not from reaping.
 test('`detach` ends the id and kills nothing — an expired deadline included', async (t) => {
   const { l, reapLog, jobPid, sentAt, since } = await detachable(t, { timeoutMs: DEADLINE_MS });
   assert.ok(Date.now() - sentAt < 700,

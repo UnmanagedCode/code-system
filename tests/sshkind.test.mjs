@@ -1187,6 +1187,31 @@ test('connect: a control-socket check KILLED before it answered is a throw, neve
     'and nothing was spawned, so nothing re-authenticated');
 });
 
+// PINS: `runSsh`'s OWN timeout settles with a non-null `signal`. With null,
+// `connect` reads the timed-out check as "no master" and unlinks a live master's
+// socket. The stub hangs for real, so this takes the check's whole bound.
+test('connect: a control-socket check that TIMES OUT is a throw, never a reclaim', async (t) => {
+  const tmp = await withTmpdir(t);
+  await fs.mkdir(controlDir(), { recursive: true, mode: 0o700 });
+  const cp = controlPathFor(CONFIG);
+  const bytes = 'a LIVE master owns this socket';
+  await fs.writeFile(cp, bytes);
+  const dir = await fs.mkdtemp(path.join(tmp, 'hang-'));
+  const clientFile = path.join(dir, 'client.pid');
+  const argvFile = path.join(dir, 'argv');
+  const stub = path.join(dir, 'ssh');
+  await fs.writeFile(stub, `#!/bin/sh
+printf '%s\\n' "$@" >> ${shellQuote(argvFile)}
+case "$*" in *'-O check'*) echo $$ > ${shellQuote(clientFile)}; exec sleep 20 ;; esac
+`, { mode: 0o755 });
+  t.after(async () => { safeKill(Number(await fs.readFile(clientFile, 'utf8').catch(() => 0))); });
+
+  await assert.rejects(() => createSshTransport({ cli: [stub] }).connect(CONFIG), /refusing to touch/);
+  assert.equal(await fs.readFile(cp, 'utf8'), bytes, 'the control socket is untouched');
+  assert.equal((await fs.readFile(argvFile, 'utf8')).split('\n').includes('-N'), false,
+    'and no master was started');
+});
+
 // PINS THE ONE LIMIT ON THAT RECLAIM. Any non-zero `-O check` counts as "no
 // master", which is the same reading `reachability` gives the same command — but
 // a check that could not RUN AT ALL is a different thing entirely: we do not
@@ -1254,13 +1279,16 @@ test('reap reports a stuck relay while its stderr is still held', async (t) => {
   const tmp = await withTmpdir(t);
   const dir = await fs.mkdtemp(path.join(tmp, 'stuck-'));
   const pidFile = path.join(dir, 'pid');
+  const clientFile = path.join(dir, 'client.pid');
   const stub = path.join(dir, 'ssh');
   await fs.writeFile(stub, `#!/bin/sh
+echo $$ > ${shellQuote(clientFile)}
 setsid sh -c 'echo $$ > "$1"; exec sleep 20' sh ${shellQuote(pidFile)} >/dev/null &
 exec sleep 20
 `, { mode: 0o755 });
-  const holder = async () => Number(await fs.readFile(pidFile, 'utf8').catch(() => 0));
-  t.after(async () => { safeKill(await holder()); });
+  const pidIn = async (file) => Number(await fs.readFile(file, 'utf8').catch(() => 0));
+  const holder = () => pidIn(pidFile);
+  t.after(async () => { safeKill(await pidIn(clientFile)); safeKill(await holder()); });
 
   let failure = null;
   createSshTransport({ cli: [stub] }).reap(CONFIG, { pid: null, token: 'tok', remoteId: 'r1' })

@@ -286,7 +286,8 @@ live('a `signal` frame reaps the container-side process too', async (t, d) => {
   const exit = await l.waitFor(f => f.type === 'exit' && f.id === 'sg');
   // The SAME honesty the timeout path is held to: we have no process-group
   // reach into the container, so a result we terminated must say descendants
-  // may have survived — the reap runs AFTER the exit frame. A mutant that kills
+  // may have survived — the reap is sent with the kill, and nothing waits for its
+  // verdict before the exit frame. A mutant that kills
   // correctly but never sets `orphaned` would otherwise pass this test.
   assert.equal(exit.descendantsMaySurvive, true);
   assert.equal(exit.timedOut, false, 'a signal is not a timeout');

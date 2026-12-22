@@ -673,13 +673,9 @@ export class Session {
     // A QUEUED channel exec has not started, so there is nothing to leave
     // running: withdraw it, or it would run later with nobody listening.
     if (state.channel && !state.dispatched) state.ac.abort();
-    // HYGIENE, AND CURRENTLY UNOBSERVABLE: `state.closed` above already neuters
-    // every deadline — `#terminate`'s `send`, the SIGKILL backstop behind it and
-    // the settle bound each early-return on it — so deleting this line changes
-    // nothing you can measure today. It stays because that masking is
-    // incidental: a change that stops setting `closed` first, or that moves the
-    // flag, would resurrect an armed deadline on an operation cc has already
-    // ended.
+    // NOT HYGIENE. `state.closed` stops an expired deadline signalling and
+    // answering, but `#terminate` sends the reap regardless, which would kill
+    // the command this frame spares.
     this.#disarm(state);
     this.#execs.delete(id);
   }
