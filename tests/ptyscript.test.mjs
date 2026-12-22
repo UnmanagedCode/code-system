@@ -82,7 +82,7 @@ const tail = (r) => r.out.slice(r.marker.end);
 // change of the script changes this value, and nothing else may.
 test('the script a Linux target runs is exactly this one', () => {
   const [, , script] = ptyTrampolineArgv({ nonce: 'n', cwd: '/w', cols: 80, rows: 24, mode: 'child', blobBytes: 3, argv: ['x'] });
-  assert.equal(createHash('sha256').update(script).digest('hex'), 'e4c18307f6ce23e11d85b7c4af28dc66377acf4f376d5af6c76b2b491b9d8b05');
+  assert.equal(createHash('sha256').update(script).digest('hex'), '03d3dd5bcba210f18355ccba3a43e11949b7a61ffae1043e8a4427f0198d7e78');
 });
 
 test('a cwd that is not there is ENOENT, and nothing is started', { skip: SKIP }, async (t) => {
@@ -377,6 +377,20 @@ test('console: the program\'s exit code is the last title, 128+n for a signal', 
     assert.ok(tail(r).endsWith(`\r\n\x1b]0;${r.nonce} EXIT ${code}\x07`), JSON.stringify(tail(r)));
     assert.equal(r.code, code);
   }
+});
+
+// PINS that every other target reports it the same way, in `child` mode, a program that
+// signals its own process group included; and that `exec` mode prints none.
+test('child mode: the program\'s exit code is the last thing printed, as a title', { skip: SKIP }, async (t) => {
+  const dir = await scratch(t);
+  for (const [script, code] of [['exit 0', 0], ['exit 255', 255], ['kill -TERM $$', 143], ['kill 0', 143]]) {
+    const r = await runTrampoline({ cwd: dir, mode: 'child', argv: ['sh', '-c', `echo LAST; ${script}`] });
+    assert.ok(tail(r).startsWith('LAST\r\n'), JSON.stringify(tail(r)));
+    assert.ok(tail(r).endsWith(`\x1b]0;${r.nonce} EXIT ${code}\x07`), JSON.stringify(tail(r)));
+    assert.equal(r.code, code);
+  }
+  const exec = await runTrampoline({ cwd: dir, mode: 'exec', argv: ['sh', '-c', 'echo LAST'] });
+  assert.equal(tail(exec), 'LAST\r\n');
 });
 
 // PINS that every refusal is a title there, and starts nothing.

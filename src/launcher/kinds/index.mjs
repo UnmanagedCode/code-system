@@ -70,7 +70,9 @@ import { CHANNEL_CAP } from '../channel.mjs';
  *   `typed` is what the core types into the terminal when the far side prints
  *   `<nonce> COMMAND` (`findMarker`), for a kind that cannot put `command` in argv.
  * @property {'exec'|'child'} [ptyMode]  Whether the trampoline `exec`s the program
- *                                   or stays as its parent. Default `exec`.
+ *                                   or stays as its parent and reports its exit
+ *                                   code in-band (`ExitTitle`), for a client whose
+ *                                   own exit status proves nothing. Default `exec`.
  * @property {boolean} [ptyResizeRelay]  Whether a `resize` is also set on the far
  *                                   tty by an `stty` through `spawnPlan`, holding
  *                                   input until it lands. Never on a Windows

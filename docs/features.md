@@ -227,7 +227,6 @@ own exit code and with resizes. What differs from Linux:
 - **Large pastes go in at about 16 KB a second.** A very large environment slows the
   start the same way, and so do several terminals opened at the same moment.
 - **A Windows program's exit code above 255** shows only its low 8 bits.
-- **A lost connection is reported as a lost terminal**, with no exit code.
 - **A command typed in the very moment you resize** may still see the old size. The
   next one sees the new size.
 - **Text sent in the same instant as `^C`** is dropped with it.
@@ -652,7 +651,8 @@ bare `host` entry satisfies any port.
 says *the connection to the target ended before the command reported how it ended; it may
 have run in part*. The plugin then tries once to stop what is left of it on the host. A
 command that never started says so, with ssh's own last line. A command's own exit code is
-always its own, 255 included.
+always its own, 255 included. A terminal whose connection drops is reported as lost, with
+no exit code; so is a docker terminal whose `docker` client is killed.
 
 **Connecting shares one authenticated connection.** The first connect opens an
 SSH ControlMaster and later commands ride it, so five commands cost one

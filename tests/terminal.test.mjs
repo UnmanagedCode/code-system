@@ -446,6 +446,49 @@ test('a close after a natural exit does not reap twice', { skip: SKIP }, async (
   assert.equal((await reaps()).length, 1, 'and the close did not reap again');
 });
 
+const CHILD = { env: { CODE_SYSTEM_FAKE_PTY_MODE: 'child' } };
+const ended = (l, id) => l.waitFor(f => f.id === id && (f.type === 'exit' || f.type === 'error'));
+
+// PINS that a terminal whose trampoline stays as the program's parent answers with the
+// program's own code, that its title is never output, and that it is reaped once.
+test('child mode: the exit code is the program\'s, and the title is not in the output', { skip: SKIP }, async (t) => {
+  const { l, cwd, reaps } = await rig(t, CHILD);
+  const codes = [0, 7, 255];
+  for (const code of codes) {
+    open(l, `c${code}`, cwd, ['sh', '-c', `printf no-newline; exit ${code}`]);
+    const end = await ended(l, `c${code}`);
+    assert.deepEqual([end.type, end.code, end.signal], ['exit', code, null]);
+    assert.equal(outOf(l, `c${code}`), 'no-newline');
+  }
+  assert.ok(await settle(async () => (await reaps()).length === codes.length, 5_000), 'one reap each');
+});
+
+// PINS that a client that ends under a running program is a lost connection and never an
+// exit code, after the output that did arrive; and that the far side is reaped.
+test('child mode: a client that dies under the program is ETRANSPORT', { skip: SKIP }, async (t) => {
+  const { l, cwd, reaps } = await rig(t, CHILD);
+  open(l, 't1', cwd, ['sh', '-c', 'echo partial; sleep 0.1; kill -9 $PPID; sleep 5']);
+  const end = await ended(l, 't1');
+  assert.deepEqual([end.type, end.code, 'exitCode' in end], ['error', 'ETRANSPORT', false]);
+  assert.equal(outOf(l, 't1'), 'partial\r\n');
+  assert.ok(await settle(async () => (await reaps()).length === 1, 5_000), 'reaped');
+});
+
+// PINS that output still waiting for credit is delivered before the exit, though the
+// client has ended by then.
+test('child mode: a program that ends past the credit window exits once it is read', { skip: SKIP }, async (t) => {
+  const { l, cwd } = await rig(t, CHILD);
+  const size = PTY_WINDOW_BYTES + 5000;
+  open(l, 't1', cwd, ['sh', '-c', `head -c ${size} /dev/zero | tr '\\0' x; exit 3`]);
+  assert.ok(await settle(() => outOf(l, 't1').length === PTY_WINDOW_BYTES, 10_000), 'one window');
+  await barrier(l, cwd);
+  assert.equal(framesOf(l, 't1').some(f => f.type === 'exit' || f.type === 'error'), false, 'not ended while unread');
+  l.send({ type: 'ack', id: 't1', bytes: PTY_WINDOW_BYTES });
+  const end = await ended(l, 't1');
+  assert.deepEqual([end.type, end.code], ['exit', 3]);
+  assert.equal(outOf(l, 't1').length, size);
+});
+
 // PINS THE REAP ON A CLIENT THAT DIES BEFORE STARTED: no session was reported,
 // so the far side is reaped by the whole token (sid null) — the trampoline it
 // may have left is not the launcher's descendant.

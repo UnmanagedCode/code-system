@@ -367,10 +367,17 @@ launcher ─ python3 ptyHelper.py (host pty) ─ client ─▶ far side:
   an `argv[0]` containing `=` is a program, never an assignment.
 - **`ptyMode`.** `exec`: the trampoline `exec`s the program, which leads the
   session. `child`: the trampoline stays as its parent and session leader, with
-  `trap : INT QUIT`, and exits with its status. Docker needs it because the
-  exec'd process's `$PPID` reads 0; ssh because a far signal death otherwise
-  reads 255. **A signal death is reported as `code: 128+n, signal: null` on
+  `trap : INT QUIT TERM`, and reports its status (next item). Docker needs it because the
+  exec'd process's `$PPID` reads 0; ssh because its own exit status proves nothing. **A signal death is reported as `code: 128+n, signal: null` on
   both** — a shell cannot tell the two apart.
+- **`EXIT` is the end of a `child` terminal.** After the program the trampoline prints a
+  window title, `ESC ] 0 ; <nonce> EXIT <code> BEL`. `ExitTitle` takes it out of the
+  output, wherever its bytes are split, and drops what follows. The `exit` frame goes out
+  once every byte before it is acked for, and then this terminal's own client is hung up,
+  never the master.
+- **The client ends after `STARTED` with no `EXIT`**: `error` `ETRANSPORT`, never an
+  `exit`; the far side is reaped. An `exec` terminal (`host`, `agent`) takes its client's
+  exit status and signal.
 - **No other operation asks for a tty.** `spawnPlan`, `channelPlan`, `reap`,
   `connect`, `disconnect` and the checks keep docker's no-`-t` and ssh's `-T`.
 
@@ -425,15 +432,9 @@ and ssh's exit status is 0 for any command that ran; a login that fails still gi
 | the environment | on `OVERLAY`, one line of ASCII, `eval "$(echo <base64>\|base64 -d)"` (`typedBlob`), of which `<N>` is the length. A CR in a value is spelled as `$1` of a function, because Git Bash ignores a literal one in script text and a variable could be one the environment sets |
 | the size | not set by the trampoline: ssh has set it |
 | the start | after `STARTED` the trampoline waits for one byte. The launcher sends `\n`, ahead of any held input; then the terminal's settings come back, the screen is cleared and the program starts |
-| the exit code | a last title, `<nonce> EXIT <code>` |
 
-- **`EXIT` is the end of the terminal.** `ExitTitle` takes it out of the output,
-  wherever its bytes are split, and drops what follows. The `exit` frame goes out once
-  every byte before it is acked for, and then the client is hung up. ssh is not waited
-  for: it stays while a job the program left holds the console.
-- **The hang-up reaches this terminal's own client only**, never the master.
-- **The client ends after `STARTED` with no `EXIT`**: `error` `ETRANSPORT`, never an
-  `exit`.
+- ssh is not waited for after `EXIT`: it stays while a job the program left holds the
+  console.
 - What the launcher types earns no `inputAck`, and nothing is quoted from `COMMAND` on.
 - **The client ends before any marker**, on a remote whose `loginShell` is not
   `posix`: `classifyFailure` also gets `terminal: true` and `stderrTail`, the end of

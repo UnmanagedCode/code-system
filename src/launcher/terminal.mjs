@@ -36,10 +36,12 @@
 //    The program EXITING is reaped too: docker never forwards a hang-up
 //    (measured), so without it a job the program left in its session — or the
 //    program itself, when the client died — outlives the `exit`.
-//  - A WINDOWS CONSOLE on the far side (`viaConsole`), whose ssh client reports no
-//    exit status and may not end with the program. The command is typed in on
-//    `<nonce> COMMAND`, before the environment; the program starts on our go; its
-//    exit code is a title in the output (`ExitTitle`), and that title is the end.
+//  - THE END of a program the trampoline stays the parent of (`ptyMode: 'child'`) is a
+//    title in the output that carries its exit code (`ExitTitle`). The client's own exit
+//    status is not read: without the title the connection was lost.
+//  - A WINDOWS CONSOLE on the far side (`viaConsole`), whose ssh client may not end with
+//    the program. The command is typed in on `<nonce> COMMAND`, before the environment;
+//    the program starts on our go.
 
 import { randomBytes } from 'node:crypto';
 import {
@@ -173,8 +175,9 @@ export class Terminals {
       return;
     }
     const blob = viaConsole ? typedBlob(overlay) : overlay;
+    const mode = this.#transport.ptyMode ?? 'exec';
     const command = ptyTrampolineArgv({
-      nonce, cwd: f.cwd, cols, rows, mode: this.#transport.ptyMode ?? 'exec', blobBytes: blob.length, argv: f.argv ?? null,
+      nonce, cwd: f.cwd, cols, rows, mode, blobBytes: blob.length, argv: f.argv ?? null,
       viaConsole,
     });
 
@@ -196,7 +199,7 @@ export class Terminals {
       // What each marker asks for, until it has been sent.
       answers: { command: plan.typed ?? null, overlay: blob },
       viaConsole,
-      exitTitle: viaConsole ? new ExitTitle(nonce) : null,
+      exitTitle: mode === 'child' ? new ExitTitle(nonce) : null,
       // The program's exit code, once its title has arrived.
       code: null,
       // Bytes the helper will report written that are ours, not cc's: they earn
@@ -292,7 +295,7 @@ export class Terminals {
     t.proc.write(b);
   }
 
-  // The program's output, with a console terminal's exit title taken out of it.
+  // The program's output, with the exit title taken out of it.
   #output(t, b) {
     if (!t.exitTitle) { this.#emit(t, b); return; }
     const { out, code } = t.exitTitle.push(b);
@@ -301,8 +304,8 @@ export class Terminals {
     this.#finish(t);
   }
 
-  // A CONSOLE TERMINAL ENDS ON ITS EXIT TITLE, once every byte in front of it is out.
-  // Never on ssh, whose client stays while a job the program left holds the console.
+  // A TERMINAL WITH AN EXIT TITLE ENDS ON IT, once every byte in front of it is out. Never
+  // on its client: ssh's stays while a job the program left holds a Windows console.
   // The close hangs up this terminal's own client, which is never the master.
   #finish(t) {
     if (t.closed || t.code === null || t.held !== null) return;
@@ -445,7 +448,7 @@ export class Terminals {
       this.#emit(t, t.exitTitle.flush());
       this.#end(t);
       void this.#reap(t.config, t.handle);
-      this.#fail(t.id, 'ETRANSPORT', "the connection to the host ended before it reported the program's exit status");
+      this.#fail(t.id, 'ETRANSPORT', "the connection to the target ended before it reported the program's exit status");
       return;
     }
     this.#end(t);

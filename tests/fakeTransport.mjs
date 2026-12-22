@@ -58,14 +58,15 @@ export function createTransport(opts = {}) {
 
     // OPT-IN, like the channel: TERMINALS on this machine, the way `host` runs
     // them — the trampoline under the helper, with the plumbing on its own
-    // environment. Three test seams ride it: CODE_SYSTEM_FAKE_PTY_GATE holds the
+    // environment. Four test seams ride it: CODE_SYSTEM_FAKE_PTY_MODE=child keeps the
+    // trampoline as the program's parent; CODE_SYSTEM_FAKE_PTY_GATE holds the
     // trampoline back until a file exists; CODE_SYSTEM_FAKE_PTY_RELAY=1 turns on
     // the resize relay (whose `stty` then runs through `spawnPlan` below); and a
     // record's `config.ptyFail` makes the "client" exit before `STARTED`, with
     // a head the classifier below does (`down`) or does not (`garbage`) know,
     // or after taking the blob on an echoing tty (`afterOverlay`).
     ...(process.env.CODE_SYSTEM_FAKE_PTY === '1' ? {
-      ptyMode: 'exec',
+      ptyMode: process.env.CODE_SYSTEM_FAKE_PTY_MODE ?? 'exec',
       ptyResizeRelay: process.env.CODE_SYSTEM_FAKE_PTY_RELAY === '1',
       ptyPlan(config, req) {
         if (config.ptyFail === 'down') return { file: '/bin/sh', args: ['-c', 'echo "FAKE-DOWN: no target"; exit 9'] };

@@ -1638,8 +1638,8 @@ test('ptyPlan: a Linux host, and one not checked yet, are sent exactly this stri
   await withTmpdir(t);
   const command = ptyTrampolineArgv({ nonce: 'n', cwd: '/w', cols: 80, rows: 24, mode: 'child', blobBytes: 3, argv: ['x'] });
   for (const [loginShell, sum] of [
-    ['posix', '0caded876baa0c9b994d8cb844b68e4ddd6d37f5479c0a69fea50fd5861b4bcd'],
-    [undefined, '7477ef53f54dc6f0aaf8e97a2d1690ffd8d4f16794e252f377e8d714a5ba84d3'],
+    ['posix', '6c40b45034de2c7a1a45f0294598f7c03b905b25308dc0dd4bd65cbb238d4e55'],
+    [undefined, '547047bd832ccb0dd3ee4fa7202a13c57b43ff7e1dfd8d4d461d1a0873b27317'],
   ]) {
     const p = transport().ptyPlan(CONFIG, { command, nonce: 'n', token: 'tok', remoteId: 'r1', loginShell });
     assert.equal(createHash('sha256').update(p.args.at(-1)).digest('hex'), sum, String(loginShell));
