@@ -17,7 +17,7 @@ import {
 } from '../../agent/protocol.mjs';
 import { ensureBroker } from '../../agent/supervisor.mjs';
 import { asObject, execEnv, operatorError } from './config.mjs';
-import { REAP_TAG, TOKEN_VAR, reapScriptFor } from './reapscript.mjs';
+import { REAP_TAG, TOKEN_VAR, reapScriptFor, reapedCount } from './reapscript.mjs';
 
 // 32 random bytes, base64url without padding — what the card UI generates.
 const SECRET_RE = /^[A-Za-z0-9_-]{43}$/;
@@ -204,16 +204,17 @@ export function createAgentTransport() {
     async disconnect() {},
 
     async reap(config, handle) {
-      if (!handle?.token) return;
+      if (!handle?.token) return 0;
       const args = [...bridgeHead(config, handle.remoteId, '/')];
       if (handle.remoteId) args.push('--env', `CC_REMOTE=${handle.remoteId}`);
       args.push('--', '/bin/sh', '-c', reapScriptFor(handle));
       const res = await runBridge(args, { timeoutMs: REAP_TIMEOUT_MS });
-      if (res.code === 0 && res.stdout.startsWith(`${REAP_TAG} ok `)) return;
+      const ended = reapedCount(res.stdout);
+      if (res.code === 0 && ended !== null) return ended;
       // BENIGN, AND TRUTHFULLY SO: no session means the agent's session ended,
       // and an agent ends every command of a session that ends.
       const marker = readMarker(res.stderr, res.stderr.slice(-512));
-      if (marker && [BRIDGE_TAGS.notConnected, BRIDGE_TAGS.brokerDown].includes(marker.tag)) return;
+      if (marker && [BRIDGE_TAGS.notConnected, BRIDGE_TAGS.brokerDown].includes(marker.tag)) return 0;
       const why = res.stdout.startsWith(`${REAP_TAG} blind`)
         ? 'the agent\'s machine let it read no /proc/<pid>/environ'
         : (marker ? `${marker.tag} ${marker.message}` : res.error?.message

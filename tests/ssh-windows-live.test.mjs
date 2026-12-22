@@ -25,7 +25,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { readFileSync, readdirSync } from 'node:fs';
+import { existsSync, promises as fs, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { probeBaseline } from '../src/baseline.mjs';
@@ -33,6 +33,7 @@ import { shortRead, shortWrite } from '../src/launcher/fileforms.mjs';
 import { readFileOp, shellQuote, writeFileOp } from '../src/launcher/fileops.mjs';
 import { ChannelPool } from '../src/launcher/channel.mjs';
 import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
+import { buildWindowsReapScript, readWindowsReap } from '../src/launcher/kinds/winreap.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import { readDirsArgv } from './ccReadDirs.mjs';
 import { settle, tempDir } from './dockerFixture.mjs';
@@ -458,6 +459,142 @@ test('a kill, an own 255 and a cut connection are told apart on a Windows host',
     assert.ok(await settle(async () => (await running()) === '0', 15_000), l.stderr);
     assert.equal(await running(control), '1', 'the control: a cut alone does not end it');
   });
+});
+
+// ── the kill relay ───────────────────────────────────────────────────
+
+const CMD_SKIP = SKIP || (EXPECT === 'none' && NOT('cmd'));
+
+// A scratch folder with a copy of `ping` under a name only this run has, for each of
+// `names`, and `alive`, which counts the processes of every one of them.
+async function pings(t, rig, names) {
+  const seen = looker(rig);
+  const tag = `cc${randomBytes(4).toString('hex')}`;
+  const scratch = `${(await seen('cd && pwd')).trim()}/cc-ssh-baseline/reap-${tag}`;
+  t.after(() => removed(seen, scratch));
+  await seen(`mkdir -p -- ${shellQuote(scratch)} && cd -- ${shellQuote(scratch)} && for n in ${names.join(' ')}; do`
+    + ` cp "$(cygpath -u "$SYSTEMROOT")/System32/PING.EXE" ${tag}$n.exe; done`);
+  // From PowerShell: the login may be refused `tasklist`, and that reads as none.
+  const list = `powershell.exe -NoProfile -Command 'Get-Process | Where-Object { $_.ProcessName -like "${tag}*" }`
+    + ` | ForEach-Object { $_.ProcessName }; "END"' </dev/null | tr -d '\\r'`;
+  const alive = async () => {
+    const lines = (await seen(list)).trim().split('\n');
+    assert.equal(lines.pop(), 'END', 'the list is whole');
+    return Object.fromEntries(names.map(n => [n, lines.filter(l => l === `${tag}${n}`).length]));
+  };
+  return { seen, scratch, list, alive, ping: (n) => `${tag}${n} -n 600 127.0.0.1` };
+}
+
+// PINS that a cancel ends a native program that another native program started, also one
+// whose parent has gone, whichever way the command is cancelled; and that it ends nothing of
+// another command's.
+test('native programs end with their command on a Windows host, and another command\'s go on', { skip: CMD_SKIP, timeout: 90_000 }, async (t) => {
+  const rig = await probed(t);
+  await writeRecord(rig.store.dir, record('known', { kind: 'ssh', config: CONFIG, baseline: rig.baseline }));
+  const HOWS = ['close', 'timeout', 'eof', 'control'];
+  const { scratch, alive, ping } = await pings(t, rig, HOWS);
+  const [main, other, leaving] = await Promise.all([0, 1, 2].map(async () => { const l = launch(t, rig, '0'); await l.hello(); return l; }));
+  const start = (l, id, over = {}) => {
+    const script = `cmd.exe //c "${ping(id)} >nul" & cmd.exe //c "start /b ${ping(id)} >nul" & echo UP; wait; sleep 600`;
+    l.send({ type: 'exec', id, remoteId: 'known', cwd: scratch, argv: ['/bin/sh', '-c', script], stdin: 'ignore', ...over });
+    return l.waitFor(f => f.id === id && f.type === 'stdout', { timeoutMs: 30_000 });
+  };
+  await start(other, 'control');
+  await Promise.all([
+    start(main, 'close'), start(main, 'timeout', { timeoutMs: 12_000 }), start(leaving, 'eof'),
+  ]);
+  let now;
+  assert.ok(await settle(async () => { now = await alive(); return HOWS.every(h => now[h] === 2); }, 9_000), `seen running: ${JSON.stringify(now)}`);
+  main.send({ type: 'close', id: 'close' });
+  leaving.closeStdin();
+  const end = await main.waitFor(f => f.id === 'timeout' && f.type === 'exit', { timeoutMs: 30_000 });
+  assert.equal(end.timedOut, true);
+  const cancelled = HOWS.filter(h => h !== 'control');
+  assert.ok(await settle(async () => { now = await alive(); return cancelled.every(h => now[h] === 0); }, 15_000), JSON.stringify(now));
+  assert.equal(now.control, 2, 'the control');
+  other.send({ type: 'close', id: 'control' });
+  assert.ok(await settle(async () => (await alive()).control === 0, 15_000));
+  assert.doesNotMatch(main.stderr + other.stderr, /reap failed/);
+});
+
+// PINS the exact match at the edge of an environment block: a token that opens it is found,
+// and the same text as part of a longer name or value is not.
+test('a token that opens the environment block of a native program is found, exactly', { skip: CMD_SKIP, timeout: 60_000 }, async (t) => {
+  const rig = await probed(t);
+  const { seen, scratch, list } = await pings(t, rig, ['first', 'name', 'value']);
+  const token = randomBytes(12).toString('hex');
+  // .NET builds the block from these entries alone, sorted. `ping` needs the second.
+  const start = `foreach ($x in @(@("first","CC_EXEC_TOKEN","${token}"),@("name","ACC_EXEC_TOKEN","${token}"),@("value","CC_EXEC_TOKEN","${token}0"))) {`
+    + ' $i = New-Object Diagnostics.ProcessStartInfo (Get-Item ("*" + $x[0] + ".exe")).FullName, "-n 600 127.0.0.1"; $i.UseShellExecute = $false; $i.CreateNoWindow = $true;'
+    + ' $i.EnvironmentVariables.Clear(); $i.EnvironmentVariables.Add($x[1], $x[2]); $i.EnvironmentVariables.Add("SYSTEMROOT", $env:SYSTEMROOT);'
+    + ' [void][Diagnostics.Process]::Start($i) }';
+  // In one login, which does not end while one of them runs.
+  const out = await seen([
+    `cd -- ${shellQuote(scratch)}`,
+    `powershell.exe -NoProfile -Command ${shellQuote(start)} </dev/null >/dev/null 2>&1`,
+    list, 'echo --', `/bin/bash -c ${shellQuote(buildWindowsReapScript({ token, anyProgram: true }, { ageMs: 60_000 }))}`, 'echo --', list,
+    `powershell.exe -NoProfile -Command 'Get-Process | Where-Object { $_.Path -like "*\\${path.basename(scratch)}\\*" } | Stop-Process -Force' </dev/null`,
+  ].join('\n'));
+  const [before, answer, after] = out.split('--\n').map(part => part.replaceAll(/cc[0-9a-f]{8}/g, ''));
+  assert.deepEqual(before.trim().split('\n').sort(), ['END', 'first', 'name', 'value']);
+  const { ended, doubt } = readWindowsReap(answer);
+  // Its console host has the same environment, and may be counted with it.
+  assert.ok(ended >= 1 && doubt === null, answer);
+  assert.deepEqual(after.trim().split('\n').sort(), ['END', 'name', 'value']);
+});
+
+// PINS, on a real Git Bash, that a reader stuck on an entry is stepped over and ended, and
+// what is listed after it still found. The entry is a FIFO, as no process can be made to
+// block its readers on demand.
+test('an entry that blocks its reader does not stop a reap on a Windows host', { skip: CMD_SKIP, timeout: 60_000 }, async (t) => {
+  const rig = await probed(t);
+  const seen = looker(rig);
+  const token = randomBytes(12).toString('hex');
+  const scratch = `${(await seen('cd && pwd')).trim()}/cc-ssh-baseline/stuck-${token.slice(0, 8)}`;
+  t.after(() => removed(seen, scratch));
+  const script = buildWindowsReapScript({ token }, { ageMs: 60_000, proc: `${scratch}/proc` });
+  const out = await seen(`mkdir -p -- ${scratch}/proc/1; cd -- ${scratch}/proc; mkfifo 1/environ; echo '1 (x) S 1 1 1 0 -1 0 1 1 0 0 1 1 1 1 20 0 0 0 5 1' > 1/stat
+CC_EXEC_TOKEN=${token} sleep 60 & p=$!; mkdir $p; printf 'A=1\\0CC_EXEC_TOKEN=${token}\\0' > $p/environ
+/bin/bash -c ${shellQuote(script)}
+sleep 0.3; kill -0 $p 2>/dev/null && { echo ALIVE; kill -9 $p; }
+for d in /proc/[0-9]*; do tr '\\0' ' ' < $d/cmdline 2>/dev/null; echo; done | grep -c '^/bin/bash -c LC_ALL.*proc=${scratch}'; :`);
+  const [answer, ...rest] = out.split(/(?<=\n)/);
+  assert.deepEqual(readWindowsReap(answer), { ended: 1, doubt: null }, out);
+  assert.deepEqual(rest, ['0\n'], 'it is gone, and no reader is left');
+});
+
+// PINS that cancels which follow each other at once are neither reported as failed nor
+// leave anything, and that a signal and a close of one command send one reap.
+test('back-to-back cancels on a Windows host: no false warning, one reap each', { skip: CMD_SKIP, timeout: 120_000 }, async (t) => {
+  const rig = await probed(t);
+  await writeRecord(rig.store.dir, record('known', { kind: 'ssh', config: CONFIG, baseline: rig.baseline }));
+  const seen = looker(rig);
+  const l = launch(t, rig, '1');
+  await l.hello();
+  for (let i = 0; i < 25; i++) {
+    l.send({ type: 'exec', id: `f${i}`, remoteId: 'known', cwd: '/', stdin: 'ignore',
+      argv: ['env', 'LC_ALL=C', 'find', '/c/Windows/WinSxS', '-mindepth', '1', '-maxdepth', '1', '-printf', '%y\\t%m\\t%s\\t%T@\\t%l\\t%f\\n'] });
+    assert.equal((await l.waitFor(f => f.id === `f${i}`, { timeoutMs: 20_000 })).type, 'stdout', 'it runs');
+    l.send({ type: 'close', id: `f${i}` });
+  }
+  const finds = async () => Number(await seen(`for d in /proc/[0-9]*; do tr '\\0' ' ' < $d/cmdline 2>/dev/null; echo; done | grep -c '^[^ ]*find /c/Windows/WinSxS '; :`));
+  assert.ok(await settle(async () => (await finds()) === 0, 15_000), 'no find is left');
+
+  // Every ssh of this launcher leaves a line, so its reaps can be counted.
+  const dir = await tempDir(t);
+  const [log, counted] = [path.join(dir, 'log'), path.join(dir, 'ssh')];
+  await fs.writeFile(counted, `#!/bin/sh\necho x >> ${log}\nexec "$@"\n`, { mode: 0o755 });
+  const one = launch(t, { ...rig, cli: [counted, ...rig.cli] }, '0');
+  await one.hello();
+  one.send({ type: 'exec', id: 'x', remoteId: 'known', cwd: '/', argv: ['/bin/sh', '-c', 'echo UP; sleep 600; :'], stdin: 'ignore' });
+  await one.waitFor(f => f.id === 'x' && f.type === 'stdout', { timeoutMs: 20_000 });
+  one.send({ type: 'signal', id: 'x', signal: 'SIGTERM' });
+  one.send({ type: 'close', id: 'x' });
+  await new Promise(r => setTimeout(r, 4_000));
+  assert.ok(existsSync(log));
+  assert.equal(readFileSync(log, 'utf8'), 'x\nx\n', 'the command and one reap');
+  // Every reap has had its whole limit by now, or has answered.
+  assert.doesNotMatch(l.stderr + one.stderr, /reap failed/);
 });
 
 // ── terminals ────────────────────────────────────────────────────────

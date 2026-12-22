@@ -12,7 +12,7 @@ import { spawn } from 'node:child_process';
 import { asObject, execEnv, operand, operatorError } from './config.mjs';
 // The kill relay's far-side script is SHARED with `ssh`: identical mechanism,
 // identical reason (a far-side child is not this process's OS descendant).
-import { REAP_TAG, TOKEN_VAR, reapScriptFor } from './reapscript.mjs';
+import { REAP_TAG, TOKEN_VAR, reapScriptFor, reapedCount } from './reapscript.mjs';
 // WHICH docker INVOCATION to use is decided in dockerCli.mjs: the operator's
 // CODE_SYSTEM_DOCKER override, else bare `docker`, else `sudo -n docker` when
 // bare docker is denied the socket. This module only reads the answer.
@@ -497,7 +497,7 @@ export function createDockerTransport({ cli, resolver = sharedDockerCli } = {}) 
     // So the kill has to be relayed INTO the container.
     async reap(config, handle) {
       const container = String(config?.container ?? '');
-      if (!container || !handle?.token) return;
+      if (!container || !handle?.token) return 0;
       // THE SAME IDENTITY THE EXEC RAN AS. The relay `kill -9`s by uid
       // ownership, so running it as the image default would silently fail to
       // kill a subtree owned by a different user — the exact MUST-3 leak the
@@ -515,7 +515,8 @@ export function createDockerTransport({ cli, resolver = sharedDockerCli } = {}) 
       // is a leaked container-side subtree versus a clean shutdown. So this
       // throws, and session.#reap REPORTS it. It still does not take the
       // connection down: a failed reap is not a failed session.
-      if (res.code === 0 && res.stdout.startsWith(`${REAP_TAG} ok `)) return;
+      const ended = reapedCount(res.stdout);
+      if (res.code === 0 && ended !== null) return ended;
 
       // THE ONE BENIGN FAILURE: the container is gone or stopped, so its
       // processes went with it and there is nothing left to reap. Recognised
@@ -523,7 +524,7 @@ export function createDockerTransport({ cli, resolver = sharedDockerCli } = {}) 
       const verdict = this.classifyFailure(config, {
         code: res.code ?? 1, stdout: res.stdout, stderr: res.stderr,
       });
-      if (verdict?.code === 'ENOREMOTE') return;
+      if (verdict?.code === 'ENOREMOTE') return 0;
 
       const why = res.stdout.startsWith(`${REAP_TAG} blind`)
         ? 'the target could not read any /proc/<pid>/environ (no `tr`, or no readable /proc)'

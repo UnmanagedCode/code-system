@@ -361,7 +361,10 @@ export class Session {
       errTail: '',
       detached: plan.detached === true,
       config: remote?.config ?? {},
-      handle: { pid: child.pid ?? null, token, remoteId: remote?.remoteId ?? null, loginShell: remote?.loginShell },
+      handle: {
+        pid: child.pid ?? null, token, remoteId: remote?.remoteId ?? null, loginShell: remote?.loginShell,
+        startedAt: Date.now(), anyProgram: true,
+      },
       killGraceMs: typeof f.killGraceMs === 'number' ? f.killGraceMs : DEFAULT_KILL_GRACE_MS,
     };
     this.#execs.set(id, state);
@@ -473,7 +476,7 @@ export class Session {
       errHead: '',
       errTail: '',
       config: remote?.config ?? {},
-      handle: { pid: null, token: req.token, remoteId: remote?.remoteId ?? null, loginShell: remote?.loginShell },
+      handle: { pid: null, token: req.token, remoteId: remote?.remoteId ?? null, loginShell: remote?.loginShell, startedAt: Date.now() },
       // WITHDRAWS the op while it is queued; never aborted once `dispatched`.
       ac: new AbortController(),
       dispatched: false,
@@ -747,12 +750,39 @@ export class Session {
   // relay that could not be proved to have run is the MUST-3 hazard itself, and
   // a silent catch here makes it indistinguishable from a clean shutdown. The
   // kind decides what counts as failure (kinds/docker.mjs → `reap`).
-  async #reap(state) {
-    try { await this.#transport.reap(state.config, state.handle); }
+  //
+  // Answers how many processes it ended: 0 after a failure.
+  async #reapOnce(state) {
+    try { return await this.#transport.reap(state.config, state.handle); }
     catch (e) {
       this.#warn(`code-system launcher: reap failed for remote`
         + ` '${state.handle?.remoteId ?? '(unrouted)'}': ${errMsg(e)}`);
+      return 0;
     }
+  }
+
+  // ONE REAP PER COMMAND, however many things ask for it (a deadline, a signal, a
+  // `close`, a lost connection, shutdown): each reap SIGKILLs everything there is, so
+  // one that ended something leaves the next nothing to do.
+  //
+  // ONE THAT FAILED OR ENDED NOTHING PROVES LESS: it may not have connected, or have
+  // looked before the command had started, as the token exists only once `env` has run.
+  // So whoever asks after it gets another, and those who asked while it ran get one
+  // more between them.
+  #reap(state) {
+    if (state.reaping) {
+      state.reapAgain = true;
+      return state.reaping;
+    }
+    state.reaping = (async () => {
+      let ended;
+      do {
+        state.reapAgain = false;
+        ended = await this.#reapOnce(state);
+      } while (!ended && state.reapAgain);
+      if (!ended) state.reaping = null;
+    })();
+    return state.reaping;
   }
 
   // ── the internal exec runner fileops rides on ──────────────────────
@@ -762,7 +792,7 @@ export class Session {
   // real far-side identity rather than a placeholder.
   #openFileOp(id, remote) {
     const token = randomBytes(12).toString('hex');
-    const handle = { pid: null, token, remoteId: remote?.remoteId ?? null, loginShell: remote?.loginShell };
+    const handle = { pid: null, token, remoteId: remote?.remoteId ?? null, loginShell: remote?.loginShell, startedAt: Date.now() };
     const ac = new AbortController();
     const op = { ac, config: remote?.config ?? {}, handle };
     this.#fileOps.set(id, op);

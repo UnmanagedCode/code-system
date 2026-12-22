@@ -14,6 +14,7 @@ import path from 'node:path';
 import { PROBE_SCRIPT } from '../src/baseline.mjs';
 import { makeNonce, shellQuote } from '../src/launcher/fileops.mjs';
 import { ptyTrampolineArgv } from '../src/launcher/kinds/ptyscript.mjs';
+import { reapScriptFor } from '../src/launcher/kinds/reapscript.mjs';
 import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
 import { FS_ERROR_CODES, PTY_INPUT_WINDOW_BYTES, PTY_WINDOW_BYTES } from '../src/launcher/protocol.mjs';
 import { probePtyHelper, spawnPty } from '../src/launcher/ptyhost.mjs';
@@ -229,7 +230,7 @@ test('no text from a word is evaluated by the login shell', async (t) => {
 async function everyString(t, loginShell, nasty) {
   const stub = await stubWindowsSsh(t, { windows: false });
   const tr = createSshTransport({ cli: stub.cli });
-  await tr.reap(CONFIG, { pid: null, token: TOKEN, remoteId: 'r1', loginShell });
+  await tr.reap(CONFIG, { pid: null, token: TOKEN, remoteId: 'r1', loginShell, anyProgram: true });
   await tr.reap(CONFIG, { pid: null, token: TOKEN, remoteId: 'r1', sid: '999999999', loginShell });
   const [reap, sessionReap] = await stub.commands();
   return {
@@ -292,6 +293,8 @@ test('every builder keeps backslash runs in front of a double quote, and emits n
   const nasty = 'a\\\\b\rc\\\\\\';
   const strings = {
     ...await everyString(t, undefined, nasty),
+    ...Object.fromEntries(Object.entries(await everyString(t, 'git-bash', nasty))
+      .filter(([name]) => /reap/i.test(name)).map(([name, s]) => [`windows ${name}`, s])),
     noCr: planOf({ argv: ['x', nasty.replace('\r', '')] }).args.at(-1),
     starter: planOf({ loginShell: 'cmd' }).args.at(-1),
   };
@@ -302,7 +305,20 @@ test('every builder keeps backslash runs in front of a double quote, and emits n
   // Fixed commands never need the way round the command line.
   const probe = planOf({ argv: ['/bin/sh', '-c', PROBE_SCRIPT] });
   assert.equal(probe.stdinHead, undefined);
-  for (const s of [probe.args.at(-1), strings.channel, strings.reap, strings.sessionReap]) assert.ok(s.length < WINDOWS_KEEPS, `${s.length}`);
+  for (const s of [probe.args.at(-1), strings.channel, strings.reap, strings.sessionReap, strings['windows reap'], strings['windows sessionReap']]) assert.ok(s.length < WINDOWS_KEEPS, `${s.length}`);
+});
+
+// PINS that the Windows relay is for a host known to be Windows and for no other: one that
+// is not gets the shared script and nothing else, byte for byte, and one not known gets it
+// behind the guard.
+test('a host that is not Windows is sent the shared kill relay, unchanged', async (t) => {
+  const { reap, sessionReap } = await everyString(t, 'posix', 'x');
+  const unset = await everyString(t, undefined, 'x');
+  for (const [sent, guarded, sid] of [[reap, unset.reap, undefined], [sessionReap, unset.sessionReap, '999999999']]) {
+    const want = ` '/bin/sh' '-c' ${shellQuote(reapScriptFor({ token: TOKEN, sid }))}`;
+    assert.equal(sent, want);
+    assert.equal(guarded, `${CMD_GUARD_LINE}\n${want}`);
+  }
 });
 
 // ── long commands, through the shipped launcher ──────────────────────

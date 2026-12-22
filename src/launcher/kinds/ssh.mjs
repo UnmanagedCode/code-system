@@ -41,8 +41,9 @@ import { shellQuote } from '../fileops.mjs';
 // descendant).
 import { CMD_SHELL, NO_GIT_BASH, NO_GIT_BASH_TEXT, changedShellText, cmdShellText, isWindows } from '../hostos.mjs';
 import { PTY_INPUT_WINDOW_BYTES } from '../protocol.mjs';
-import { REAP_TAG, TOKEN_VAR, reapScriptFor } from './reapscript.mjs';
+import { REAP_TAG, TOKEN_VAR, reapScriptFor, reapedCount } from './reapscript.mjs';
 import { PTY_ENV_BIN } from './ptyscript.mjs';
+import { buildWindowsReapScript, readWindowsReap } from './winreap.mjs';
 
 // THE ONE PLACE an ssh remote command string is made. Every builder hands it
 // WORDS, never a pre-joined string.
@@ -90,7 +91,7 @@ function wireQuote(word) {
 // nothing, and may run what is left. `.length` counts at least as many.
 const WINDOWS_COMMAND_MAX = 8000;
 // The most bytes sent the other way, over stdin. A multi-megabyte argument can
-// leave a process on the target that nothing can kill and that blocks every reap.
+// leave a process on the target that `kill -9` does not end.
 const LONG_COMMAND_MAX = 1024 * 1024;
 // That shell's exit code when it could not read the whole command.
 const COMMAND_CUT_EXIT = 125;
@@ -371,6 +372,13 @@ const CONNECT_TIMEOUT_MS = 15_000;
 // Inside session.mjs's REAP_DEADLINE_MS (1500), itself inside cc's
 // DEFAULT_SHUTDOWN_GRACE_MS (2000).
 const REAP_TIMEOUT_MS = 1_200;
+// The same on a Windows host, where every process start costs and several reaps at once
+// slow each other down. Room for a login and for all of `winreap.mjs`'s own limits, so
+// that the script gives up first and says why. Nothing waits this long:
+// `Session.shutdown` has its own deadline.
+const WINDOWS_REAP_TIMEOUT_MS = 15_000;
+// What a reap's own delivery may add to the age of the command it looks for.
+const REAP_DELIVERY_MS = 10_000;
 
 // Seconds, for ssh's own ConnectTimeout. Half of criterion 10: nothing waits on
 // TCP past this, so an unreachable host answers ENOREMOTE in seconds rather
@@ -691,11 +699,11 @@ function destFor(config) {
  * `connect` is the one caller that must not collapse it at all, and it is the
  * only one that reads `signal`.
  *
- * `abort` kills it as the timeout does: its caller is going away. `input` is all
- * its stdin gets; without it there is none.
+ * `abort` kills it as the timeout does: its caller is going away. `timedOut` is true for
+ * the timeout alone. `input` is all its stdin gets; without it there is none.
  *
  * @returns {Promise<{code:number|null, signal:string|null, stdout:string,
- *   stderr:string, error:Error|null}>}
+ *   stderr:string, error:Error|null, timedOut?:boolean}>}
  */
 function runSsh(cli, args, { timeoutMs, env, abort, input }) {
   return new Promise((resolve) => {
@@ -710,7 +718,7 @@ function runSsh(cli, args, { timeoutMs, env, abort, input }) {
     let settled = false;
     // The bound settles the call itself: `close` may not fire until the remote
     // command ends, because a master holds a copy of this client's stderr.
-    const kill = () => {
+    const kill = (timedOut) => {
       if (child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } }
       done({
         code: 1,
@@ -718,16 +726,18 @@ function runSsh(cli, args, { timeoutMs, env, abort, input }) {
         stdout: Buffer.concat(out).toString('utf8'),
         stderr: Buffer.concat(err).toString('utf8'),
         error: null,
+        timedOut,
       });
     };
-    const timer = setTimeout(kill, timeoutMs);
+    const timer = setTimeout(() => kill(true), timeoutMs);
     timer.unref?.();
-    abort?.addEventListener('abort', kill, { once: true });
+    const onAbort = () => kill(false);
+    abort?.addEventListener('abort', onAbort, { once: true });
     const done = (v) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      abort?.removeEventListener('abort', kill);
+      abort?.removeEventListener('abort', onAbort);
       resolve(v);
     };
     if (input && child.stdin) {
@@ -1456,25 +1466,35 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
     // the same module (kinds/reapscript.mjs).
     async reap(config, handle) {
       const dest = destFor(config);
-      if (!dest || !handle?.token) return;
+      if (!dest || !handle?.token) return 0;
       let controlPath;
       try { controlPath = controlPathFor(config); }
       catch (e) { throw new Error(`reap could not address '${dest}': ${e instanceof Error ? e.message : e}`); }
 
       // The relay carries NO token in its own environment, so it cannot kill
       // itself — the token appears only inside the script it scans FOR.
-      const { command: remote, stdinHead } = commandDelivery(
-        remoteCommand([REAP_SHELL, '-c', reapScriptFor(handle)]), handle);
+      const windows = isWindows(handle.loginShell);
+      const words = windows
+        ? [SHELL_INTERPRETER, '-c', buildWindowsReapScript(handle, { ageMs: Date.now() - (handle.startedAt ?? 0) + REAP_DELIVERY_MS })]
+        : [REAP_SHELL, '-c', reapScriptFor(handle)];
+      const { command: remote, stdinHead } = commandDelivery(remoteCommand(words), handle);
       const auth = sshAuth(config, env);
+      const timeoutMs = windows ? WINDOWS_REAP_TIMEOUT_MS : REAP_TIMEOUT_MS;
       const res = await runSsh(
         argv0, [...sshBaseArgs(controlPath, { master: 'no', config }), ...auth.args, '--', dest, remote],
-        { timeoutMs: REAP_TIMEOUT_MS, env: auth.env, input: stdinHead });
+        { timeoutMs, env: auth.env, input: stdinHead });
 
       // A REAP THAT COULD NOT RUN MUST NOT READ AS A REAP THAT FOUND NOTHING.
       // From here the two are identical — no kills, exit 0 — and the difference
       // is a leaked far-side subtree versus a clean shutdown. So this throws,
       // and session.#reap REPORTS it without taking the connection down.
-      if (res.code === 0 && res.stdout.startsWith(`${REAP_TAG} ok `)) return;
+      // An answer counts even when the client had not closed by the limit: something else
+      // can hold it open.
+      const { ended = null, doubt = null } = (windows ? readWindowsReap(res.stdout) : { ended: reapedCount(res.stdout) }) ?? {};
+      if ((res.code === 0 || res.timedOut) && ended !== null) {
+        if (doubt === null) return ended;
+        throw new Error(`the reap on '${dest}' ended ${ended}, but ${doubt} — a remote process may have survived`);
+      }
 
       // THE ONE BENIGN FAILURE: the host is not there, so its processes went
       // with it. Recognised through the SAME classifier the exec path uses, so
@@ -1483,11 +1503,12 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
       const verdict = this.classifyFailure(config, {
         code: res.code ?? 1, stdout: res.stdout, stderr: res.stderr,
       });
-      if (verdict?.code === 'ENOREMOTE') return;
+      if (verdict?.code === 'ENOREMOTE') return 0;
 
       const why = res.stdout.startsWith(`${REAP_TAG} blind`)
         ? 'the target could not read any /proc/<pid>/environ (no `tr`, or no readable /proc)'
-        : first(res.error?.message || res.stdout || res.stderr) || `exit ${res.code}`;
+        : res.timedOut ? `no answer within ${timeoutMs} ms`
+          : first(res.error?.message || res.stdout || res.stderr) || `exit ${res.code}`;
       throw new Error(
         `reap could not be proved to have run on '${dest}': ${why}`
         + ' — a remote process may have survived');

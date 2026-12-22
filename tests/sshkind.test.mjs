@@ -29,6 +29,7 @@ import { readFileOp, writeFileOp } from '../src/launcher/fileops.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import { ptyTrampolineArgv } from '../src/launcher/kinds/ptyscript.mjs';
 import { reapScriptFor } from '../src/launcher/kinds/reapscript.mjs';
+import { buildWindowsReapScript } from '../src/launcher/kinds/winreap.mjs';
 
 const CONFIG = { host: 'box', user: 'me' };
 const DEST = 'me@box';
@@ -1435,6 +1436,91 @@ exec sleep 20
   const pid = await holder();
   assert.ok(pid > 1);
   assert.doesNotThrow(() => process.kill(pid, 0), 'the holder was still alive');
+});
+
+// An `ssh` that runs `script` for whatever it is asked.
+async function scriptedSsh(t, script) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-sshscript-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, 'ssh');
+  await fs.writeFile(bin, `#!/bin/sh\ncat >/dev/null &\n${script}\n`, { mode: 0o755 });
+  return createSshTransport({ cli: [bin] });
+}
+const reapOn = (tr, loginShell) => tr.reap(CONFIG, { pid: null, token: 'tok', remoteId: 'r1', loginShell })
+  .then(n => n, e => e.message);
+
+// PINS: a relay that ran out of time says that, and not whatever the far side happened to
+// have written to stderr; one whose answer did arrive is believed, though its client is
+// still there at the limit.
+test('reap: a timeout names itself, and an answer that arrived before it counts', async (t) => {
+  await withTmpdir(t);
+  const [silent, answered] = await Promise.all([
+    scriptedSsh(t, 'echo "/proc/7/environ: No such file or directory" >&2; exec sleep 20'),
+    scriptedSsh(t, 'echo "CCREAP ok 3 4"; exec sleep 20'),
+  ].map(async (tr) => reapOn(await tr, 'posix')));
+  assert.match(silent, /no answer within \d+ ms/);
+  assert.doesNotMatch(silent, /No such file/);
+  assert.equal(answered, 3);
+});
+
+// PINS: only a host known to be Windows gets the long limit. A slow answer is a failure
+// anywhere else, as shutdown leaves no time for it.
+test('reap: a Windows host gets longer to answer than any other', async (t) => {
+  await withTmpdir(t);
+  const tr = await scriptedSsh(t, 'sleep 1.7; echo "CCREAP ok 1 4"');
+  const [posix, unset, cmd, gitBash] = await Promise.all(['posix', undefined, 'cmd', 'git-bash'].map(s => reapOn(tr, s)));
+  assert.match(posix, /no answer within/);
+  assert.match(unset, /no answer within/);
+  assert.deepEqual([cmd, gitBash], [1, 1]);
+});
+
+// PINS what a Windows host is asked to do: its own script, whichever shell answers there,
+// built from the handle's own `anyProgram`, `sid` and age. A flag or a start time lost on
+// the way would leave native programs running, or put nothing or everything in doubt.
+test('reap: a Windows host is sent its own script, with what the handle says', async (t) => {
+  const dir = await withTmpdir(t);
+  const now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const sent = path.join(dir, 'sent');
+  const tr = await scriptedSsh(t, `for a; do last=$a; done; { printf '%s' "$last"; cat; } > '${sent}'; echo 'CCREAP ok 2 3'`);
+  const scriptFor = async (handle) => {
+    assert.equal(await tr.reap(CONFIG, handle), 2);
+    const text = await fs.readFile(sent, 'utf8');
+    const words = text.slice(text.indexOf(" '/bin/bash' '-c' ")).replace(/( #\w+|\n\}\n)$/, '');
+    const [shell, flag, script, ...more] = shellTokens(words);
+    assert.deepEqual([shell, flag, more], ['/bin/bash', '-c', []]);
+    return script;
+  };
+  const ageOf = (script) => Number(/^since=.*\*10-(\d+)\)\)/m.exec(script)[1]);
+  for (const loginShell of ['git-bash', 'cmd']) {
+    const base = { pid: null, token: 'tok', remoteId: 'r1', loginShell, startedAt: now };
+    const youngest = ageOf(await scriptFor(base));
+    assert.ok(youngest > 0, 'never younger than the command, as the reap takes time to arrive');
+    for (const over of [{}, { anyProgram: true }, { sid: '77' }]) {
+      const handle = { ...base, ...over, startedAt: now - 3_600_000 };
+      assert.equal(await scriptFor(handle), buildWindowsReapScript(handle, { ageMs: youngest + 3_600_000 }),
+        `${loginShell} ${JSON.stringify(over)}`);
+    }
+  }
+});
+
+// PINS that a Windows host's answer with a doubt in it is a failed reap, which says how
+// many it ended, what is in doubt, and that something may be left. `ok` is the control.
+test('reap: every doubt in a Windows host\'s answer fails it, by name', async (t) => {
+  await withTmpdir(t);
+  const answer = async (line) => reapOn(await scriptedSsh(t, `echo '${line}'`), 'git-bash');
+  assert.equal(await answer('CCREAP ok 2 5'), 2);
+  await Promise.all([
+    ['unread=41,42', [/could not be checked: 41, 42\b/]],
+    ['skipped=7', [/\b7 more processes were not checked/]],
+    ['native=none', [/native Windows programs could not be looked for/]],
+    ['left=3', [/\b3 native Windows programs could not be ended/]],
+    ['unread=41 skipped=7 left=3', [/checked: 41\b/, /\b7 more/, /\b3 native/]],
+  ].map(async ([why, says]) => {
+    const failed = await answer(`CCREAP partial 2 5 ${why}`);
+    assert.equal(typeof failed, 'string', `${why}: it must reject`);
+    for (const say of [/ended 2\b/, /may have survived/, ...says]) assert.match(failed, say, why);
+  }));
 });
 
 // ── U18: where the control directory is created, and where it is NOT ──

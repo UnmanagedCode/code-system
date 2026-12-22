@@ -64,7 +64,7 @@ async function fixture(t) {
   };
 }
 
-const transportOf = ({ detached = false, reap = async () => {}, plan = () => ({}) } = {}) => ({
+const transportOf = ({ detached = false, reap = async () => 0, plan = () => ({}) } = {}) => ({
   kind: 'fake',
   spawnPlan(_config, req) {
     return { file: req.argv[0], args: req.argv.slice(1), cwd: req.cwd, env: null, detached, ...plan(req) };
@@ -72,8 +72,9 @@ const transportOf = ({ detached = false, reap = async () => {}, plan = () => ({}
   reap,
 });
 
-// `onReap` is what the far side does when the relay reaches it.
-async function rig(t, { onReap = () => {}, onFrame = () => {}, detached = false, reapDeadlineMs, plan } = {}) {
+// `onReap` is what the far side does when the relay reaches it, and its answer how many
+// processes that ended.
+async function rig(t, { onReap = () => 0, onFrame = () => {}, detached = false, reapDeadlineMs, plan } = {}) {
   const fx = await fixture(t);
   const frames = [];
   const reaps = [];
@@ -84,7 +85,7 @@ async function rig(t, { onReap = () => {}, onFrame = () => {}, detached = false,
       plan,
       async reap(_config, handle) {
         reaps.push({ handle, afterExit: of('x').some(f => f.type === 'exit') });
-        onReap(fx);
+        return onReap(fx);
       },
     }),
     source: { async lookup() { return { ok: true, remote: { remoteId: 'alpha', config: {}, root: null } }; } },
@@ -151,15 +152,21 @@ const TRIGGERS = [
 for (const trigger of TRIGGERS) {
   // PINS: the reap goes out with the kill, without waiting for the child's
   // streams, and is what ends the wait. The bound is far past the polling
-  // ceiling, so only the reap can explain an answer.
+  // ceiling, so only the reap can explain an answer. And its handle says what the kind
+  // needs to look for the command: that it can be any program, and when it was started.
   test(`${trigger.name}: the reap is sent with the kill, and ends the wait`, async (t) => {
     const r = await rig(t, { onReap: fx => fx.killHolder(), reapDeadlineMs: 60_000 });
+    const asked = Date.now();
     await trigger.start(r);
+    const up = Date.now();
     const exit = await r.exitOf('x');
     assert.ok(exit, 'answered');
     assert.equal(exit.timedOut, trigger.timedOut);
     assert.equal(r.reaps.length, 1, 'exactly one reap');
     assert.equal(r.reaps[0].afterExit, false, 'sent before the answer');
+    assert.equal(r.reaps[0].handle.anyProgram, true, 'a caller\'s command can have started anything');
+    const { startedAt } = r.reaps[0].handle;
+    assert.ok(startedAt >= asked && startedAt <= up, 'with the time the command was started');
   });
 
   // PINS: a target that never lets go is still answered; output from before the
@@ -198,6 +205,79 @@ test('close: one reap and no frame, with the output still held', async (t) => {
   assert.equal(r.reaps.length, 1);
   assert.equal(r.of('x').length, before);
   assert.equal(r.of('x').some(f => ['exit', 'error'].includes(f.type)), false);
+});
+
+// ── one reap per command ───────────────────────────────────────────────
+
+// Two things that ask for the reap of one exec, in the order they come.
+const signalled = (r, signal = 'SIGTERM') => r.send({ type: 'signal', id: 'x', signal });
+const closed = (r) => r.send({ type: 'close', id: 'x' });
+const PAIRS = [
+  ['a timeout, then a close', { timeoutMs: 2_000 }, () => {}, closed],
+  ['a signal, then a close', {}, signalled, closed],
+  ['a signal, then shutdown', {}, signalled, (r) => r.session.shutdown()],
+  ['two signals', {}, signalled, (r) => signalled(r, 'SIGKILL')],
+];
+
+for (const [name, over, first, second] of PAIRS) {
+  // PINS: a reap that ended something is the only one its command gets; one that failed
+  // or ended nothing proves less, and whoever asks next gets another.
+  test(`${name}: a second reap only when the first failed or ended nothing`, async (t) => {
+    for (const [outcome, answer, reaps] of [
+      ['ended two', () => 2, 1], ['ended nothing', () => 0, 2], ['failed', () => { throw new Error('no answer'); }, 2],
+    ]) {
+      const r = await rig(t, { onReap: answer, reapDeadlineMs: 60_000 });
+      await r.held(over);
+      assert.ok(await r.ready());
+      await first(r);
+      assert.ok(await until(() => r.reaps.length === 1), 'the first one is sent');
+      await sleep(20);
+      await second(r);
+      await sleep(50);
+      assert.equal(r.reaps.length, reaps, outcome);
+    }
+  });
+}
+
+// PINS: whatever asks while a reap is under way sends nothing beside it, and is not
+// forgotten either: when that reap turns out to have failed or ended nothing, ONE more
+// goes out for all of them.
+test('whoever asks during a reap shares it, and shares one more if it proved nothing', async (t) => {
+  for (const [outcome, settle, reaps] of [
+    ['ended one', (p) => p.resolve(1), 1], ['ended nothing', (p) => p.resolve(0), 2], ['failed', (p) => p.reject(new Error('no answer')), 2],
+  ]) {
+    const calls = [];
+    const r = await rig(t, { onReap: () => { const p = Promise.withResolvers(); calls.push(p); return p.promise; }, reapDeadlineMs: 60_000 });
+    await r.held();
+    assert.ok(await r.ready());
+    for (const signal of ['SIGTERM', 'SIGTERM', 'SIGKILL']) await signalled(r, signal);
+    await closed(r);
+    await sleep(20);
+    assert.equal(calls.length, 1, 'one under way');
+    settle(calls[0]);
+    await sleep(50);
+    assert.equal(calls.length, reaps, outcome);
+    calls[1]?.resolve(0);
+    await sleep(50);
+    assert.equal(calls.length, reaps, 'and none after it, with nobody asking');
+  }
+});
+
+// PINS: shutdown waits for a reap already under way, so the launcher does not leave
+// before it is done.
+test('shutdown waits for the reap that is under way', async (t) => {
+  const p = Promise.withResolvers();
+  const r = await rig(t, { onReap: () => p.promise, reapDeadlineMs: 60_000 });
+  await r.held();
+  assert.ok(await r.ready());
+  await signalled(r);
+  let left = false;
+  const leaving = r.session.shutdown().then(() => { left = true; });
+  await sleep(50);
+  assert.equal(left, false);
+  p.resolve(1);
+  await leaving;
+  assert.equal(r.reaps.length, 1);
 });
 
 // PINS: a signal the command survives arms no bound and leaves the exec open.

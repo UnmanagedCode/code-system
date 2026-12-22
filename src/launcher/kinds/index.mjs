@@ -86,7 +86,8 @@ import { CHANNEL_CAP } from '../channel.mjs';
  *   `ctx.remoteId` is the remote being probed. A kind whose config does not
  *   name its target (`agent`: the target is whichever machine dialled in for
  *   that remote) reads it; `docker` and `ssh` ignore it.
- * @property {(config:object, handle:ExecHandle) => Promise<void>} reap
+ * @property {(config:object, handle:ExecHandle) => Promise<number>} reap
+ *   Resolves to how many processes it ended; 0 when there was nothing to end.
  *   MAY THROW. A kind that cannot prove its relay reached the far side must say
  *   so rather than return quietly — "nothing was killed" and "the kill could not
  *   run" are indistinguishable from the core, and only one of them is a leak.
@@ -199,9 +200,14 @@ import { CHANNEL_CAP } from '../channel.mjs';
 
 /** @typedef {{connected:boolean, detail:string, fingerprint:string|null}} Reachability */
 /**
- * @typedef {{pid:number|null, token:string, remoteId:string|null, sid?:string|null, loginShell?:LoginShell}} ExecHandle
+ * @typedef {{pid:number|null, token:string, remoteId:string|null, sid?:string|null, loginShell?:LoginShell,
+ *            startedAt?:number, anyProgram?:boolean}} ExecHandle
  * `sid` is set only for a terminal whose trampoline reported its session: the
  * reap is then scoped to it (`reapScriptFor`, kinds/reapscript.mjs).
+ * `startedAt` is `Date.now()` from just before the command was sent. A reap that could not
+ * read a process tells by it whether that one can be the command's; without it, any can.
+ * `anyProgram` is set for a command that is a caller's own, which can start any program. A
+ * script of ours starts only the tools it names.
  */
 
 const FACTORIES = {

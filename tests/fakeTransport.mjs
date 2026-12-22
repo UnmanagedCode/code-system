@@ -118,6 +118,7 @@ export function createTransport(opts = {}) {
       if (reapLog) {
         appendFileSync(reapLog, `${JSON.stringify({
           pid: handle.pid, token: handle.token, remoteId: handle.remoteId, sid: handle.sid ?? null,
+          startedAt: handle.startedAt,
         })}\n`);
       }
     },
