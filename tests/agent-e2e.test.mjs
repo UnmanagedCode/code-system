@@ -12,8 +12,9 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { assertCutWritesLeaveTarget } from './cutRows.mjs';
-import { cutTransport } from './cutTransport.mjs';
+import { cutOutputTransport, cutTransport } from './cutTransport.mjs';
 import { Launcher, safeKill, writeRecord } from './helpers.mjs';
+import { assertUnfinishedReadsRefused } from './readRows.mjs';
 import {
   BRIDGE, NEEDS_PYTHON, agentEnv, agentRecord, agentStore, agentWorld, alive, connected, newSecret,
   startAgent, startBroker, status, waitFor,
@@ -334,6 +335,20 @@ test('a write whose payload is cut leaves the target alone', { skip }, async (t)
   const tr = createAgentTransport();
   const runner = (transport) => makeRunner(transport, { secret: w.secret }, w.remoteId);
   await assertCutWritesLeaveTarget(runner(tr), (n) => runner(cutTransport(tr, n)));
+});
+
+// PINS that through the bridge a failed or shortened read is refused, and a
+// whole one is exact.
+test('a read that fails or is cut short is refused', { skip }, async (t) => {
+  const w = await agentWorld(t);
+  const prior = process.env.CODE_SYSTEM_STORE;
+  process.env.CODE_SYSTEM_STORE = w.store;
+  t.after(() => { if (prior === undefined) delete process.env.CODE_SYSTEM_STORE; else process.env.CODE_SYSTEM_STORE = prior; });
+  const { createAgentTransport } = await import('../src/launcher/kinds/agent.mjs');
+  const { makeRunner } = await import('../src/launcher/run.mjs');
+  const tr = createAgentTransport();
+  const runner = (transport) => makeRunner(transport, { secret: w.secret }, w.remoteId);
+  await assertUnfinishedReadsRefused(runner(tr), (n) => runner(cutOutputTransport(tr, n)));
 });
 
 // A2 (+ round 3). PINS: the secret is nowhere a command the agent runs can

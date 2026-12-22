@@ -26,8 +26,9 @@ import { PROBE_SCRIPT, parseProbeOutput } from '../src/baseline.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import { SCHEMA } from '../src/store.mjs';
 import { assertCutWritesLeaveTarget } from './cutRows.mjs';
-import { cutTransport } from './cutTransport.mjs';
+import { cutOutputTransport, cutTransport } from './cutTransport.mjs';
 import { Launcher, tempStore, writeRecord } from './helpers.mjs';
+import { assertUnfinishedReadsRefused } from './readRows.mjs';
 import { PTY_INPUT_WINDOW_BYTES } from '../src/launcher/protocol.mjs';
 import { PTY_LIVE_ROWS, creditedOf, framesOf, openTerminal, until } from './ptyLiveRows.mjs';
 import {
@@ -837,6 +838,16 @@ live('a write whose payload is cut leaves the target alone', async (t, g) => {
   await tr.connect(target.config);
   const runner = (transport) => makeRunner(transport, target.config, 'alpha');
   await assertCutWritesLeaveTarget(runner(tr), (n) => runner(cutTransport(tr, n)));
+});
+
+// PINS that over the real ssh client, riding its master, a failed or shortened
+// read is refused, and a whole one is exact.
+live('a read that fails or is cut short is refused', async (t, g) => {
+  const target = await withSshTarget(t, g);
+  const tr = target.transport();
+  await tr.connect(target.config);
+  const runner = (transport) => makeRunner(transport, target.config, 'alpha');
+  await assertUnfinishedReadsRefused(runner(tr), (n) => runner(cutOutputTransport(tr, n)));
 });
 
 live('the fixture image PASSES the tooling baseline, so the suite above is not vacuous', async (t, g) => {

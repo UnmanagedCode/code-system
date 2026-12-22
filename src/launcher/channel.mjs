@@ -811,8 +811,9 @@ export class ChannelPool {
     // AN OP THAT ENDED BY SIGNAL MAY HAVE LEFT A WRITER BEHIND. The reap kills
     // from one snapshot of `/proc`, so a child of the op can outlive its shell
     // and write into the NEXT op's output. A status below `SIGNAL_EXIT_BASE`
-    // means the op's shell ended by itself, after waiting for everything it
-    // forked.
+    // means the op's shell ended by itself, after waiting for its foreground
+    // commands (docs/architecture.md → "The held-open channel" has what each
+    // script guarantees past that).
     if (op.code >= SIGNAL_EXIT_BASE || (op.code !== 0 && op.stdinData)) {
       this.#kill(ch, op.code >= SIGNAL_EXIT_BASE
         ? `an op ended by signal (exit ${op.code}) and may have left a writer behind`

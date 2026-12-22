@@ -640,7 +640,7 @@ per-op spawn, so a stopped container still answers `ENOREMOTE` as above.
 Measured against Docker Engine 29.7.2. **Note the channel**: a daemon-level
 refusal is on **stderr** with exit 1, but a command that never started is on
 **stdout** with exit 127 or 128 — so a stderr-only classifier is blind to it, and
-`fileops`' header parse sees the text as file content.
+`fileops` finds that text where its header should be.
 
 `reachability` for a running container in `sudo` mode appends ` — via \`sudo -n docker\` (root-equivalent on this host)` to its detail (the card and the `list_remotes` json view; the text view never shows `detail`). When neither `docker` nor `sudo -n docker` can reach the socket, `reachability` answers `connected:false` with the resolver's detail and runs no `inspect`.
 
@@ -976,8 +976,47 @@ script's own, and the reads parse the first line.
 2. `stat -L -c '%f %s'` for the **whole file's** raw mode and size
 3. compute the requested extent; above `MAX_FILE_BYTES` refuse `EFBIG`
    **before transferring a byte**
-4. `CCSTAT <mode-hex> <size>` then
-   `tail -c +<off+1> | head -c <want> | base64 | tr -d '\n'`
+4. `CCSTAT <mode-hex> <size> <want>`, then, when `want` is above 0,
+   `{ printf <mark>; tail -c +<off+1> && printf <mark>; } | head -c <want + 2 × mark length> | base64`,
+   where `<mark>` is `CCDONE-<nonce>`
+
+**A read succeeds only when the payload passes the check below**, whatever
+the exit status says (some ssh servers report 0 for a script killed by SIGKILL).
+The mark sits in the byte stream ahead of `base64`, before the file's bytes and
+again behind them. The nonce is per call, so file content cannot forge it. The
+decoded payload must start with the mark; the **body** is what follows.
+
+| Body | Meaning | Answer |
+|---|---|---|
+| holds the mark, at its very end, with at most `want` bytes before it | `tail` reached the end of the file without an error | the bytes before the mark |
+| holds no mark, and is exactly `want` + mark length long | only the count is proven (`head` filling its limit gives this) | the first `want` bytes |
+| anything else, or no opening mark | `tail` failed, something was killed or cut, or something else wrote to stdout | **refused** |
+
+A non-zero exit status refuses the read even when the payload passes. A read is
+also refused when the file becomes unreadable within the mark's length past the
+requested range.
+
+**What this does not prove** is that nothing else wrote into the payload.
+**Without a closing mark only the count is proven:**
+
+| Accepted although wrong | Needs |
+|---|---|
+| foreign bytes inside a short answer | a write by another process partway through a payload, leaving both marks intact and at most `want` bytes between them |
+| a body with no closing mark whose content is not the file's | whatever leaves exactly `want` + mark length bytes. One foreign write can be enough: a single character inside the text of a complete payload regroups everything behind it, closing mark included, and the count can still match |
+
+Foreign output that the base64 decoder drops (characters outside both the
+standard and the URL-safe alphabet, `-` and `_` being data, or anything behind
+its padding) changes no byte of the answer.
+
+| Short read that succeeds | Answer |
+|---|---|
+| empty file; `length: 0`; offset past the end | empty |
+| `length` beyond the end | what the file holds |
+| file grows during the read, no `length` | the first `size` bytes, `size` being the earlier `stat` |
+| file shrinks during the read | the bytes still there; `size` is the earlier `stat` |
+| `/proc` file (`stat` size 0) with a `length` | its content, `size` 0 |
+| `/proc` file without a `length` | empty, `size` 0, as cc's reference provider answers |
+| device such as `/dev/zero` with a `length` | exactly `length` bytes |
 
 `isBinary` is a NUL within `BINARY_SNIFF_BYTES` of **the returned range**, not
 of the file. The payload is then chunked at `CHUNK_BYTES` into `data` frames —
@@ -1039,7 +1078,21 @@ Two sources, and they are read differently:
 | **Our own script's refusals** | a **per-call nonce tag**, `CCERR-<nonce> <CODE>`, on stderr |
 | Anything else the far side's tools printed | `classifyStderr`, matching the POSIX `strerror` tail |
 
-**An incomplete payload is `ETRANSPORT`** (tagged), when the cut left nothing
+**A read that printed its header and then did not finish** is classified by
+what is on stderr:
+
+| stderr | Code |
+|---|---|
+| `classifyStderr`'s first match is `EACCES`: "Permission denied" without "No such file or directory" | `EACCES` |
+| any other text (I/O error, device busy, a shell's "Killed", both messages above) | `EUNKNOWN`, with the text in the message |
+| empty (killed, or the output was cut) | `ETRANSPORT` |
+
+It is never `ENOENT`: the script has already seen the file, cc reads `ENOENT` as
+"no such file" and may create it, and login-shell noise often contains "No such
+file or directory". A tagged refusal of the script's own keeps its code even
+under exit status 0.
+
+**An incomplete write payload is `ETRANSPORT`** (tagged), when the cut left nothing
 for the decoder to object to. A cut inside a 4-character group is usually
 `base64`'s own error first, which classifies as `EUNKNOWN`. When the connection
 itself is gone the script's answer cannot arrive, and the transport's own
