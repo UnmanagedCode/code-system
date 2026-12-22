@@ -192,7 +192,8 @@ sshd needs no setting. Its default shell (registry
   Connect the card.** The shell is checked when a new connection is made. Until
   then a command may fail, having run nothing. After a change to `cmd.exe` the
   message says to reconnect. After a change to PowerShell it is PowerShell's own
-  error text, and only the reconnected card names PowerShell.
+  error text; once reconnected, the card and every refused operation name
+  PowerShell.
 - **Going through `cmd.exe` costs next to nothing.** `/bin/true` over an open
   connection took as long as with Git Bash as the default shell: a median difference
   under 1 ms in 51 alternating runs, where single runs differ by about 20 ms. A
