@@ -6,9 +6,9 @@
 // `find` failing for any reason is a fallback, never a partial answer.
 
 import { isPlainPath, makeMark, splitAtMark } from './fallback.mjs';
-import { MOUNTS_FUNCTION, READ_DIRS_ROOT } from './rootlisting.mjs';
+import { MOUNTS_FUNCTION, READ_DIRS_ROOT, READ_DIR_ROOT } from './rootlisting.mjs';
 
-// Where cc's `readDirs` argv keeps its script; behind it `$0`, the format, the entry
+// Where both commands keep their script. In cc's `readDirs`, behind it `$0`, the format, the entry
 // fence and the requests (admission.mjs, `readDirs`).
 const SCRIPT_AT = 4;
 const FENCE_AT = 7;
@@ -68,13 +68,35 @@ export function shortReadDirs(argv, { drives }) {
   const mark = makeMark();
   const fence = Number(argv[FENCE_AT]);
   return {
-    argv: argv.map((a, i) => (i === SCRIPT_AT ? `${shortReadDirsScript(drives)}\nprintf '${mark}'\n${a}` : a)),
+    argv: inFront(argv, shortReadDirsScript(drives), mark),
     parse(stdout) {
       const { fellBack, out } = splitAtMark(stdout, mark);
       return { fellBack, out: fellBack ? out : translate(out, requests, fence) };
     },
   };
 }
+
+// One `find` over `/` and the mounts it lacks: `/` itself is not printed, and a mount
+// stays a single entry. Its last word is cc's format.
+const SHORT_ROOT_READ_DIR = `${MOUNTS_FUNCTION}
+for f do :; done
+if mounts 2>/dev/null; then
+  set -f; find ${READ_DIR_ROOT} $add -maxdepth 1 ! -path ${READ_DIR_ROOT} -printf "$f" -prune 2>/dev/null && exit 0; set +f
+fi`;
+
+/**
+ * The short form of cc's `readDir` of `/` on a host that may be Windows, in front of
+ * today's script. It prints cc's own format, so there is nothing to translate.
+ *
+ * @param {string[]} argv  today's command (`completeRootListing`)
+ * @returns {{argv:string[], parse:(stdout:Buffer) => {fellBack:boolean, out:Buffer}}}
+ */
+export function shortRootReadDir(argv) {
+  const mark = makeMark();
+  return { argv: inFront(argv, SHORT_ROOT_READ_DIR, mark), parse: (stdout) => splitAtMark(stdout, mark) };
+}
+
+const inFront = (argv, form, mark) => argv.map((a, i) => (i === SCRIPT_AT ? `${form}\nprintf '${mark}'\n${a}` : a));
 
 const nameOf = (path) => (path === '/' ? '/' : path.slice(path.lastIndexOf('/') + 1));
 

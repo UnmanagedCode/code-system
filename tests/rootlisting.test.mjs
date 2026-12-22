@@ -14,7 +14,7 @@ import { promises as fs, readdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { REGISTERED_KINDS, createTransport } from '../src/launcher/kinds/index.mjs';
-import { shortReadDirs } from '../src/launcher/listingforms.mjs';
+import { shortReadDirs, shortRootReadDir } from '../src/launcher/listingforms.mjs';
 import { FIND_FUNCTION, completeRootListing } from '../src/launcher/rootlisting.mjs';
 import { Session } from '../src/launcher/session.mjs';
 import { readDirsArgv } from './ccReadDirs.mjs';
@@ -59,7 +59,7 @@ const FORMS = {
   today: (op, argv) => ({ argv: completeRootListing(op, argv), parse: (out) => ({ fellBack: false, out }) }),
   short: (op, argv) => SHORT[op](completeRootListing(op, argv)),
 };
-const SHORT = { readDirs: (argv) => shortReadDirs(argv, { drives: true }) };
+const SHORT = { readDirs: (argv) => shortReadDirs(argv, { drives: true }), readDir: shortRootReadDir };
 const LISTINGS = Object.keys(FORMS).flatMap(form => SHELLS.map(shell => ({ form, shell, what: `${form}, ${shell}` })));
 
 // `run(shell, op, argv, form)` sends `argv` completed, as `form`, against the stand-ins.
@@ -114,14 +114,13 @@ const MOUNTS = ['/tmp', '/', '/etc', '/usr', '/etc', '/usr/lib', ESCAPED, RELATI
 
 for (const { form, shell, what } of LISTINGS) {
   const short = form === 'short';
-  const readDir = short && !SHORT.readDir ? 'today' : form;
 
   // PINS what is added and what is not, in both commands' own formats: a name
   // `/proc/mounts` escapes and a word that is no absolute path are skipped although
   // they exist, and a mount that cannot be stat'd is left out without failing the listing.
   test(`missing mounts are added once, and nothing else is (${what})`, async (t) => {
     const run = await standIn(t, { mounts: MOUNTS });
-    const one = run(shell, 'readDir', readDirArgv('/./.'), readDir);
+    const one = run(shell, 'readDir', readDirArgv('/./.'), form);
     assert.deepEqual([one.code, one.stderr, one.fellBack], [0, '', false]);
     assert.deepEqual(listed(one.stdout), names());
     const plain = spawnSync('env', readDirArgv('/etc').slice(1).map(a => (a === '-mindepth' ? '-maxdepth' : a === '1' ? '0' : a)), { encoding: 'utf8' });
@@ -144,17 +143,17 @@ for (const { form, shell, what } of LISTINGS) {
   // PINS that no failure passes for a listing without drives.
   test(`a failing find and an unreadable mounts file each fail the listing (${what})`, async (t) => {
     const failing = await standIn(t, { mounts: MOUNTS, find: '  echo "find: boom" >&2; exit 3' });
-    const one = failing(shell, 'readDir', readDirArgv('/./.'), readDir);
-    assert.deepEqual([one.code, one.stdout, one.stderr, one.fellBack], [3, '', 'find: boom\n', readDir === 'short']);
+    const one = failing(shell, 'readDir', readDirArgv('/./.'), form);
+    assert.deepEqual([one.code, one.stdout, one.stderr, one.fellBack], [3, '', 'find: boom\n', short]);
     const listing = failing(shell, 'readDirs', readDirsArgv('L/.'), form);
     const many = readDirsAnswer(listing.stdout);
     assert.deepEqual([many.code, many.stderr, listing.fellBack], [3, 'find: boom', short]);
 
     const blind = await standIn(t, { mounts: null });
-    const none = blind(shell, 'readDir', readDirArgv('/./.'), readDir);
+    const none = blind(shell, 'readDir', readDirArgv('/./.'), form);
     assert.notEqual(none.code, 0);
     assert.notEqual(none.stderr, '');
-    assert.equal(none.fellBack, readDir === 'short');
+    assert.equal(none.fellBack, short);
     const unread = blind(shell, 'readDirs', readDirsArgv('L/.'), form);
     const all = readDirsAnswer(unread.stdout);
     assert.notEqual(all.code, 0);
@@ -168,6 +167,8 @@ for (const { form, shell, what } of LISTINGS) {
 for (const shell of SHELLS) {
   test(`both forms list / with its drives alike (${shell})`, async (t) => {
     const run = await standIn(t, { mounts: MOUNTS });
+    assert.deepEqual(run(shell, 'readDir', readDirArgv('/./.'), 'short').stdout.replace(/\t[\d.]+\t\ttmp\n/, ''),
+      run(shell, 'readDir', readDirArgv('/./.'), 'today').stdout.replace(/\t[\d.]+\t\ttmp\n/, ''));
     const argv = readDirsArgv('S/.', 'L/usr', 'L/.', 'S/nope', 'S/');
     // Without mtimes: other tests write in `/tmp` between the two runs.
     const [a, b] = ['short', 'today'].map((form) => {

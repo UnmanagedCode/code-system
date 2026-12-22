@@ -9,7 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { shortReadDirs } from '../src/launcher/listingforms.mjs';
+import { shortReadDirs, shortRootReadDir } from '../src/launcher/listingforms.mjs';
 import { completeRootListing } from '../src/launcher/rootlisting.mjs';
 import { readDirsArgv } from './ccReadDirs.mjs';
 
@@ -137,6 +137,17 @@ for (const shell of SHELLS) {
     assert.equal(same(shell, completeRootListing('readDirs', argv), { env, drives: true }), true);
   });
 
+  // PINS the same for the listing of `/` alone, which has a `find` and a glob of its own.
+  test(`a failing find of / with its drives falls back (${shell})`, async (t) => {
+    const { env } = await findShim(await scratch(t), 'case "$*" in *-prune*) echo "find: boom" >&2; exit 1 ;; esac');
+    const argv = completeRootListing('readDir', ['env', 'LC_ALL=C', 'find', '/./.', '-mindepth', '1', '-maxdepth', '1', '-printf', '%y\\t%f\\n']);
+    const today = run(shell, argv, env);
+    const form = shortRootReadDir(argv);
+    const ran = run(shell, form.argv, env);
+    assert.deepEqual([ran.code, ran.stderr], [0, '']);
+    assert.deepEqual(form.parse(ran.stdout), { fellBack: true, out: today.stdout });
+  });
+
   // PINS the point of it: one `find` for any number of folders that exist.
   test(`find is started once (${shell})`, async (t) => {
     const { env, starts } = await findShim(await scratch(t));
@@ -144,6 +155,8 @@ for (const shell of SHELLS) {
       const { code } = run(shell, shortReadDirs(readDirsArgv(...requests), { drives: false }).argv, env);
       assert.deepEqual([code, await starts()], [0, 1]);
     }
+    const root = completeRootListing('readDir', ['env', 'LC_ALL=C', 'find', '/./.', '-mindepth', '1', '-maxdepth', '1', '-printf', '%f\\n']);
+    assert.deepEqual([run(shell, shortRootReadDir(root).argv, env).code, await starts()], [0, 1]);
   });
 }
 

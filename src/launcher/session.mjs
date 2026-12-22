@@ -18,7 +18,7 @@ import { feedStdin, makeRunner, stdinFor } from './run.mjs';
 import { Terminals } from './terminal.mjs';
 import { withinRoot } from './remotes.mjs';
 import { completeRootListing } from './rootlisting.mjs';
-import { shortReadDirs } from './listingforms.mjs';
+import { shortReadDirs, shortRootReadDir } from './listingforms.mjs';
 
 // THE ONE CWD A FENCE MUST NOT REFUSE, and it is cc's placeholder, not a
 // location: every derived operation (`stat`, `readDir`, `realpath`, `mkdir`,
@@ -479,7 +479,8 @@ export class Session {
     //
     // A listing may go as its short form; `req` keeps today's command, for the
     // op's own exec.
-    const short = verdict.op === 'readDirs' ? shortReadDirs(req.argv, { drives: req.drives }) : null;
+    const short = verdict.op === 'readDirs' ? shortReadDirs(req.argv, { drives: req.drives })
+      : verdict.op === 'readDir' && req.drives ? shortRootReadDir(req.argv) : null;
     const script = (short?.argv ?? req.argv).map(shellQuote).join(' ');
     const run = this.#channels.tryRun({
       config: state.config,
