@@ -11,37 +11,46 @@ import { ProtocolError } from './protocol.mjs';
 
 // How cc spells `/` as the directory to list: `readDir`'s operand, and a list
 // request of `readDirs`.
-const READ_DIR_ROOT = '/./.';
-const READ_DIRS_ROOT = 'L/.';
+export const READ_DIR_ROOT = '/./.';
+export const READ_DIRS_ROOT = 'L/.';
+
+// Sets `add` to the mounts a listing of `/` lacks, a blank before each, and fails when
+// `/proc/mounts` cannot be read. A caller expands `$add` unquoted under `set -f`: a
+// word from `read` holds no blank.
+//
+//  - A mount that cannot be stat'd (a drive that is not ready) is left out.
+//  - Skipped: `/` itself, a mount below another folder, and a name `/proc/mounts`
+//    escapes. A name the listing already holds is not added again.
+export const MOUNTS_FUNCTION = `mounts() {
+  set -- /* /.[!.]*
+  s=" $* " add=
+  while read -r _ m _; do
+    case $m in ''|/|[!/]*|/*/*|*\\\\*) continue ;; esac
+    case $s in *" $m "*) continue ;; esac
+    if [ -e "$m" ]; then add="$add $m" s="$s$m "; fi
+  done < /proc/mounts
+}`;
 
 // A shell function in front of the real `find`, for `find /./. … -printf FORMAT`.
 //
 // EVERY CALL MUST STAND IN A SUBSHELL, `$(…)` or a side of a pipe, as every `find`
-// in cc's `readDirs` script does: for any other folder the function EXECS, so that
-// listing costs no process more than without it. A call in the shell itself would
-// end the script there.
+// in cc's `readDirs` script does, or be the script's last command: for any other
+// folder the function EXECS, so that listing costs no process more than without it,
+// and for `/` it leaves `set -f` on.
 //
 //  - A failing `find`, or an unreadable `/proc/mounts`, fails the listing. It must
 //    never pass for a `/` without drives.
-//  - A mount that cannot be stat'd (a drive that is not ready) is left out, in the
-//    count (`-printf .`) as in the listing: cc holds the count against its limit.
-//  - Skipped: `/` itself, a mount below another folder, and a name `/proc/mounts`
-//    escapes. A name the listing already holds is not added again.
-export const FIND_FUNCTION = `find() {
+//  - The count (`-printf .`) holds what the listing does: cc holds it against its limit.
+export const FIND_FUNCTION = `${MOUNTS_FUNCTION}
+find() {
   [ "$1" = ${READ_DIR_ROOT} ] || exec find "$@"
   command find "$@" || return
   for f do :; done
-  set -- /* /.[!.]*
-  s=" $* "
-  set --
-  while read -r _ m _; do
-    case $m in ''|/|[!/]*|/*/*|*\\\\*) continue ;; esac
-    case $s in *" $m "*) continue ;; esac
-    if [ -e "$m" ]; then set -- "$@" "$m"; s="$s$m "; fi
-  done < /proc/mounts || return
-  [ $# = 0 ] && return 0
-  if [ "$f" = . ]; then printf '%.0s.' "$@"
-  else command find "$@" -maxdepth 0 -printf "$f" 2>/dev/null; fi
+  mounts || return
+  [ "$add" ] || return 0
+  set -f
+  if [ "$f" = . ]; then printf '%.0s.' $add
+  else command find $add -maxdepth 0 -printf "$f" 2>/dev/null; fi
   return 0
 }`;
 

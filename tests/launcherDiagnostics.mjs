@@ -52,11 +52,11 @@ const CENSUS_RE = new RegExp(`${CHANNEL_CENSUS_PREFIX} (\\d+) of (\\d+) admitted
  *   a channel pool, i.e. `channelEnabled(env)`. The channel-off arm builds none
  *   (src/launcher/main.mjs), so its silence is correct and must stay silent.
  * @returns {{drift:string[], sessions:number, carried:number, admitted:number,
- *   channels:number, released:number, expired:number, problems:string[], other:string[]}}
+ *   channels:number, released:number, expired:number, fellBack:number, problems:string[], other:string[]}}
  */
 export function readLauncherDiagnostics(text, { expectCensus = false } = {}) {
   const out = {
-    drift: [], sessions: 0, carried: 0, admitted: 0, channels: 0, released: 0, expired: 0, problems: [], other: [],
+    drift: [], sessions: 0, carried: 0, admitted: 0, channels: 0, released: 0, expired: 0, fellBack: 0, problems: [], other: [],
   };
   const lines = String(text ?? '').split('\n').map(l => l.trim()).filter(Boolean);
 
@@ -78,10 +78,10 @@ export function readLauncherDiagnostics(text, { expectCensus = false } = {}) {
     }
     if (m[4] !== 'final') continue;
     const tail = Object.fromEntries(m[5].trim().split(' ').map(kv => kv.split('=')));
-    // A summed field that went missing would read as zero — a run that released
-    // and expired nothing — and one that is not a count (`inf`) would poison the
+    // A summed field that went missing would read as zero — a run that released,
+    // expired and fell back on nothing — and one that is not a count (`inf`) would poison the
     // totals with NaN, so either is a problem and the line is not summed.
-    const missing = ['released', 'expired'].filter(k => !/^\d+$/.test(tail[k] ?? ''));
+    const missing = ['released', 'expired', 'fell_back'].filter(k => !/^\d+$/.test(tail[k] ?? ''));
     if (missing.length > 0) {
       out.problems.push(`a census line lacks a count for ${missing.join(', ')} — the line format moved: ${line}`);
       continue;
@@ -92,6 +92,7 @@ export function readLauncherDiagnostics(text, { expectCensus = false } = {}) {
     out.channels += Number(m[3]);
     out.released += Number(tail.released);
     out.expired += Number(tail.expired);
+    out.fellBack += Number(tail.fell_back);
   }
 
   if (expectCensus && out.sessions === 0) {

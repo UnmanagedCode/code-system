@@ -224,7 +224,8 @@ test('with no channel to be had, a file operation on a cmd.exe host still works'
 // on PATH, which only the reap can end.
 for (const [what, tool, frame] of [
   ['an exec', 'find', { type: 'exec', cwd: '/', stdin: 'ignore', argv: ['env', 'LC_ALL=C', 'find', '/etc', '-maxdepth', '0', '-printf', '%y\\t%m\\t%s\\t%T@\\t%l\\n'] }],
-  ['a file operation', 'base64', { type: 'readFile', path: '/etc/passwd' }],
+  ['a whole-file read', 'tar', { type: 'readFile', path: '/etc/passwd' }],
+  ['a ranged read', 'base64', { type: 'readFile', path: '/etc/passwd', length: 100 }],
 ]) {
   test(`${what} cancelled on a cmd.exe host's held shell is reaped there`, async (t) => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-cmdreap-'));

@@ -191,3 +191,13 @@ export function admits(f, { all = false } = {}) {
   }
   return { ok: false, reason: 'no-row', drift: derivationShaped(argv) };
 }
+
+/**
+ * The command behind the `env LC_ALL=C` of an admitted derivation, for a runner that
+ * sets the variable itself, or null for the liveness probe, which has no such prefix
+ * and is a builtin of the shell.
+ *
+ * @param {string[]} argv
+ * @returns {string[]|null}
+ */
+export const derivedCommand = (argv) => (derivationShaped(argv) ? argv.slice(DERIVATION_PREFIX.length) : null);
