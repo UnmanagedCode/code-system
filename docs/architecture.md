@@ -93,6 +93,15 @@ It is in the `ExecRequest`, in `channelPlan`'s and `ptyPlan`'s request and in
 Wire form: `docs/protocol.md` →
 "`ssh` — what goes on the wire".
 
+Two more `SpawnPlan` fields say what the child's end proves:
+
+| Field | Meaning | Effect |
+|---|---|---|
+| `client` | the child is a transport's client, not the command (`docker`, `ssh`, `agent`) | killed by a signal the launcher did not send: a lost connection |
+| `marked` | the far side prints the completion marks with `ExecRequest.nonce` | the marks give the answer, not the child's exit status |
+
+See "How a spawned command's end is known" below.
+
 `mayBeWindows` (ssh only) has the baseline probe record `loginShell`, and has the
 session complete cc's listing of `/` unless that is `posix`
 (`src/launcher/rootlisting.mjs`).
@@ -127,7 +136,7 @@ frame. `docker`, `ssh` and `agent` implement it (for `agent` the saved cost is a
 bridge's node startup); `host` does not, and every call site treats its absence
 as "no channel offered". See "The held-open channel" below.
 
-`classifyFailure(config, {code, stdout, stderr, stderrTail, terminal})` is **optional** and reads the
+`classifyFailure(config, {code, stdout, stderr, stderrTail, terminal, started})` is **optional** and reads the
 *transport's* own error vocabulary — a docker daemon response — turning a
 non-zero exit into a named protocol failure instead of an `exit` frame. Only the
 kind can own it: for a stopped container the store record exists, so
@@ -1265,7 +1274,7 @@ channel, which reads the end of its input when the drive answers, and ends. An o
 one line it is sent is always read.
 
 **A channel whose op ended by signal is retired too**: an exit status of
-`SIGNAL_EXIT_BASE` or more (`src/launcher/run.mjs`), for every op. The reap
+`SIGNAL_EXIT_BASE` or more (`src/launcher/completion.mjs`), for every op. The reap
 kills from one snapshot of `/proc`, so it can kill the op's shell while a child
 it has not reached, or one forked afterwards, goes on to write into the next op's
 output. The rule reads how the op ended, not whether a reap was sent, so a kill
@@ -1641,6 +1650,32 @@ ended by signal ("The held-open channel"). A channel-wide token would instead
 let a late reap kill the op now running on that channel. Pinned by
 `tests/docker-live.test.mjs` → *"an op on a shared channel is reaped by its own
 token, and no other op is touched"*.
+
+**How a spawned command's end is known** (`src/launcher/completion.mjs`). A client's
+exit status can be the command's or the client's own. `verdict` decides, for an `exec`
+frame (`session.mjs`) and for a file operation (`run.mjs`) alike:
+
+| What arrived | Answer | Reaped |
+|---|---|---|
+| unmarked, the child ended by itself | `classifyFailure`, else its code | no |
+| unmarked `client`, killed by a signal the launcher did not send | lost | once |
+| marked, an end mark on **both** streams | `classifyFailure` with `started: true`, else the mark's code | no |
+| marked, started, not both ends | lost | once |
+| marked, no start mark, a wording `classifyFailure` knows (`started: false`) | its code | no |
+| marked, no start mark, but stdout arrived; the client ended 0, 255 or by a signal | lost | once |
+| marked, no start mark, no stdout; the client ended 0, 255 or by a signal | `ETRANSPORT` with the client's last line, reason `NOT_STARTED` | no |
+| marked, no start mark, any other end | `EUNKNOWN` with that line, reason `NOT_STARTED` | no |
+
+- **Lost** is `ETRANSPORT` with no `exitCode`: the command may have run in part and may
+  still run.
+- A command that never started is not reaped: that is one more login on a host that just
+  refused one.
+- An exec the launcher timed out or terminated never gets here, nor does one that was
+  detached or closed.
+- `Completion` takes the marks out of the output. It holds back only bytes that may still
+  become a mark, keeps stderr from before the start mark apart (never forwarded), and lets
+  everything after an end mark through: a background child may still write.
+- Pinned by `tests/completion.test.mjs` and `tests/exec-termination.test.mjs`.
 
 **An op whose channel dies under it is reaped too.** The watchdog, a dropped
 connection and a killed client end the channel without ending the command on the

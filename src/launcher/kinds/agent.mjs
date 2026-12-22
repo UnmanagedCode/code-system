@@ -129,7 +129,7 @@ export function createAgentTransport() {
         const composed = { ...execEnv(req.env, req.remoteId, {}), [TOKEN_VAR]: req.token };
         args.push('env', '-i', '--', ...Object.entries(composed).map(([k, v]) => `${k}=${v}`), ...command);
       }
-      return { file: process.execPath, args, env: undefined, detached: false };
+      return { file: process.execPath, args, env: undefined, detached: false, client: true };
     },
 
     // INVARIANT per (remote, secret): no cwd, no token. A channel op carries its

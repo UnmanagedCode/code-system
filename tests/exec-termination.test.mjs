@@ -64,16 +64,16 @@ async function fixture(t) {
   };
 }
 
-const transportOf = ({ detached = false, reap = async () => {} } = {}) => ({
+const transportOf = ({ detached = false, reap = async () => {}, plan = () => ({}) } = {}) => ({
   kind: 'fake',
   spawnPlan(_config, req) {
-    return { file: req.argv[0], args: req.argv.slice(1), cwd: req.cwd, env: null, detached };
+    return { file: req.argv[0], args: req.argv.slice(1), cwd: req.cwd, env: null, detached, ...plan(req) };
   },
   reap,
 });
 
 // `onReap` is what the far side does when the relay reaches it.
-async function rig(t, { onReap = () => {}, onFrame = () => {}, detached = false, reapDeadlineMs } = {}) {
+async function rig(t, { onReap = () => {}, onFrame = () => {}, detached = false, reapDeadlineMs, plan } = {}) {
   const fx = await fixture(t);
   const frames = [];
   const reaps = [];
@@ -81,6 +81,7 @@ async function rig(t, { onReap = () => {}, onFrame = () => {}, detached = false,
   const session = new Session({
     transport: transportOf({
       detached,
+      plan,
       async reap(_config, handle) {
         reaps.push({ handle, afterExit: of('x').some(f => f.type === 'exit') });
         onReap(fx);
@@ -106,6 +107,7 @@ async function rig(t, { onReap = () => {}, onFrame = () => {}, detached = false,
     running: () => until(() => fx.clientPids()[0]),
     ready: () => until(() => existsSync(fx.at('ready'))),
     exitOf: (id) => until(() => of(id).find(f => f.type === 'exit')),
+    endOf: (id) => until(() => of(id).find(f => f.type === 'exit' || f.type === 'error')),
   };
 }
 
@@ -327,4 +329,117 @@ test('makeRunner: an abort rejects at once, with the output still held', async (
   assert.ok(await until(() => failure), 'rejected');
   assert.match(failure.message, /closed by the client/);
   assert.ok(fx.holderAlive(), 'while the output was still held');
+});
+
+// ── how an exec nobody stopped ended ───────────────────────────────────
+
+// A far side that prints the completion marks: `$N` is the exec's nonce.
+const MARKED = (req) => ({ env: { ...process.env, N: req.nonce }, marked: true, client: true });
+const START = 'printf "\\001CC%s+" "$N" >&2; ';
+const END = (code) => `printf "\\001CC%s-${code};" "$N"; printf "\\001CC%s-${code};" "$N" >&2; `;
+
+// PINS: a command's own code is its answer, 255 and a kill on the far side included, even
+// from a client that says 0; no mark is in the output, and nothing is reaped.
+test('marked: the command\'s own code is the answer', async (t) => {
+  for (const [own, client] of [[255, 255], [137, 0], [0, 0]]) {
+    const r = await rig(t, { plan: MARKED });
+    await r.sh({ run: `echo noise >&2; ${START}echo out; echo err >&2; ${END(own)}exit ${client}` });
+    const end = await r.endOf('x');
+    assert.deepEqual([end.type, end.code, end.signal], ['exit', own, null]);
+    assert.equal(textOf(r.of('x'), 'stdout'), 'out\n');
+    assert.equal(textOf(r.of('x'), 'stderr'), 'err\n');
+    assert.equal(r.reaps.length, 0);
+  }
+});
+
+// PINS: a connection that ends mid-run is an error with no exit code in it, never an
+// exit, after the output that did arrive; the far side is reaped once.
+test('marked: a start with no end is a lost connection, reaped once', async (t) => {
+  for (const client of [255, 0]) {
+    const r = await rig(t, { plan: MARKED });
+    await r.sh({ run: `${START}echo partial; exit ${client}` });
+    const end = await r.endOf('x');
+    assert.deepEqual([end.type, end.code, 'exitCode' in end], ['error', 'ETRANSPORT', false]);
+    assert.equal(textOf(r.of('x'), 'stdout'), 'partial\n');
+    assert.equal(r.reaps.length, 1);
+  }
+});
+
+// PINS: a command that never started is an error and is not reaped: a reap is one more
+// login on a host that just refused one.
+test('marked: a command that never started is not reaped', async (t) => {
+  const r = await rig(t, { plan: MARKED });
+  await r.sh({ run: 'echo "kex_exchange: reset" >&2; exit 255' });
+  const end = await r.endOf('x');
+  assert.deepEqual([end.type, end.code], ['error', 'ETRANSPORT']);
+  assert.match(end.message, /kex_exchange: reset/);
+  assert.equal(r.reaps.length, 0);
+});
+
+// PINS: output with no start mark, from a client that was cut off, may be the command's:
+// it is lost and reaped, and nothing claims it never started.
+test('marked: stdout without a start mark is lost, and reaped once', async (t) => {
+  const r = await rig(t, { plan: MARKED });
+  await r.sh({ run: 'echo partial; exit 255' });
+  const end = await r.endOf('x');
+  assert.deepEqual([end.type, end.code], ['error', 'ETRANSPORT']);
+  assert.doesNotMatch(end.message, /started/);
+  assert.equal(r.reaps.length, 1);
+});
+
+// PINS: `detach` spares the command, so a connection that ends after it reaps nothing.
+test('marked: a detached exec whose connection ends is not reaped', async (t) => {
+  const r = await rig(t, { plan: MARKED });
+  await r.sh({ run: `${START}: > "$1/ready"; while [ ! -e "$1/go" ]; do sleep 0.02; done; exit 255` });
+  assert.ok(await r.ready());
+  const pid = await r.running();
+  await r.send({ type: 'detach', id: 'x' });
+  await fs.writeFile(r.at('go'), '');
+  assert.ok(await until(() => dead(pid)), 'the client ended');
+  await r.exec('barrier', ['/bin/sh', '-c', `${START}${END(0)}`]);
+  assert.ok(await r.exitOf('barrier'));
+  assert.equal(r.reaps.length, 0);
+  assert.equal(r.of('x').some(f => f.type === 'exit' || f.type === 'error'), false);
+});
+
+// PINS: our own timeout is still a timeout, though no end mark arrives.
+test('marked: a timeout is 124, not a lost connection', async (t) => {
+  const r = await rig(t, { plan: MARKED });
+  await r.sh({ run: `${START}exec sleep 20` }, { timeoutMs: 300 });
+  const end = await r.endOf('x');
+  assert.deepEqual([end.type, end.code, end.timedOut], ['exit', 124, true]);
+  assert.equal(r.reaps.length, 1);
+});
+
+// PINS: without marks, a transport's client killed by somebody else is a lost connection,
+// reaped once; a child that is the command itself still answers its signal.
+test('a client killed by a signal we did not send is a lost connection', async (t) => {
+  for (const client of [true, false]) {
+    const r = await rig(t, { plan: () => ({ client }) });
+    await r.sh({ run: 'exec sleep 20' });
+    safeKill(await r.running(), 'SIGKILL');
+    const end = await r.endOf('x');
+    assert.deepEqual([end.type, end.code, end.signal], client ? ['error', 'ETRANSPORT', undefined] : ['exit', 1, 'SIGKILL']);
+    assert.equal(r.reaps.length, client ? 1 : 0);
+  }
+});
+
+// PINS: the internal runner takes the same answers as an `exec` frame, and tells its
+// caller of a lost operation once, so that it is reaped.
+test('the runner filters the marks and reports a lost operation once', async (t) => {
+  const { dir } = await fixture(t);
+  const cases = [
+    { script: `${START}echo out; ${END(3)}exit 0`, code: 3, lost: 0 },
+    { script: `${START}echo out; exit 0`, error: 'ETRANSPORT', lost: 1 },
+    { script: 'exit 255', error: 'ETRANSPORT', lost: 0 },
+    { script: 'kill -9 $$', plan: () => ({}), error: 'ETRANSPORT', lost: 1 },
+  ];
+  for (const { script, plan = MARKED, code, error, lost } of cases) {
+    let told = 0;
+    const transport = transportOf({ plan: (req) => ({ cwd: dir, ...plan(req) }) });
+    const got = await makeRunner(transport, {}, null, { onLost: () => { told++; } })({ script }).catch(e => e);
+    if (error) assert.equal(got.code, error, script);
+    else assert.deepEqual([got.code, got.stdout.toString(), got.stderr], [code, 'out\n', '']);
+    assert.equal(told, lost, script);
+  }
 });

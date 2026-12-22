@@ -43,7 +43,7 @@
 
 import { randomBytes } from 'node:crypto';
 import {
-  FS_ERROR_CODES, PTY_DIM_MAX, PTY_INPUT_WINDOW_BYTES, PTY_WINDOW_BYTES, classifySpawnError,
+  PTY_DIM_MAX, PTY_INPUT_WINDOW_BYTES, PTY_WINDOW_BYTES, classifySpawnError, scrub,
 } from './protocol.mjs';
 import { isWindows } from './hostos.mjs';
 import {
@@ -86,11 +86,6 @@ function markerMessage(m) {
   }
   return MARKER_MESSAGES[m.detail ? `${m.code} ${m.detail}` : m.code] ?? MARKER_MESSAGES[m.code];
 }
-
-const FS_TOKEN = new RegExp(`\\b(${FS_ERROR_CODES.filter(c => c !== 'EUNKNOWN').join('|')})\\b`, 'g');
-// A quoted head carries no bare FS errno token: cc re-parses a refusal's text
-// (.wiki/gotchas/refusal-message-errno-tokens.md).
-const scrub = (s) => s.replace(FS_TOKEN, (t) => t.toLowerCase());
 
 const dim = (v) => Number.isInteger(v) && v >= 1 && v <= PTY_DIM_MAX;
 const errMsg = (e) => (e instanceof Error ? e.message : String(e));

@@ -1434,7 +1434,8 @@ profile's, the transport's, a killed tool's. cc creates a file it is told is abs
 
 **An operation whose client is killed by a signal the launcher did not send** (`docker`,
 `ssh`, the agent bridge) is `ETRANSPORT`, whatever is on stderr: nobody knows how far the
-script got.
+script got. An `exec` over such a client (`SpawnPlan.client`) is the same `error` frame,
+without an `exitCode`. Both are then reaped by token, once.
 
 **A read that printed its header and then did not finish** is classified by
 what is on stderr:

@@ -340,6 +340,7 @@ export function createDockerTransport({ cli, resolver = sharedDockerCli } = {}) 
         // process is not our OS descendant at all — so claiming it would make
         // every terminated exec falsely omit `descendantsMaySurvive`.
         detached: false,
+        client: true,
       };
     },
 

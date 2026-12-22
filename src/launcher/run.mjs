@@ -11,15 +11,10 @@
 
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { ProtocolError } from './protocol.mjs';
+import { Completion, SIGNAL_EXIT_BASE, verdict } from './completion.mjs';
+import { makeNonce } from './fileops.mjs';
 
 const PLACEHOLDER_CWD = '/';
-
-// A POSIX shell reports a child killed by signal n as 128+n.
-export const SIGNAL_EXIT_BASE = 128;
-
-const connectionLost = () => new ProtocolError('ETRANSPORT',
-  'the connection to the target ended before the command reported how it ended; it may have run in part');
 
 // Bytes of each stream shown to a kind's `classifyFailure`. Same bound
 // session.mjs uses, for the same reason.
@@ -31,27 +26,29 @@ const CLASSIFY_HEAD_BYTES = 512;
  * exit of the docker CLI carrying a daemon message; the script never ran at all,
  * so reporting it as the script's result would surface a bare EUNKNOWN with a
  * parse failure behind it. A null verdict (the common case, and every kind
- * without the hook) resolves as before.
+ * without the hook) resolves as before. Answers whether the script may still run.
  */
-function settleResult(transport, config, { code, stdout, stderr }, resolve, reject) {
-  const verdict = code !== 0
-    ? transport.classifyFailure?.(config ?? {}, {
-        // A bounded HEAD, matching session.mjs: the transport diagnostics this
-        // reads are one short line, and a failed multi-megabyte read must not be
-        // re-materialised as a string to look at its first 60 bytes.
-        code: code ?? 1,
-        stdout: stdout.subarray(0, CLASSIFY_HEAD_BYTES).toString('utf8'),
-        stderr: stderr.slice(0, CLASSIFY_HEAD_BYTES),
-        stderrTail: stderr.slice(-CLASSIFY_HEAD_BYTES),
-      })
-    : null;
-  if (verdict) {
-    reject(new ProtocolError(verdict.code, verdict.message, {
-      exitCode: code ?? 1, stderr: verdict.stderr ?? stderr, reason: verdict.reason ?? null,
-    }));
-    return;
+function settleResult(transport, config, { code, signal = null, marks = null, client = false, stdout, stderr }, resolve, reject) {
+  const end = verdict({
+    marks,
+    client,
+    classify: (res) => transport.classifyFailure?.(config ?? {}, res),
+    code,
+    signal,
+    // A bounded HEAD, matching session.mjs: the transport diagnostics this
+    // reads are one short line, and a failed multi-megabyte read must not be
+    // re-materialised as a string to look at its first 60 bytes.
+    stdout: stdout.subarray(0, CLASSIFY_HEAD_BYTES).toString('utf8'),
+    stderr: stderr.slice(0, CLASSIFY_HEAD_BYTES),
+    stderrTail: stderr.slice(-CLASSIFY_HEAD_BYTES),
+  });
+  if (end.error) {
+    end.error.stderr ??= stderr;
+    reject(end.error);
+    return end.lost;
   }
-  resolve({ code: code ?? 1, stdout, stderr });
+  resolve({ code: end.code, stdout, stderr });
+  return false;
 }
 
 /**
@@ -68,9 +65,10 @@ function settleResult(transport, config, { code, stdout, stderr }, resolve, reje
  *   spawn below, whose failure the transport classifies. The backend's baseline
  *   probe (src/baseline.mjs) passes none: it is a one-off call with no shutdown
  *   path to close a channel on. `maxChannels` is the remote's raw channel cap,
- *   forwarded to the pool, which sanitises it, as is `onLost` (channel.mjs →
- *   `tryRun`). `loginShell` is the remote's stored fact, for `spawnPlan` and
- *   `channelPlan`; one on the request beats it.
+ *   forwarded to the pool, which sanitises it. `onLost` is told once of an op whose
+ *   connection ended while it may still run, on either path. `loginShell` is the
+ *   remote's stored fact, for `spawnPlan` and `channelPlan`; one on the request
+ *   beats it.
  * @returns {(req:{script:string, stdinData?:Buffer|null, signal?:AbortSignal|null, loginShell?:string, short?:object|null})
  *            => Promise<{code:number, stdout:Buffer, stderr:string, short?:true}>}
  *
@@ -102,7 +100,7 @@ export function makeRunner(transport, config, remoteId = null, {
       return viaChannel.then((res) => {
         if (res === null) {
           if (signal?.aborted) throw new Error('operation was closed by the client');
-          return spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData, signal, loginShell });
+          return spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData, signal, loginShell, onLost });
         }
         const answer = short ? { ...res, short: true } : res;
         // A short form's own status, which says nothing of the transport.
@@ -112,7 +110,7 @@ export function makeRunner(transport, config, remoteId = null, {
         });
       });
     }
-    return spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData, signal, loginShell });
+    return spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData, signal, loginShell, onLost });
   };
 }
 
@@ -132,7 +130,7 @@ export function feedStdin(child, { head = null, data = null, end }) {
   if (end) child.stdin.end();
 }
 
-function spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData, signal, loginShell }) {
+function spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData, signal, loginShell, onLost }) {
   return new Promise((resolve, reject) => {
     const req = {
       argv: ['/bin/sh', '-c', script],
@@ -142,6 +140,7 @@ function spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData
       stdinMode: stdinData ? 'pipe' : 'ignore',
       remoteId,
       token: tok,
+      nonce: makeNonce(),
       loginShell,
     };
     let plan;
@@ -184,21 +183,24 @@ function spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData
       fn(...args);
     };
 
-    const out = [];
-    const err = [];
-    child.stdout?.on('data', b => out.push(b));
-    child.stderr?.on('data', b => err.push(b));
+    const marks = plan.marked ? new Completion(req.nonce) : null;
+    const got = { stdout: [], stderr: [] };
+    for (const stream of ['stdout', 'stderr']) {
+      child[stream]?.on('data', b => got[stream].push(marks ? marks.push(stream, b) : b));
+    }
     child.on('error', settle(reject));
     child.on('close', settle((code, killedBy) => {
       if (signal?.aborted) { reject(new Error('operation was closed by the client')); return; }
-      // Only our abort signals this child, so somebody else ended it and nobody
-      // knows how far the script got.
-      if (killedBy) { reject(connectionLost()); return; }
       // The SAME funnel the channel path resolves through, so a stopped
       // container reads identically whichever path the op took.
-      settleResult(transport, config, {
-        code, stdout: Buffer.concat(out), stderr: Buffer.concat(err).toString('utf8'),
+      if (marks) for (const stream of ['stdout', 'stderr']) got[stream].push(marks.flush(stream));
+      // `client` for every kind: only our abort signals this child, so somebody else
+      // ended it and nobody knows how far the script got.
+      const lost = settleResult(transport, config, {
+        code, signal: killedBy, marks, client: true,
+        stdout: Buffer.concat(got.stdout), stderr: Buffer.concat(got.stderr).toString('utf8'),
       }, resolve, reject);
+      if (lost) onLost?.();
     }));
     feedStdin(child, { head: plan.stdinHead, data: stdinData, end: true });
   });

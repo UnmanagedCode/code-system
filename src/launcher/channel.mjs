@@ -23,7 +23,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { makeNonce, shellQuote } from './fileops.mjs';
 import { TOKEN_VAR } from './kinds/reapscript.mjs';
 import { ProtocolError } from './protocol.mjs';
-import { SIGNAL_EXIT_BASE } from './run.mjs';
+import { SIGNAL_EXIT_BASE } from './completion.mjs';
 
 // THE OPERATOR'S ESCAPE HATCH AND THE CONFORMANCE SUITE'S OFF ARM. `=0` removes
 // the pool entirely rather than discouraging it, so the off arm really is

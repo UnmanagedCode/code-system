@@ -13,7 +13,8 @@ import {
   REQUEST_FRAMES, classifySpawnError,
 } from './protocol.mjs';
 import { admits, derivedCommand } from './admission.mjs';
-import { readFileOp, shellQuote, writeFileOp } from './fileops.mjs';
+import { Completion, verdict } from './completion.mjs';
+import { makeNonce, readFileOp, shellQuote, writeFileOp } from './fileops.mjs';
 import { feedStdin, makeRunner, stdinFor } from './run.mjs';
 import { isWindows } from './hostos.mjs';
 import { Terminals } from './terminal.mjs';
@@ -292,6 +293,7 @@ export class Session {
       stdinMode,
       remoteId: remote?.remoteId ?? null,
       token,
+      nonce: makeNonce(),
       loginShell: remote?.loginShell,
       // Whether `argv` is cc's listing of `/` with the drives added.
       drives: false,
@@ -365,15 +367,10 @@ export class Session {
     this.#execs.set(id, state);
     if (plan.stdinHead) feedStdin(child, { head: plan.stdinHead, end: stdinMode === 'ignore' });
 
-    child.stdout?.on('data', (b) => {
-      if (state.head.length < HEAD_BYTES) state.head = (state.head + b.toString('utf8')).slice(0, HEAD_BYTES);
-      if (!state.closed) this.#write({ type: 'stdout', id, seq: state.seq++, dataB64: b.toString('base64') });
-    });
-    child.stderr?.on('data', (b) => {
-      if (state.errHead.length < HEAD_BYTES) state.errHead = (state.errHead + b.toString('utf8')).slice(0, HEAD_BYTES);
-      state.errTail = tailOf(state.errTail, b);
-      if (!state.closed) this.#write({ type: 'stderr', id, seq: state.seq++, dataB64: b.toString('base64') });
-    });
+    const marks = plan.marked ? new Completion(req.nonce) : null;
+    for (const stream of ['stdout', 'stderr']) {
+      child[stream]?.on('data', b => this.#chunk(id, state, stream, marks ? marks.push(stream, b) : b));
+    }
     child.on('error', (e) => {
       if (state.closed) return;
       state.closed = true;
@@ -386,6 +383,7 @@ export class Session {
     // One WE TERMINATED was reaped by #terminate, with the kill.
     const settle = (code, signal) => {
       if (state.closed) return;
+      if (marks) for (const stream of ['stdout', 'stderr']) this.#chunk(id, state, stream, marks.flush(stream));
       state.closed = true;
       this.#disarm(state);
       this.#execs.delete(id);
@@ -397,24 +395,33 @@ export class Session {
       // stderr frames already streamed are not retracted.
       // Not consulted for an exec WE killed: that failure is ours, and reading
       // it through the transport's vocabulary could only mislabel it.
-      const verdict = code !== 0 && !state.timedOut && !state.terminated
-        ? this.#transport.classifyFailure?.(state.config, {
-            code: code ?? 1, stdout: state.head, stderr: state.errHead, stderrTail: state.errTail,
-          })
-        : null;
-      if (verdict) {
-        this.#fail(id, verdict.code, verdict.message, {
-          exitCode: code ?? 1,
-          ...(verdict.stderr ? { stderr: verdict.stderr } : {}),
+      const end = state.timedOut || state.terminated ? { code: code ?? 1, signal } : verdict({
+        marks,
+        client: plan.client === true,
+        classify: (res) => this.#transport.classifyFailure?.(state.config, res),
+        code,
+        signal,
+        stdout: state.head,
+        stderr: state.errHead,
+        stderrTail: state.errTail,
+      });
+      if (end.error) {
+        const { error } = end;
+        this.#fail(id, error.code, error.message, {
+          ...(error.exitCode !== null ? { exitCode: error.exitCode } : {}),
+          ...(error.stderr ? { stderr: error.stderr } : {}),
         });
+        // Its connection is gone and it may run on. A command that never started is not
+        // asked after: that is one more login on a host that just refused one.
+        if (end.lost) void this.#reap(state);
       } else {
         this.#write({
           type: 'exit',
           id,
           // 124 on timeout, matching timeout(1) — the convention cc's callers
           // already branch on.
-          code: state.timedOut ? 124 : code ?? 1,
-          signal: signal ?? null,
+          code: state.timedOut ? 124 : end.code,
+          signal: end.signal ?? null,
           timedOut: state.timedOut,
           ...(state.orphaned ? { descendantsMaySurvive: true } : {}),
         });
@@ -498,8 +505,8 @@ export class Session {
       // as the spawn path's stream handlers do, so a large `readDir` is not
       // materialised here. A short form's stdout is: it has to be translated.
       collect: short !== null,
-      onStdout: short ? null : (b) => this.#channelChunk(id, state, 'stdout', b),
-      onStderr: (b) => this.#channelChunk(id, state, 'stderr', b),
+      onStdout: short ? null : (b) => this.#chunk(id, state, 'stdout', b),
+      onStderr: (b) => this.#chunk(id, state, 'stderr', b),
       signal: state.ac.signal,
       onDispatch: () => { state.dispatched = true; },
       onLost: () => { if (!state.spared) void this.#reap(state); },
@@ -510,7 +517,9 @@ export class Session {
     return true;
   }
 
-  #channelChunk(id, state, type, b) {
+  // One piece of an exec's output, on either path: kept for the classifier, and sent.
+  #chunk(id, state, type, b) {
+    if (b.length === 0) return;
     const head = type === 'stdout' ? 'head' : 'errHead';
     if (state[head].length < HEAD_BYTES) {
       state[head] = (state[head] + b.toString('utf8')).slice(0, HEAD_BYTES);
@@ -541,7 +550,7 @@ export class Session {
     }
     // In pieces, for `MAX_LINE_BYTES`.
     for (let at = 0; at < (answer?.length ?? 0); at += CHUNK_BYTES) {
-      this.#channelChunk(id, state, 'stdout', answer.subarray(at, at + CHUNK_BYTES));
+      this.#chunk(id, state, 'stdout', answer.subarray(at, at + CHUNK_BYTES));
     }
     state.closed = true;
     if (err?.notStarted && state.terminated) {

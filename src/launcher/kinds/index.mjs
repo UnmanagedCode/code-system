@@ -113,7 +113,7 @@ import { CHANNEL_CAP } from '../channel.mjs';
  *   does: "enabled" must never mean "enabled but we could not".
  *   `disconnect` throwing is a warning on an otherwise-successful disable —
  *   disabling is a safety action and must not be blockable.
- * @property {(config:object, res:{code:number, stdout:string, stderr:string, stderrTail?:string, terminal?:boolean})
+ * @property {(config:object, res:{code:number, stdout:string, stderr:string, stderrTail?:string, terminal?:boolean, started?:boolean})
  *            => {code:string, message:string, stderr?:string, reason?:string}|null} [classifyFailure]
  *   OPTIONAL. Reads THE TRANSPORT's own error vocabulary — a docker daemon
  *   response, an ssh refusal — and turns a non-zero exit into a named protocol
@@ -131,13 +131,17 @@ import { CHANNEL_CAP } from '../channel.mjs';
  *   may be Windows: no command has run, and `stderrTail` ends with the client's last
  *   words.
  *
+ *   `started` comes with a plan that is `marked`, and says whether the command did
+ *   start. When it did not, both stderr texts are from before it would have; when it
+ *   did, all three are the command's own. Absent: not known.
+ *
  *   `reason` reaches the runner's caller as `ProtocolError.reason` and no frame.
  */
 
 /**
  * @typedef {{argv:string[]|null, shell:string|null, cwd:string,
  *            env:Record<string,string>|null, stdinMode:'pipe'|'ignore',
- *            remoteId:string|null, token:string, loginShell?:LoginShell}} ExecRequest
+ *            remoteId:string|null, token:string, nonce:string, loginShell?:LoginShell}} ExecRequest
  *
  * `env` is THE FRAME'S OWN `env`, passed through unchanged: an object REPLACES
  * the environment exactly as posix_spawn does (§5), and `null` means inherit
@@ -156,6 +160,9 @@ import { CHANNEL_CAP } from '../channel.mjs';
  * command's environment itself, inside spawnPlan, which is why the core never
  * injects it into `env` and cannot pollute a frame-supplied environment.
  *
+ * `nonce` is a second one, for the marks of a `marked` plan. Never the token: the
+ * command can read that in its environment.
+ *
  * `loginShell` is the stored `baseline.loginShell`, here and on `channelPlan`,
  * `ptyPlan` and the `ExecHandle`.
  */
@@ -171,7 +178,8 @@ import { CHANNEL_CAP } from '../channel.mjs';
 
 /**
  * @typedef {{file:string, args:string[], cwd?:string,
- *            env?:Record<string,string>|null, detached?:boolean, stdinHead?:Buffer}} SpawnPlan
+ *            env?:Record<string,string>|null, detached?:boolean, stdinHead?:Buffer,
+ *            client?:boolean, marked?:boolean}} SpawnPlan
  *
  * `cwd` is the HOST-side child's working directory. For `host` that is the
  * frame's own cwd; for docker/ssh the frame's cwd rides in argv (`docker exec
@@ -180,6 +188,11 @@ import { CHANNEL_CAP } from '../channel.mjs';
  * `stdinHead` is bytes the far side takes off stdin before the command starts.
  * The core sends them first, whatever the request's `stdinMode`; after them the
  * command's stdin is what `stdinMode` says (`feedStdin` in run.mjs).
+ *
+ * `client`: the child is a transport's client and not the command, so one killed by a
+ * signal we did not send is a lost connection. `marked`: the far side prints the marks
+ * of completion.mjs with the request's `nonce`, because this client's exit status does
+ * not prove how the command ended.
  */
 
 /** @typedef {{connected:boolean, detail:string, fingerprint:string|null}} Reachability */

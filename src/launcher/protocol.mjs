@@ -129,6 +129,14 @@ export function classifySpawnError(err) {
   return 'EUNKNOWN';
 }
 
+const FS_TOKEN = new RegExp(`\\b(${FS_ERROR_CODES.filter(c => c !== 'EUNKNOWN').join('|')})\\b`, 'g');
+
+/**
+ * `text` with no bare FS errno token, for quoting in a message: cc re-parses a
+ * refusal's text (.wiki/gotchas/refusal-message-errno-tokens.md).
+ */
+export const scrub = (text) => text.replace(FS_TOKEN, (t) => t.toLowerCase());
+
 // The one error type this layer throws. `code` is what the frame loop puts on
 // the wire. `reason` never goes there: it names, for code on this side, which of
 // several failures with one code this is.

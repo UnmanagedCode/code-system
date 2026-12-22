@@ -1084,6 +1084,7 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
         // our OS descendant at all — so claiming it would make every terminated
         // exec falsely omit `descendantsMaySurvive`.
         detached: false,
+        client: true,
         ...(stdinHead ? { stdinHead } : {}),
       };
       // `stdinMode` needs nothing here: the core opens ssh's stdin. With no

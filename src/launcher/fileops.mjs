@@ -26,7 +26,7 @@ import { randomBytes } from 'node:crypto';
 import {
   BINARY_SNIFF_BYTES, FS_ERROR_CODES, MAX_FILE_BYTES, ProtocolError, classifyStderr,
 } from './protocol.mjs';
-import { SIGNAL_EXIT_BASE } from './run.mjs';
+import { SIGNAL_EXIT_BASE } from './completion.mjs';
 
 // Single-quote for `sh -c`. Everything we interpolate is a path or a number
 // from a frame, so nothing may be allowed to reach the shell as syntax.

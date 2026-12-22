@@ -174,6 +174,25 @@ test('a card over a connected agent reads connected, and its baseline probes ok'
 // bridge's death doing the work.
 test('SIGKILL on a bridge alone leaves the far process running', { skip }, async (t) => {
   const w = await agentWorld(t);
+  // No launcher: it reaps after a bridge that somebody else killed.
+  const bridge = execFile(process.execPath, [BRIDGE, '--socket', w.broker.sock, '--remote', w.remoteId, '--key',
+    keyIdOf(w.secret), '--cwd', '/', '--', '/bin/sh', '-c', 'echo $$; exec sleep 30'], { env: agentEnv(w.store) }, () => {});
+  t.after(() => bridge.kill('SIGKILL'));
+  let out = '';
+  bridge.stdout.on('data', b => { out += b; });
+  const pid = Number(await waitFor(() => /^(\d+)\n/.exec(out)?.[1], { what: 'the far pid' }));
+  killLater(t, pid);
+  const closed = new Promise(r => bridge.once('close', r));
+  bridge.kill('SIGKILL');
+  await closed;
+  await new Promise(r => setTimeout(r, 300));
+  assert.equal(alive(pid), true, 'the far process outlived its bridge');
+});
+
+// PINS: a bridge killed under a running command is a lost connection and not an exit
+// code, and what it left behind is reaped.
+test('a bridge killed under an exec is ETRANSPORT, and the far process is reaped', { skip }, async (t) => {
+  const w = await agentWorld(t);
   const l = await launcher(t, w.store);
   exec(l, 'k', w.remoteId, { argv: ['/bin/sh', '-c', 'echo $$; exec sleep 30'] });
   const pid = await farPid(l, 'k');
@@ -181,9 +200,9 @@ test('SIGKILL on a bridge alone leaves the far process running', { skip }, async
   const [bridge] = bridgesOf(l.pid);
   assert.ok(bridge, 'the launcher spawned a bridge');
   process.kill(bridge, 'SIGKILL');
-  await settled(l, 'k');
-  await new Promise(r => setTimeout(r, 300));
-  assert.equal(alive(pid), true, 'the far process outlived its bridge');
+  const end = await settled(l, 'k');
+  assert.deepEqual([end.type, end.code], ['error', 'ETRANSPORT']);
+  await waitFor(() => !alive(pid), { what: 'the far process to be reaped' });
 });
 
 test('close reaps the far process', { skip }, async (t) => {
