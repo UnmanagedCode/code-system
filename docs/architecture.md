@@ -1168,7 +1168,7 @@ a killed shell is reported as 128+n:
 A new row or script must therefore background nothing. **The cost of a
 retirement is one reopen** for the next op: about 55 ms on `docker` against
 1.5 ms on a warm channel, and 34 ms against 2.8 ms on `agent` (`node:24-slim`
-target, median-scale figures over 25 samples each).
+target, over 25 samples each).
 
 **Failure asymmetry.** A channel that is dead or absent *before* an op starts is
 simply not offered, and the op takes the unchanged spawn path — including all of
