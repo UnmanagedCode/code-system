@@ -163,8 +163,8 @@ requirements: cc derives `stat`, `readDir`, `realpath`, `mkdir`, `removeTree`,
 target needs **GNU coreutils, GNU findutils and a POSIX shell**.
 
 An **ssh** target also needs a POSIX `/bin/sh` and a `/usr/bin/env` that accepts
-`-i` and `--` (BusyBox's does), and its login shell must handle POSIX single
-quotes. It does not need GNU `env --chdir`.
+`-i` and `--` (BusyBox's does), and its login shell must be a POSIX shell
+or fish; tcsh and csh are not supported. It does not need GNU `env --chdir`.
 
 **Windows (Win32-OpenSSH + Git for Windows).** An ssh target can be a Windows
 host when:

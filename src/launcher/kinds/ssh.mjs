@@ -32,7 +32,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { asObject, cdOperand, execEnv, operand, operatorError } from './config.mjs';
-// Only `wireQuote` may use this.
+// Only `wireQuote` and `remoteCommand` may use this.
 import { shellQuote } from '../fileops.mjs';
 // The kill relay's far-side script is SHARED with `docker`: identical
 // mechanism, identical reason (a far-side child is not this process's OS
@@ -46,22 +46,39 @@ import { PTY_ENV_BIN } from './ptyscript.mjs';
 // argument after the first word of a command that BEGINS with `'` (measured),
 // and shellQuote always opens with one. A POSIX login shell skips leading
 // blanks, so Linux targets parse the identical argv.
-// No two backslashes are adjacent in it, it holds no literal CR and it never ends
-// in a backslash (`wireQuote`).
+//
+// NO LITERAL CR IN IT, because Git Bash ignores one in script text. Words holding
+// one go as a single word, spelled for a POSIX shell with `$2` for each CR, that
+// a `/bin/sh` puts back together. The login shell never spells a CR itself:
+// `"$( )"` is not fish syntax before 3.4, and later versions lose track of the
+// quotes that follow it.
 function remoteCommand(words) {
+  if (words.some(w => String(w).includes('\r'))) {
+    const inner = words.map(w => shellQuote(w).replaceAll('\r', `'"$2"'`)).join(' ');
+    return remoteCommand([POSIX_SHELL, '-c', CR_SCRIPT, 'sh', inner]);
+  }
   return ` ${words.map(wireQuote).join(' ')}`;
 }
 
-// ONE SPELLING, EXACT ON EVERY HOST. Git Bash's runtime halves a run of
-// backslashes in the command string it is started with, and its bash ignores a
-// literal CR in script text. So the quote is closed and reopened between two
-// backslashes, and a CR is written as a `printf` the far shell runs. A POSIX
-// shell parses the identical argv, and a word with neither is spelled as
-// `shellQuote` spells it.
+const POSIX_SHELL = '/bin/sh';
+// `$1` the command, `$2` a CR. No shell variables, for the reason given at
+// `CHDIR_SCRIPT`; `exec`, so the far process tree is the one without it.
+const CR_SCRIPT = 'set -- "$1" "$(printf "\\r")"; eval "exec $1"';
+
+// ONE SPELLING, EXACT ON EVERY HOST WE SERVE. `shellQuote`'s, except that these
+// backslashes leave the single quotes, each as `"\\"`:
+// - a run of two or more: Git Bash's runtime halves it, unless a `"` follows it
+//   directly, and fish reads `\\` as an escape inside single quotes;
+// - one in front of a `'` or at the end of the word: there it would stand before
+//   a closing quote, which fish reads as an escaped one, and the text after it
+//   would run as commands.
+// POSIX shells and fish read `"\\"` alike. A word with no backslash is spelled as
+// `shellQuote` spells it, and so is a lone backslash anywhere else.
 function wireQuote(word) {
-  return shellQuote(word)
-    .replace(/\\(?=\\)/g, () => "\\''")
-    .replace(/\r/g, () => `'"$(printf '\\r')"'`);
+  // Every second piece is a run the pattern caught.
+  return String(word).split(/(\\{2,}|\\(?='|$))/)
+    .map((piece, i) => (i % 2 === 1 ? '"\\\\"'.repeat(piece.length) : shellQuote(piece)))
+    .join('');
 }
 
 // THE LONGEST COMMAND STRING SENT ON THE COMMAND LINE to a host that may be
@@ -71,7 +88,6 @@ const WINDOWS_COMMAND_MAX = 8000;
 // The most bytes sent the other way, over stdin. A multi-megabyte argument can
 // leave a process on the target that nothing can kill and that blocks every reap.
 const LONG_COMMAND_MAX = 1024 * 1024;
-const LOGIN_SAFE_SHELL = '/bin/sh';
 // That shell's exit code when it could not read the whole command.
 const COMMAND_CUT_EXIT = 125;
 
@@ -87,7 +103,7 @@ const fitsCommandLine = (remote, windowsHost) => windowsHost === false || remote
  * bytes and leaves the rest of stdin to it.
  *
  * - `/bin/sh -c` PARSES IT, not the login shell, which need not be a POSIX one
- *   (fish, csh) and is asked for single quotes only, as for every command. So
+ *   (fish) and is asked for no more than any other command asks of it. So
  *   the script holds no `'`, `!`, backslash or newline. No `exec` in front:
  *   other commands have none.
  * - THE TOKEN AT THE END, a shell comment, is the proof it arrived whole: a
@@ -111,7 +127,7 @@ function commandDelivery(remote, { windowsHost, token }) {
       + ' sent to an ssh host that is, or may be, Windows. Put the data in a file or on stdin instead');
   }
   return {
-    command: remoteCommand([LOGIN_SAFE_SHELL, '-c',
+    command: remoteCommand([POSIX_SHELL, '-c',
       `set -- "$(head -c ${stdinHead.length})"; case $1 in *" #${token}") eval "exec $1";; esac; `
       + 'if command -v head >/dev/null; then echo "code-system: the command did not arrive whole";'
       + ' else echo "code-system: a command this long needs head on the PATH of the login shell"; fi >&2;'

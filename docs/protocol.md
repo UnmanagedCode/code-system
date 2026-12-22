@@ -711,14 +711,20 @@ begins with `'`; a POSIX login shell skips the blank, so Linux targets parse the
 same argv. `remoteCommand` in `kinds/ssh.mjs` is the one function that builds
 the string, for `spawnPlan`, `ptyPlan`, `channelPlan` and `reap` alike.
 
-**One spelling, exact on every host** (`wireQuote` in `kinds/ssh.mjs`). It is
-`shellQuote`'s, with two changes that a POSIX shell parses to the same argv. A
-word with neither is spelled as `shellQuote` spells it.
+**One spelling, exact on every host this provider serves** (`wireQuote` and
+`remoteCommand` in `kinds/ssh.mjs`). It is `shellQuote`'s, except for these. A
+command with none of them has exactly `shellQuote`'s bytes.
 
-| In a word | Sent as | Because Git Bash on Windows |
+| In a word | Sent as | Why |
 |---|---|---|
-| two adjacent backslashes | the quote closed and reopened between them: `'\''\'` | halves a run of backslashes in the command string |
-| a CR | `'"$(printf '\r')"'` | ignores a literal CR in script text |
+| a run of two or more backslashes | each one as `"\\"`, outside the single quotes: `a\\b` is `'a'"\\""\\"'b'` | Git Bash on Windows halves a run unless a `"` follows it directly; fish reads `\\` as an escape inside single quotes |
+| a backslash before a `'` or at the end of the word | the same | fish reads `\'` as an escape inside single quotes, so the quote would stay open and later text would run as commands |
+| a CR in any word | the whole command as one word of `/bin/sh -c 'set -- "$1" "$(printf "\r")"; eval "exec $1"' sh <command>`, in which each CR is `'"$2"'` | Git Bash ignores a literal CR in script text, and fish has no quoted `$( )` before 3.4 and misreads the quotes after one since |
+
+The login shell therefore needs single quotes, `"\\"` and `\'` outside quotes, and
+nothing else. bash, dash, BusyBox ash and fish are tested; fish was measured from
+2.7.1 to 4.0.2, and the CR form asks nothing of its version. The CR form costs one
+`/bin/sh` and one subshell on the target, for commands with a CR only.
 
 **A long command goes over stdin** (`commandDelivery` in `kinds/ssh.mjs`), because
 Git Bash silently keeps only the first 8,186 characters of a command string and
@@ -741,8 +747,8 @@ may run them. Exec and file operations only:
 - A command that arrives cut has no token at its end: nothing runs, exit 125.
 - After it the command's stdin is as asked: end of input for `ignore`, the
   payload or the open pipe for `pipe`.
-- `/bin/sh` parses the script, so the login shell needs single quotes only, as
-  for every other command. It runs under fish and tcsh.
+- `/bin/sh` parses the script, so the login shell needs no more than for every
+  other command. It runs under fish and tcsh.
 - **`head` must be on the login shell's `PATH`.** Without it nothing runs, and
   exit 125 comes with a message that names `head`.
 - It costs a `/bin/sh`, a subshell and a `head` on the target, for these
@@ -769,11 +775,8 @@ leading space in front of the first):
 
 **`ssh` takes a SHELL STRING, not an argv, and this is the contract sentence a
 reader must not have to derive.** Everything after the destination is joined by
-ssh and **tokenized by the target's login shell**, which must therefore be
-POSIX-compatible in its handling of single quotes. **fish is not, for
-backslashes** (measured): inside single quotes it reads `\\` and `\'` as escapes,
-so a word with two adjacent backslashes, or a backslash before its closing quote,
-unbalances the string. **tcsh is not supported**: it allows no newline inside
+ssh and **tokenized by the target's login shell**, which must read the spelling
+above as a POSIX shell does. **tcsh is not supported**: it allows no newline inside
 quotes, so the baseline probe and the kill relay fail there. On a Windows host the
 string is rewritten and cut before that shell sees it, which the spelling and the
 stdin form above work around. Everything past the login shell is named
