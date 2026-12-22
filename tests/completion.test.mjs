@@ -79,11 +79,21 @@ test('one end mark alone is not an end', () => {
   assert.equal(feed({ stdout: ['x'], stderr: [`${START}${end(0)}`] }).marks.code, null);
 });
 
-// PINS: a cut inside a mark leaves no piece of it in the command's output, and one
-// inside a look-alike leaves the output whole.
-test('what is held at the end is dropped only when it is a piece of a mark', () => {
-  assert.equal(feed({ stdout: [`x\x01CC${N}-1`], stderr: [START] }).stdout, 'x');
-  assert.equal(feed({ stdout: ['x\x01CCab'], stderr: [START] }).stdout, 'x\x01CCab');
+// PINS: a cut behind a mark's whole opening leaves no piece of it in the output. One
+// ahead of that gives back what came, since it may be the command's own; so does a
+// look-alike. None of them is an end.
+test('what is held at the end is dropped only when it has a mark\'s whole opening', () => {
+  const cut = (tail) => {
+    const { stdout, marks } = feed({ stdout: [`x${tail}`], stderr: [`${START}${end(0)}`] });
+    assert.equal(marks.code, null);
+    return stdout;
+  };
+  for (const piece of ['', '-', '-1']) assert.equal(cut(`\x01CC${N}${piece}`), 'x', piece);
+  for (let n = 1; n < `\x01CC${N}`.length; n++) {
+    const prefix = `\x01CC${N}`.slice(0, n);
+    assert.equal(cut(prefix), `x${prefix}`, 'a short true prefix');
+  }
+  assert.equal(cut('\x01CCabX'), 'x\x01CCabX', 'a look-alike');
 });
 
 // PINS: the client's and the login shell's own words never reach the command's stderr,

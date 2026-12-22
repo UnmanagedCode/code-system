@@ -650,7 +650,7 @@ bare `host` entry satisfies any port.
 **A connection that drops is an error, never an exit code.** A command that was running
 says *the connection to the target ended before the command reported how it ended; it may
 have run in part*. The plugin then tries once to stop what is left of it on the host. A
-command that never started says so, with ssh's own last line. A command's own exit code is
+command that never started says so, with ssh's own last line, and there is nothing to stop. A command's own exit code is
 always its own, 255 included. A terminal whose connection drops is reported as lost, with
 no exit code; so is a docker terminal whose `docker` client is killed.
 

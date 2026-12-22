@@ -11,8 +11,10 @@
 //                                                   <code>, and that stream is whole
 //
 //    THIS IS THE FORMAT'S ONE HOME, but for the script that prints it (`RUN_SCRIPT`,
-//    kinds/ssh.mjs). The nonce is fresh per exec and is not the reap token, which the
-//    command can read in its environment.
+//    kinds/ssh.mjs). The nonce is fresh per exec, so a mark cannot appear by accident. A
+//    command can still print one on purpose: its parent's command line shows the nonce.
+//    That gains it nothing, as its exit code is its own to choose. The nonce is not the
+//    reap token.
 //
 // 2. THE ANSWER, from the marks and the client's own end (`verdict`): the command's
 //    exit, a named failure of the transport, or an honest "nobody knows".
@@ -87,7 +89,12 @@ export class Completion {
     return end === bytes.length ? bytes.subarray(0, at) : Buffer.concat([bytes.subarray(0, at), bytes.subarray(end)]);
   }
 
-  /** What was held back and no more bytes will complete. A piece of a mark is dropped. */
+  /**
+   * What was held back and no more bytes will complete. With the whole opening in it, it
+   * is a piece of a mark and is dropped. Anything shorter may be the command's own bytes
+   * and is given back: a few stray ones are better than lost ones, and a stream that
+   * ends here has no end mark, so nothing is taken for finished.
+   */
   flush(stream) {
     const held = this.#held[stream];
     this.#held[stream] = EMPTY;
@@ -171,6 +178,7 @@ export function verdict({ marks, client, classify, code, signal, stdout, stderr,
     started: false, stderr: before.slice(0, BEFORE_HEAD_BYTES), stderrTail: before.slice(-BEFORE_HEAD_BYTES),
   });
   if (refused) return refused;
+  // 0 as well: some servers answer it for a login shell that was killed.
   const cut = signal !== null || code === 0 || code === 255;
   // The start mark travels on stderr, so a cut can take it and leave output behind it.
   if (cut && marks.sawStdout) return lost();

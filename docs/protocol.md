@@ -998,14 +998,15 @@ printf "\001CC%s-%s;" "$1" "$2" 2>/dev/null; printf "\001CC%s-%s;" "$1" "$2" >&2
 | start | `\x01CC<nonce>+` | stderr | the script runs; all stderr ahead of it is ssh's or the login shell's |
 | end | `\x01CC<nonce>-<code>;` | stdout **and** stderr | the command ended by itself with `<code>`, and that stream is whole |
 
-- `<nonce>` is `ExecRequest.nonce`, fresh per exec. It is not `CC_EXEC_TOKEN`, which the
-  command can read in its environment.
+- `<nonce>` is `ExecRequest.nonce`, fresh per exec, so a mark cannot appear in the output
+  by accident. A command that reads the nonce in its parent's command line can print one;
+  it only chooses its own exit code that way. The nonce is not `CC_EXEC_TOKEN`.
 - The launcher takes the marks out (`Completion`, `src/launcher/completion.mjs`). What a
   background child writes after them is passed on.
 - The command's signals, umask, open files and environment are those of a plain
   `exec env`. `SHLVL` may differ where `/bin/sh` is bash.
-- **The command does not lead its process group**: the script's shell does. `kill 0`
-  works, and still gives 143; `kill -- -$$` finds no group.
+- **The command does not lead a process group**: it is a child of the script's shell and in
+  that shell's group, whoever leads it. `kill 0` works, and still gives 143; `kill -- -$$` finds no group.
 - A command that kills its parent shell is reported as a lost connection.
 
 `CHDIR_SCRIPT`, for the held channel only, which frames each operation itself, is byte for
@@ -1248,7 +1249,7 @@ if no `loginShell` were stored:
 |---|---|
 | the guard's marker | asked again through the starter; `loginShell: 'cmd'` |
 | … and the starter's marker | `unsupported`, the card and every operation say `NO_GIT_BASH_TEXT` |
-| never started, exit 255 or none (the connection's end) | nothing is stored: nobody answered |
+| never started, and ssh ended 0, 255 or by a signal (the connection's end, as in the table of marks above) | nothing is stored: nobody answered |
 | nothing on stdout, and PowerShell's `ParserError` on stderr | `unsupported`, both say `POWERSHELL_TEXT`; no `loginShell` |
 | anything else | read as the probe's output |
 
@@ -1476,7 +1477,9 @@ profile's, the transport's, a killed tool's. cc creates a file it is told is abs
 **An operation whose client is killed by a signal the launcher did not send** (`docker`,
 `ssh`, the agent bridge) is `ETRANSPORT`, whatever is on stderr: nobody knows how far the
 script got. An `exec` over such a client (`SpawnPlan.client`) is the same `error` frame,
-without an `exitCode`. Both are then reaped by token, once.
+without an `exitCode`. Both are then reaped by token, once, unless the marks show that the
+command never started: an `ssh` client killed before the start mark, with nothing on
+stdout, reaps nothing.
 
 **A read that printed its header and then did not finish** is classified by
 what is on stderr:

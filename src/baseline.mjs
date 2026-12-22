@@ -129,8 +129,9 @@ const wrongShell = (probe, detail) => ({
 });
 
 // A login shell that ran nothing of ours still answered, with its own words and exit.
-// 255 and no exit at all are the connection's end: nobody answered.
-const refusalOf = (e) => (e?.reason === NOT_STARTED && e.exitCode !== null && e.exitCode !== 255
+// `verdict` (launcher/completion.mjs) tells that from a connection that ended first,
+// which is no answer, by the code of its error.
+const refusalOf = (e) => (e?.reason === NOT_STARTED && e.code === 'EUNKNOWN'
   ? { code: e.exitCode, stdout: '', stderr: e.stderr ?? '' } : null);
 
 /**
