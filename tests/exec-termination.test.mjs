@@ -411,6 +411,24 @@ test('marked: a timeout is 124, not a lost connection', async (t) => {
   assert.equal(r.reaps.length, 1);
 });
 
+// PINS: a `signal` frame ends an exec as that signal, not as a lost connection, though the
+// client dies with no end mark; it is reaped once.
+test('a signal frame on a client is an exit with that signal, reaped once', async (t) => {
+  for (const [name, plan, before] of [['marked', MARKED, START], ['unmarked', () => ({ client: true }), '']]) {
+    for (const signal of ['SIGTERM', 'SIGKILL']) {
+      const r = await rig(t, { plan });
+      await r.sh({ run: `${before}: > "$1/ready"; exec sleep 20` });
+      assert.ok(await r.ready());
+      await r.send({ type: 'signal', id: 'x', signal });
+      const end = await r.endOf('x');
+      assert.deepEqual([end.type, end.signal, end.timedOut], ['exit', signal, false], `${name} ${JSON.stringify(end)}`);
+      await r.exec('barrier', ['/bin/sh', '-c', `${before}${before && END(0)}`]);
+      assert.ok(await r.endOf('barrier'));
+      assert.equal(r.reaps.length, 1, name);
+    }
+  }
+});
+
 // PINS: without marks, a transport's client killed by somebody else is a lost connection,
 // reaped once; a child that is the command itself still answers its signal.
 test('a client killed by a signal we did not send is a lost connection', async (t) => {

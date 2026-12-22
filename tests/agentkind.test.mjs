@@ -52,6 +52,11 @@ test('an exec plan: argv verbatim, overlay env, --stdin only for a pipe', () => 
   assert.ok(s.args.includes('--stdin'));
 });
 
+// PINS: the child is a client, so one that somebody else killed is a lost connection.
+test('spawnPlan: the child is a transport\'s client', () => {
+  assert.equal(k.spawnPlan(CONFIG, req()).client, true);
+});
+
 // PINS: a frame env REPLACES, through `env -i --` on the far side — and the
 // `--` is load-bearing (a key like `-C` would otherwise be an env option).
 test('a frame env replaces through env -i --, with CC_REMOTE and the token last', () => {

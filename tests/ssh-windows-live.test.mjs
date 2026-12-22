@@ -429,20 +429,34 @@ test('a kill, an own 255 and a cut connection are told apart on a Windows host',
   }
 
   await t.test('a connection cut under a command is ETRANSPORT, and the command goes', async () => {
-    const pidfile = path.join(await tempDir(t), 'proxy');
-    const cli = [...rig.cli, '-o', 'ControlPath=none', '-o',
-      `ProxyCommand=${process.execPath} ${fileURLToPath(new URL('./cutProxy.mjs', import.meta.url))} %h %p ${pidfile}`];
-    const l = launch(t, { ...rig, cli }, '0');
+    const dir = await tempDir(t);
+    const throughProxy = (name) => [...rig.cli, '-o', 'ControlPath=none', '-o',
+      `ProxyCommand=${process.execPath} ${fileURLToPath(new URL('./cutProxy.mjs', import.meta.url))} %h %p ${path.join(dir, name)}`];
+    const cut = (name) => assert.ok(safeKill(Number(readFileSync(path.join(dir, name), 'utf8')), 'SIGKILL', { expect: 'cutProxy' }));
+    const [secs, control] = [`7${Date.now() % 1e8}`, `8${Date.now() % 1e8}`];
+    // The far pids of a sleep of that length, and with `then` also something done to each.
+    const sleeps = async (n, then = ':') => (await seen(`for d in /proc/[0-9]*; do c=$(tr "\\0" " " < "$d/cmdline" 2>/dev/null);`
+      + ` case "\${c% }" in *"sleep ${n}") case "$c" in *sh*) ;; *) echo "\${d#/proc/}"; ${then} ;; esac ;; esac; done`)).split('\n').filter(Boolean);
+    const running = async (n = secs) => String((await sleeps(n)).length);
+
+    // The control: the same cut of an operation whose loss nobody acts on.
+    t.after(() => sleeps(control, 'kill -9 "${d#/proc/}"'));
+    const unreaped = makeRunner(createSshTransport({ cli: throughProxy('control') }), CONFIG, 'known', { loginShell })({ script: `sleep ${control}; :` })
+      .then(() => null, e => e);
+    assert.ok(await settle(async () => (await running(control)) === '1', 15_000), 'the control runs');
+    cut('control');
+    assert.equal((await unreaped)?.code, 'ETRANSPORT');
+
+    const l = launch(t, { ...rig, cli: throughProxy('proxy') }, '0');
     await l.hello();
-    const secs = `7${Date.now() % 1e8}`;
-    const running = async () => (await seen(`for d in /proc/[0-9]*; do tr "\\0" " " < "$d/cmdline" 2>/dev/null; echo; done | grep -c "^[^ ]*sleep ${secs} *$"; :`)).trim();
     const ending = exec(l, 'cut', `echo up; sleep ${secs}; :`);
     await l.waitFor(f => f.id === 'cut' && f.type === 'stdout', { timeoutMs: 30_000 });
     assert.ok(await settle(async () => (await running()) === '1', 15_000), 'it runs');
-    assert.ok(safeKill(Number(readFileSync(pidfile, 'utf8')), 'SIGKILL', { expect: 'cutProxy' }));
+    cut('proxy');
     const { end, out } = await ending;
     assert.deepEqual([end.type, end.code, out], ['error', 'ETRANSPORT', 'up\n'], JSON.stringify(end));
     assert.ok(await settle(async () => (await running()) === '0', 15_000), l.stderr);
+    assert.equal(await running(control), '1', 'the control: a cut alone does not end it');
   });
 });
 

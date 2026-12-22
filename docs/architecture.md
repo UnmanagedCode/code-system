@@ -1969,7 +1969,7 @@ global.
   a local bash. With `cmd: true` it is a host whose shell is `cmd.exe`: `cmdReads`
   stops at the first newline and accepts only the guard, the starter and the terminal's
   starter, spelled out there and not imported, and `gitBash: false` leaves none to find. A shell killed by a signal makes the client
-  exit 0, as the real server does. Under `-tt` it has a
+  exit 0, as the real server does, and 255 with `windows: false`. Under `-tt` it has a
   console: `conhostLine` is the measured rule for what a console host does to the line,
   the far tty is `/dev/cons0` unless `tty` names another, and the client exits 0 for
   any command that ran, once nothing of its session is left; a login that fails gives 255. `relays: false` runs nothing but terminals.

@@ -61,6 +61,19 @@ const nulls = (buf) => buf.toString('utf8').split('\0').slice(0, -1);
 
 // ── the stand-in ─────────────────────────────────────────────────────
 
+// Invariant: a login shell that is itself killed gives what each kind of server gives.
+test('the stand-in answers 0 for a killed login shell on Windows, and 255 on Linux', async (t) => {
+  for (const [over, command, input, code] of [
+    [{}, 'kill -9 $$', '', 0],
+    [{ cmd: true }, CMD_STARTER_LINE, 'kill -9 $$\n', 0],
+    [{ windows: false }, 'kill -9 $$', '', 255],
+  ]) {
+    const stub = await stubWindowsSsh(t, over);
+    const res = spawnSync(stub.cli[0], ['me@box', command], { input });
+    assert.deepEqual([res.status, res.signal], [code, null], JSON.stringify(over));
+  }
+});
+
 test('the stand-in reproduces each measured row', () => {
   const rows = [
     // A run of n becomes n/2 rounded up, whatever follows.

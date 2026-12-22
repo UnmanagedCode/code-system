@@ -18,7 +18,9 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
 import { promises as fs } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -1520,21 +1522,37 @@ for (const [image, arm, mux] of [['debian', 'mux', true], ['debian', 'direct', f
 }
 
 for (const [arm, mux] of ARMS) {
-  // PINS that a terminal whose connection drops is a lost connection, never an exit code.
+  // PINS that a terminal whose connection drops is a lost connection, never an exit code,
+  // and that its program is REAPED: it ignores the hangup the lost tty gives it, and the
+  // same program under a plain `ssh -tt` that nobody reaps outlives the same cut.
   live(`pty: a connection dropped under a terminal is ETRANSPORT, and its program goes [${arm}]`, async (t, g) => {
     const target = await withSshTarget(t, g);
     if (mux) await target.transport().connect(target.config);
     const store = await storeFor(t, target);
     const l = launcherFor(t, store, target.sshEnv);
     await l.hello();
-    const marker = newMarker();
-    cleanMarkers(t, g.cli, target.name, [marker]);
-    openTerminal({ l, remoteId: 'alpha' }, 'c', ['sh', '-c', `echo "pid:$$:"; sleep ${marker}; :`]);
+    const [marker, control] = [newMarker(), newMarker()];
+    cleanMarkers(t, g.cli, target.name, [marker, control]);
+    const program = (m) => `trap "" HUP; echo "pid:$$:"; sleep ${m}; :`;
+
+    const [ssh, ...args] = JSON.parse(target.sshEnv);
+    const plain = spawn(ssh, [...args, '-tt', '-o', 'BatchMode=yes', '-o', 'ControlPath=none', '--', target.config.host, program(control)],
+      { stdio: ['pipe', 'pipe', 'ignore'] });
+    t.after(() => { plain.kill('SIGKILL'); });
+    const gone = once(plain, 'close');
+    let said = '';
+    plain.stdout.on('data', (b) => { said += b; });
+    assert.ok(await settle(() => /pid:\d+:/.test(said), 15_000), said);
+    await killSshdAbove(g, target, /pid:(\d+):/.exec(said)[1]);
+    await gone;
+
+    openTerminal({ l, remoteId: 'alpha' }, 'c', ['sh', '-c', program(marker)]);
     const [, pid] = await until(l, 'c', /pid:(\d+):/);
     await killSshdAbove(g, target, pid);
     const end = await answered(l, 'c');
     assert.deepEqual([end.type, end.code], ['error', 'ETRANSPORT'], JSON.stringify(end));
     assert.equal(await settle(async () => (await markerCount(g.cli, target.name, marker)) === 0, 20_000), true, l.stderr);
+    assert.ok(await markerCount(g.cli, target.name, control) > 0, 'the control: a cut alone does not end it');
   });
 }
 
