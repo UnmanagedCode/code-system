@@ -704,12 +704,68 @@ The ControlPath hash appends `\0password` or `\0key:<path>` when a credential is
 set (the password value is never hashed).
 
 The remote command is a **single argv element**: every token below quoted once
-with `shellQuote`, joined with spaces, **and prefixed with one space**, so the
+with `wireQuote`, joined with spaces, **and prefixed with one space**, so the
 string never begins with `'`. Win32-OpenSSH with Git for Windows' `bash.exe` as
 `DefaultShell` drops every argument after the first word of a command that
 begins with `'`; a POSIX login shell skips the blank, so Linux targets parse the
 same argv. `remoteCommand` in `kinds/ssh.mjs` is the one function that builds
-the string, for `spawnPlan`, `ptyPlan` and `reap` alike.
+the string, for `spawnPlan`, `ptyPlan`, `channelPlan` and `reap` alike.
+
+**One spelling, exact on every host this provider serves** (`wireQuote` and
+`remoteCommand` in `kinds/ssh.mjs`). It is `shellQuote`'s, except for these. A
+command with none of them has exactly `shellQuote`'s bytes.
+
+| In a word | Sent as | Why |
+|---|---|---|
+| a run of two or more backslashes | each one as `"\\"`, outside the single quotes: `a\\b` is `'a'"\\""\\"'b'` | Git Bash on Windows halves a run unless a `"` follows it directly; fish reads `\\` as an escape inside single quotes |
+| a backslash before a `'` or at the end of the word | the same | fish reads `\'` as an escape inside single quotes, so the quote would stay open and later text would run as commands |
+| a CR in any word | the whole command as one word of `/bin/sh -c 'set -- "$1" "$(printf "\r")"; eval "exec $1"' sh <command>`, in which each CR is `'"$2"'` | Git Bash ignores a literal CR in script text, and fish has no quoted `$( )` before 3.4 and misreads the quotes after one since |
+
+The login shell therefore needs single quotes, `"\\"` and `\'` outside quotes, and
+nothing else. bash, dash, BusyBox ash and fish are tested; fish was measured from
+2.7.1 to 4.0.2, and the CR form asks nothing of its version. The CR form costs one
+`/bin/sh` and one subshell on the target, for commands with a CR only.
+
+**A long command goes over stdin** (`commandDelivery` in `kinds/ssh.mjs`), because
+Git Bash silently keeps only the first 8,186 characters of a command string and
+may run them. Exec and file operations only:
+
+| Command string | Stored `baseline.windowsHost` | Sent |
+|---|---|---|
+| up to `WINDOWS_COMMAND_MAX` characters | any | as ssh's argument |
+| longer | `false` | as ssh's argument |
+| longer | `true`, or none yet | on stdin (`SpawnPlan.stdinHead`), behind the fixed command below |
+| over `LONG_COMMAND_MAX` bytes on stdin | `true`, or none yet | nothing: `error` `EUNKNOWN` naming the size and the limit |
+| a **terminal's**, longer than `WINDOWS_COMMAND_MAX` | `true`, or none yet | nothing: `error` `EUNKNOWN`. A terminal's stdin is its keyboard |
+
+```
+ '/bin/sh' '-c' 'set -- "$(head -c <bytes>)"; case $1 in *" #<token>") eval "exec $1";; esac; if command -v head >/dev/null; then echo "code-system: the command did not arrive whole"; else echo "code-system: a command this long needs head on the PATH of the login shell"; fi >&2; exit 125'
+```
+
+- `<bytes>` is the byte length of the command string plus ` #<token>`, and stdin
+  opens with exactly that. The token is `CC_EXEC_TOKEN`'s value.
+- A command that arrives cut has no token at its end: nothing runs, exit 125.
+- After it the command's stdin is as asked: end of input for `ignore`, the
+  payload or the open pipe for `pipe`.
+- `/bin/sh` parses the script, so the login shell needs no more than for every
+  other command: the fixed command asks no POSIX syntax of it. That does not make
+  tcsh supported (below).
+- **On a Linux target one argument is at most about 128 KiB** (the kernel's limit),
+  and two forms put the whole command text into one: a command with a CR in any
+  word, and a `shell` exec, whose text is `bash -lc`'s argument. Past it nothing
+  runs: exit 126, `Argument list too long`. An `argv` exec with no CR has the limit
+  per word only. With a stored `false` the command is ssh's own argument, so cc's
+  host refuses it first, in every form: `error` `EUNKNOWN`, `spawn E2BIG`.
+- **`head` must be on the login shell's `PATH`.** Without it nothing runs, and
+  exit 125 comes with a message that names `head`.
+- It costs a `/bin/sh`, a subshell and a `head` on the target, for these
+  commands only. On a Windows host the `/bin/sh` is one process start more than
+  the login shell parsing the script itself (inferred, not measured).
+- **BusyBox limit:** its `head -c` reads past its count, so a payload behind a
+  long command is lost there. That needs a `writeFile` to a path thousands of
+  characters long, off the channel, before the host has a verdict; the write
+  changes nothing and answers `ETRANSPORT` when the decoded data comes up short,
+  or `EUNKNOWN` with `base64`'s own message when what is left does not decode.
 
 The words, in order (each quoted, then joined; the wire string has the one
 leading space in front of the first):
@@ -726,12 +782,17 @@ leading space in front of the first):
 
 **`ssh` takes a SHELL STRING, not an argv, and this is the contract sentence a
 reader must not have to derive.** Everything after the destination is joined by
-ssh and **tokenized by the target's login shell**, which must therefore be
-POSIX-compatible in its handling of single quotes. That is the *only* layer of
-resolution in play, and everything past it is named **absolutely**:
+ssh and **tokenized by the target's login shell**, which must read the spelling
+above as a POSIX shell does. **tcsh is not supported**: it allows no newline inside
+quotes, so the baseline probe and the kill relay fail there. On a Windows host the
+string is rewritten and cut before that shell sees it, which the spelling and the
+stdin form above work around. Everything past the login shell is named
+**absolutely**:
 `/bin/sh` enters the working directory and `exec`s `/usr/bin/env`, which
 composes the environment, and the `shell` form's interpreter is `/bin/bash -lc`.
-**Neither side's `PATH` resolves anything.** The target needs a POSIX `/bin/sh`
+**Neither side's `PATH` resolves anything on the way to the command,** with one
+exception: a long command sent over stdin needs `head` on the login shell's
+`PATH`. The target needs a POSIX `/bin/sh`
 and an `env` that honours `-i` and `--`; there is no `--chdir`, which is GNU
 coreutils ≥ 8.28 only. The measurement behind the rule — a command split across argv
 elements losing its quoting and running as two commands — is in
@@ -766,7 +827,7 @@ trampoline, which `shift`s it off before `env` runs, and never begins with `-`.
 | `env` absent (`null`) | no `-i`: the target keeps its own PATH/HOME/toolchain, except that `cd` updates `PWD`/`OLDPWD` and a non-dash `/bin/sh` may change `SHLVL`. The two plumbing variables ride as `env` operands |
 | `env` supplied | `-i` — a **replacement**, as §5 requires. `CC_REMOTE` and `CC_EXEC_TOKEN` are the last entries, so the provider's binding beats a frame-supplied one |
 | `<command…>` | `argv` form: the argv verbatim. `shell` form: `/bin/bash -lc <shell>` — the same interpreter the baseline probe requires |
-| stdin | nothing in argv. `stdin:'ignore'` already gives ssh a closed stdin, and `'pipe'` is how `writeFile`'s payload arrives and EOF propagates |
+| stdin | nothing in argv. `stdin:'ignore'` already gives ssh a closed stdin, and `'pipe'` is how `writeFile`'s payload arrives and EOF propagates. A long command precedes both (above) |
 | `detached` | never. The remote command is not an OS descendant of the client, so a group kill does not reach it |
 
 **The held-open channel** ("The held-open channel" above) is one more dial, on a

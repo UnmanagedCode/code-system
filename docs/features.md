@@ -163,8 +163,8 @@ requirements: cc derives `stat`, `readDir`, `realpath`, `mkdir`, `removeTree`,
 target needs **GNU coreutils, GNU findutils and a POSIX shell**.
 
 An **ssh** target also needs a POSIX `/bin/sh` and a `/usr/bin/env` that accepts
-`-i` and `--` (BusyBox's does), and its login shell must handle POSIX single
-quotes. It does not need GNU `env --chdir`.
+`-i` and `--` (BusyBox's does), and its login shell must be a POSIX shell
+or fish; tcsh and csh are not supported. It does not need GNU `env --chdir`.
 
 **Windows (Win32-OpenSSH + Git for Windows).** An ssh target can be a Windows
 host when:
@@ -183,7 +183,10 @@ Known limits, found live:
 
 - A native Windows child may escape the `/proc`-based kill relay.
 - A forced `command=` in `authorized_keys` is broken under multiplexing, because Win32-OpenSSH keeps `SSH_ORIGINAL_COMMAND` stale across mux sessions.
-- A literal CR inside an argument is stripped (plain and multiplexed connections); every other string measured matched a local `/bin/sh -c` run. File contents are unaffected because they travel as base64.
+- Git Bash ignores a literal CR in **script text** (a shell command), as it does locally. Arguments, environment values, paths and file contents keep theirs.
+- Git Bash rewrites POSIX paths in the arguments of a **native Windows program** it starts (`git.exe` sees `/usr/bin` as `C:/…/Git/usr/bin`), as it does locally.
+- A command over 1 MiB is refused with an error that says so. The same limit holds for any ssh host until its card has been checked once. Put the data in a file or on stdin. A Linux host takes less, and nothing runs past its limit: about 128 KiB for any command once the card has been checked, and before that for a shell command or one with a CR in an argument. The errors are in `docs/protocol.md` → "`ssh` — what goes on the wire".
+- A terminal's command line is limited to about 8,000 characters, also until the host has been checked.
 - Terminals are untested.
 
 A **Docker** target specifically needs GNU coreutils and findutils, a POSIX

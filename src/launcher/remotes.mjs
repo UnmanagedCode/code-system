@@ -15,7 +15,11 @@ import { rootHidesDrives } from '../mirror.mjs';
 import { listRemoteIds, readRemote } from '../store.mjs';
 
 /**
- * @typedef {{remoteId:string|null, config:object, root:string|null, maxChannels?:unknown}} ResolvedRemote
+ * @typedef {{remoteId:string|null, config:object, root:string|null, maxChannels?:unknown,
+ *            windowsHost?:boolean}} ResolvedRemote
+ *
+ * `windowsHost` is the record's stored `baseline.windowsHost`; absent means not
+ * determined.
  *
  * `maxChannels` is the record's channel cap, RAW: the pool sanitises it
  * (`channelCapOf` in channel.mjs), so a hand-edited value never reaches growth
@@ -139,7 +143,10 @@ export class StoreRemoteSource {
       ok: true,
       // `maxChannels` PASSED THROUGH UNVALIDATED, exactly as `config` is; read
       // fresh per frame, which is what makes a changed cap apply with no relaunch.
-      remote: { remoteId, config: rec.config ?? {}, root: null, maxChannels: rec.maxChannels },
+      remote: {
+        remoteId, config: rec.config ?? {}, root: null, maxChannels: rec.maxChannels,
+        windowsHost: rec.baseline?.windowsHost,
+      },
     };
   }
 

@@ -30,6 +30,7 @@ import { SCHEMA } from '../src/store.mjs';
 import { ChannelPool } from '../src/launcher/channel.mjs';
 import { readFileOp, writeFileOp } from '../src/launcher/fileops.mjs';
 import { assertCutWritesLeaveTarget } from './cutRows.mjs';
+import { HOSTILE, batches, randomWords, tracingWords } from './hostileWords.mjs';
 import { LSTAT, bareShellCount, blockingFifo } from './liveChannel.mjs';
 import { cutOutputTransport, cutTransport } from './cutTransport.mjs';
 import { Launcher, tempStore, writeRecord } from './helpers.mjs';
@@ -1295,6 +1296,118 @@ live('channel: a 1 MiB write takes its own exec, and it and the read are byte-ex
   assert.equal(pool.stats().admitted, 0, 'the write was not put on a channel');
   assert.deepEqual((await readFileOp(runner, { path: '/tmp/cc-big' })).data, data);
 });
+
+// ── the command string's spelling ────────────────────────────────────
+
+// PINS that the one spelling every host gets is still exact on a real Linux
+// sshd: backslash runs, both quotes and a CR, as argv and as an environment value.
+live('hostile words reach a real host byte-exact, as argv and in the environment', async (t, g) => {
+  const target = await withSshTarget(t, g);
+  const l = launcherFor(t, await storeFor(t, target), target.sshEnv);
+  await l.hello();
+  const words = [
+    ...Array.from({ length: 6 }, (_, i) => '\\'.repeat(i + 1)).flatMap(r => [r, `${r}a`, `${r}"`, `${r}'`, `${r}$HOME`, `${r}\n`]),
+    'a\rb', '\r\n', '\\\\\r', '`id`', '*', 'é😀',
+  ];
+  l.send({ type: 'exec', id: 'a', remoteId: 'alpha', cwd: '/', argv: ['printf', '%s\\0', ...words], stdin: 'ignore' });
+  assert.equal((await l.waitFor(f => f.type === 'exit' && f.id === 'a')).code, 0, textOf(l.frames, 'a', 'stderr'));
+  assert.deepEqual(textOf(l.frames, 'a').split('\0').slice(0, -1), words);
+
+  const env = Object.fromEntries(words.map((w, i) => [`V${i}`, w]));
+  l.send({ type: 'exec', id: 'e', remoteId: 'alpha', cwd: '/', argv: ['/usr/bin/env', '-0'], env, stdin: 'ignore' });
+  assert.equal((await l.waitFor(f => f.type === 'exit' && f.id === 'e')).code, 0, textOf(l.frames, 'e', 'stderr'));
+  assert.deepEqual(textOf(l.frames, 'e').split('\0').filter(v => /^V\d+=/.test(v)), words.map((w, i) => `V${i}=${w}`));
+});
+
+// PINS that the way round the Windows limit is safe before the host is known: a
+// Linux host with no stored verdict gets a long command whole, and the command
+// reads end of input.
+live('a long command arrives whole on a host with no windowsHost verdict', async (t, g) => {
+  const target = await withSshTarget(t, g);
+  const l = launcherFor(t, await storeFor(t, target), target.sshEnv);
+  await l.hello();
+  const words = Array.from({ length: 60 }, (_, i) => `${i}:`.padEnd(1_000, '\\'));
+  l.send({
+    type: 'exec', id: 'n', remoteId: 'alpha', cwd: '/', stdin: 'ignore',
+    argv: ['/bin/sh', '-c', 'cat; printf "%s\\0" "$@"', 'sh', ...words],
+  });
+  assert.equal((await l.waitFor(f => f.type === 'exit' && f.id === 'n')).code, 0, textOf(l.frames, 'n', 'stderr'));
+  assert.deepEqual(textOf(l.frames, 'n').split('\0').slice(0, -1), words);
+});
+
+// PINS that a long command asks no more of the login shell than a short one: under
+// real fish and tcsh, which are not POSIX shells, it arrives whole with no stored
+// verdict, sits in the process tree where a short one does, and the kill relay
+// still finds and ends it. bash is the control. NO RELAY UNDER tcsh: it allows no
+// newline inside quotes, so the relay's script fails there for every command, and
+// so does the baseline probe, which is what refuses such a host.
+for (const shell of ['/bin/bash', '/usr/bin/fish', '/bin/tcsh']) {
+  live(`a long command works under the login shell ${shell}`, async (t, g) => {
+    const target = await withSshTarget(t, g);
+    const set = await inTarget(g.cli, target.name, `usermod -s ${shell} root && getent passwd root`);
+    assert.ok(set.stdout.trim().endsWith(`:${shell}`), `${set.stdout}${set.stderr}`);
+    const l = launcherFor(t, await storeFor(t, target), target.sshEnv);
+    await l.hello();
+    const words = Array.from({ length: 20 }, (_, i) => `${i}:\\\\\r`.padEnd(1_000, 'x'));
+    const send = (id, script, rest) => l.send({
+      type: 'exec', id, remoteId: 'alpha', cwd: '/', stdin: 'ignore', argv: ['/bin/sh', '-c', script, 'sh', ...rest],
+    });
+    const done = async (id) => {
+      const end = await l.waitFor(f => f.id === id && (f.type === 'exit' || f.type === 'error'));
+      assert.equal(end.code, 0, `${JSON.stringify(end)} ${textOf(l.frames, id, 'stderr')}`);
+      return textOf(l.frames, id);
+    };
+    send('n', 'cat; printf "%s\\0" "$@"', words);
+    assert.deepEqual((await done('n')).split('\0').slice(0, -1), words);
+
+    const parent = 'cat "/proc/$PPID/comm"; :';
+    send('short', parent, []);
+    send('long', parent, words);
+    assert.equal(await done('long'), await done('short'), 'the same parent as a short command has');
+    if (shell === '/bin/tcsh') return;
+
+    const marker = newMarker();
+    cleanMarkers(t, g.cli, target.name, [marker]);
+    send('s', `sleep ${marker}; :`, words);
+    assert.ok(await settle(async () => (await markerCount(g.cli, target.name, marker)) > 0), 'it runs');
+    l.send({ type: 'signal', id: 's', signal: 'SIGKILL', processGroup: true });
+    await l.waitFor(f => f.id === 's' && f.type === 'exit');
+    assert.ok(await settle(async () => (await markerCount(g.cli, target.name, marker)) === 0), l.stderr);
+  });
+}
+
+// PINS the one spelling under every login shell this provider serves, with the real
+// programs: words arrive exact, several awkward ones to a command, and no text of
+// a word is ever run. fish is the one that reads backslashes inside single quotes.
+// COMMANDS WITH NO CR GO SEPARATELY: one CR in a command nests all its words, so the
+// login shell never sees the spelling of the others.
+for (const [shell, image] of [
+  ['/bin/bash', 'debian'], ['/bin/dash', 'debian'], ['/usr/bin/fish', 'debian'], ['/bin/ash', 'alpine'],
+]) {
+  live(`hostile and random words are exact, and never evaluated, under the login shell ${shell}`, async (t, g) => {
+    const target = await withSshTarget(t, g, { image });
+    const set = await inTarget(g.cli, target.name, `sed -i '/^root:/s,:[^:]*$,:${shell},' /etc/passwd && grep ^root: /etc/passwd`);
+    assert.ok(set.stdout.trim().endsWith(`:${shell}`), `${set.stdout}${set.stderr}`);
+    await target.transport().connect(target.config);
+    const l = launcherFor(t, await storeFor(t, target), target.sshEnv);
+    await l.hello();
+    const trace = '/tmp/cc-evaluated';
+    const all = [...HOSTILE, ...tracingWords(trace), ...randomWords(3000)];
+    const groups = [
+      ['a\\'], ['a\\', 'b'], ['a\\', `; touch ${trace}; `, 'b\\'],
+      ...batches(all.filter(w => !w.includes('\r'))),
+      ...batches(all.filter(w => w.includes('\r'))),
+    ];
+    for (const [i, words] of groups.entries()) {
+      l.send({ type: 'exec', id: `w${i}`, remoteId: 'alpha', cwd: '/', argv: ['printf', '%s\\0', ...words], stdin: 'ignore' });
+      const end = await l.waitFor(f => f.id === `w${i}` && (f.type === 'exit' || f.type === 'error'));
+      assert.equal(end.code, 0, `${JSON.stringify(end)} ${textOf(l.frames, `w${i}`, 'stderr')}`);
+      assert.deepEqual(textOf(l.frames, `w${i}`).split('\0').slice(0, -1), words);
+    }
+    const left = await inTarget(g.cli, target.name, `[ -e ${trace} ] && echo RAN || echo CLEAN`);
+    assert.equal(left.stdout, 'CLEAN\n');
+  });
+}
 
 // ── registration, and the count proof ────────────────────────────────
 

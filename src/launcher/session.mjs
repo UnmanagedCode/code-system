@@ -15,7 +15,7 @@ import {
 import { admits } from './admission.mjs';
 import { readFileOp, shellQuote, writeFileOp } from './fileops.mjs';
 import { HOST_LINE, windowsHostFrom } from './hostos.mjs';
-import { makeRunner } from './run.mjs';
+import { feedStdin, makeRunner, stdinFor } from './run.mjs';
 import { Terminals } from './terminal.mjs';
 import { withinRoot } from './remotes.mjs';
 
@@ -278,6 +278,7 @@ export class Session {
       stdinMode,
       remoteId: remote?.remoteId ?? null,
       token,
+      windowsHost: remote?.windowsHost,
     };
 
     // THE HELD-OPEN CHANNEL, when this frame is one of cc's own derivations.
@@ -300,7 +301,7 @@ export class Session {
         cwd: plan.cwd,
         env: plan.env ?? undefined,
         detached: plan.detached === true,
-        stdio: [stdinMode, 'pipe', 'pipe'],
+        stdio: [stdinFor(plan, stdinMode), 'pipe', 'pipe'],
       });
     } catch (e) {
       // spawn throws SYNCHRONOUSLY for an invalid argument (a NUL byte in an
@@ -336,6 +337,7 @@ export class Session {
       killGraceMs: typeof f.killGraceMs === 'number' ? f.killGraceMs : DEFAULT_KILL_GRACE_MS,
     };
     this.#execs.set(id, state);
+    if (plan.stdinHead) feedStdin(child, { head: plan.stdinHead, end: stdinMode === 'ignore' });
 
     child.stdout?.on('data', (b) => {
       if (state.head.length < HEAD_BYTES) state.head = (state.head + b.toString('utf8')).slice(0, HEAD_BYTES);
@@ -719,6 +721,7 @@ export class Session {
       channels: this.#channels,
       // Captured at open: a file op uses the cap its frame resolved.
       maxChannels: remote?.maxChannels,
+      windowsHost: remote?.windowsHost,
       onLost: () => void this.#reap(op),
     });
     return { op, runner };
