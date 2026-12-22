@@ -43,11 +43,11 @@ export const CHANNEL_ENV = 'CODE_SYSTEM_CHANNEL';
 // `writeFile` for as long as its transfer takes. Most admitted ops are either
 // fast and silent (`mkdir`, `chmod`, `rm -d`, `unlink`, `ln`) or slow and
 // progressively NOISY (`find` over a very large directory, a large `readFile`'s
-// base64). A `writeFile` is neither: between the ready marker and the sentinel
-// it emits ZERO bytes on either stream BY CONSTRUCTION, because the whole
-// transfer is on stdin. So `#releasePayload` feeds host-side write progress to
-// this same timer — see there for why an output-only timer would kill a healthy
-// write.
+// base64). A `writeFile` is neither: between the ready marker and its completion
+// line a successful one emits ZERO bytes on either stream BY CONSTRUCTION,
+// because the whole transfer is on stdin. So `#releasePayload` feeds host-side
+// write progress to this same timer — see there for why an output-only timer
+// would kill a healthy write.
 //
 // ANCHORED AT BOTH ENDS. The measured medians are 2–7 ms, and the largest payload
 // the protocol permits (`MAX_FILE_BYTES`, 32 MiB) transfers in well under a
@@ -697,9 +697,9 @@ export class ChannelPool {
    * WATCHDOG on every accepted chunk and on every drain.
    *
    * THE WATCHDOG WOULD OTHERWISE BE STRUCTURALLY BLIND TO THIS PHASE. Between
-   * the ready marker and the sentinel a `writeFile` emits ZERO bytes on either
-   * stream by construction — the whole transfer is on stdin — so an output-only
-   * timer measures the far side's *silence* while it is in fact reading as fast
+   * the ready marker and its completion line a successful `writeFile` emits ZERO
+   * bytes on either stream by construction — the whole transfer is on stdin — so
+   * an output-only timer measures the far side's *silence* while it is in fact reading as fast
    * as it can. On a slower daemon than the one `CHANNEL_IDLE_MS` was measured
    * against, a large write would then be killed mid-`base64 -d`, and for an
    * `exclusive` write that can leave a PARTIAL NEW FILE: worse than a spurious

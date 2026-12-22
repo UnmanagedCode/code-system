@@ -1196,8 +1196,8 @@ worst pathological `readDir`.
 for as long as a transfer takes.** Most admitted ops are either fast and silent (`mkdir`, `chmod`,
 `rm -d`, `unlink`, `ln`) or slow and progressively noisy (`find` over a very
 large directory, a large `readFile`'s base64). A `writeFile` is neither: between
-the ready marker and the sentinel it emits **zero bytes on either stream by
-construction**, because the whole transfer is on stdin. An output-only timer is
+the ready marker and its completion line a successful one emits **zero bytes on
+either stream by construction**, because the whole transfer is on stdin. An output-only timer is
 therefore structurally blind to exactly the phase that takes longest, and on a
 daemon slower than the localhost this constant was measured against it would kill
 a healthy, progressing write. So the payload goes out one pipe buffer at a time
@@ -1214,11 +1214,11 @@ may remain. The cleanups in
 `buildWriteScript` run on a failed step, not on a SIGKILL. The whole table is in
 `docs/protocol.md` → "What an abandoned write leaves behind".
 
-**The residual silent window is bounded and does not grow with the payload.**
-After the host writes its last byte there is genuinely no signal left but the
-sentinel, and the far side still has whatever the kernel pipes hold — at most two
-pipe buffers — to decode. That tail is the same for a 1 KiB write and a 32 MiB
-one, which is why bounding the *transfer* is the whole of what this needs.
+**The residual silent window is bounded.** After the host writes its last byte
+the only signals left are the completion line and the sentinel, and the far side
+still has whatever the kernel pipes hold — at most two pipe buffers — to decode.
+A plain write then also copies its staged file over the target, a local copy that
+grows with the payload; the other modes' tail does not.
 
 **`CHANNEL_IDLE_MS` is anchored at both ends.** The measured medians are 2–7 ms,
 and the largest payload the protocol permits (`MAX_FILE_BYTES`) transfers in well
