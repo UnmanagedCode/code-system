@@ -84,7 +84,7 @@ async function rig(t, poolOpts = {}, sessionOpts = {}) {
     },
     async reachability() { return { connected: true, detail: 'fake', fingerprint: 'fake:1' }; },
     // A test that needs the reap to do something replaces `rig().reap`.
-    async reap(config, handle) { await out.reap(config, handle); },
+    async reap(config, handle) { return out.reap(config, handle); },
   };
   const pool = poolOpts === null ? null
     : new ChannelPool({ transport, maxPerTarget: 1, lingerMs: 60_000, ...poolOpts });
@@ -226,6 +226,48 @@ test('a dispatched channel exec is not aborted by close — it is reaped as befo
     && existsSync(r.at('made')));
   assert.equal(await until(() => r.of('e').length > 0, 300), null, 'no ETRANSPORT, and no frame at all, for the id');
   assert.equal(r.reaps.length, 1, 'reaped exactly once');
+});
+
+// PINS that the one-reap rule holds for a dispatched channel exec and for a file
+// operation too: a second trigger joins the reap under way, and only one that ended
+// nothing is followed by another.
+test('a channel exec and a file operation get one reap, and one more only if it ended nothing', async (t) => {
+  for (const [ended, reaps] of [[1, 1], [0, 2]]) {
+    const r = await rig(t);
+    const calls = [];
+    r.reap = (_config, handle) => { const p = Promise.withResolvers(); calls.push({ handle, ...p }); return p.promise; };
+    await r.set('slow');
+    await r.send(mkdirFrame('e', r.at('made')));
+    assert.ok(await until(() => r.pool.stats().carried >= 1), 'the exec was dispatched');
+    await r.send({ type: 'signal', id: 'e', signal: 'SIGTERM' });
+    await r.send({ type: 'signal', id: 'e', signal: 'SIGKILL' });
+    await r.send({ type: 'close', id: 'e' });
+    assert.equal(calls.length, 1, 'one under way');
+    calls[0].resolve(ended);
+    await until(() => calls.length > 1, 100);
+    assert.equal(calls.length, reaps);
+    for (const c of calls) c.resolve(1);
+    await r.clear('slow');
+
+    // A file operation has two triggers as well: its `close`, and its channel dying.
+    const u = await rig(t, { idleMs: 300 });
+    const seen = [];
+    u.reap = (_config, handle) => { const p = Promise.withResolvers(); seen.push({ handle, ...p }); return p.promise; };
+    await stall(u, 'base64');
+    await fs.writeFile(u.at('file'), 'content');
+    await u.set('slow-a');
+    await u.send({ type: 'readFile', id: 'f', remoteId: 'alpha', path: u.at('file') });
+    await running(u, 'a');
+    await u.send({ type: 'close', id: 'f' });
+    assert.equal(seen.length, 1);
+    assert.ok(await until(() => u.pool.stats().live === 0), 'the channel died under it');
+    assert.equal(seen.length, 1, 'which joined');
+    seen[0].resolve(ended);
+    await until(() => seen.length > 1, 100);
+    assert.equal(seen.length, reaps);
+    for (const c of seen) c.resolve(1);
+    await u.clear('slow-a');
+  }
 });
 
 // PINS EMITTER/READER PARITY and SILENCE WHEN IDLE: interim lines appear only

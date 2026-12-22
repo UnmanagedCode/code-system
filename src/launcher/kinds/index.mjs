@@ -86,7 +86,8 @@ import { CHANNEL_CAP } from '../channel.mjs';
  *   `ctx.remoteId` is the remote being probed. A kind whose config does not
  *   name its target (`agent`: the target is whichever machine dialled in for
  *   that remote) reads it; `docker` and `ssh` ignore it.
- * @property {(config:object, handle:ExecHandle) => Promise<void>} reap
+ * @property {(config:object, handle:ExecHandle) => Promise<number>} reap
+ *   Resolves to how many processes it ended; 0 when there was nothing to end.
  *   MAY THROW. A kind that cannot prove its relay reached the far side must say
  *   so rather than return quietly — "nothing was killed" and "the kill could not
  *   run" are indistinguishable from the core, and only one of them is a leak.

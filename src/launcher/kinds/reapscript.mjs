@@ -16,6 +16,18 @@ export const TOKEN_VAR = 'CC_EXEC_TOKEN';
 
 export const REAP_TAG = 'CCREAP';
 
+/**
+ * How many processes a relay's answer says it ended, or null when it holds no whole
+ * success line: that one is not proved to have run.
+ * @param {string} stdout
+ * @returns {number|null}
+ */
+export function reapedCount(stdout) {
+  const m = OK_LINE.exec(stdout);
+  return m ? Number(m[1]) : null;
+}
+const OK_LINE = new RegExp(`^${REAP_TAG} ok (\\d+) \\d+\\n`);
+
 // SIGKILL every process on the far side whose environment carries this exec's
 // token. Uses only `tr` (in §1's POSIX baseline) and shell built-ins — no
 // `grep`, and no `ps`, which node:24-slim does not have.

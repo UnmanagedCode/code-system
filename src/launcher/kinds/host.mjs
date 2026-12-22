@@ -166,6 +166,6 @@ export function createHostTransport({
     // A host child IS our OS descendant, so killing its group — which the core
     // already does before calling this — suffices. `docker` and `ssh` implement
     // it for real (a token scan on the far side, both from kinds/reapscript.mjs).
-    async reap() {},
+    async reap() { return 0; },
   };
 }

@@ -6,9 +6,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { REAP_TAG, TOKEN_VAR, buildSessionReapScript } from '../src/launcher/kinds/reapscript.mjs';
+import { REAP_TAG, TOKEN_VAR, buildReapScript, buildSessionReapScript, reapedCount } from '../src/launcher/kinds/reapscript.mjs';
 import { settle } from './dockerFixture.mjs';
 import { safeKill } from './helpers.mjs';
 
@@ -69,4 +69,20 @@ test('the session reap answers blind, exit 3, when it can read no environ at all
     { encoding: 'utf8', env: { PATH: '/nonexistent' } });
   assert.equal(r.status, 3);
   assert.equal(r.stdout, `${REAP_TAG} blind\n`);
+});
+
+// PINS: only a whole success line counts as an answer, and its first number is how many
+// processes were ended. A cut or blind answer proves nothing, which is not "none".
+test('reapedCount reads a whole success line and nothing else', () => {
+  for (const [stdout, want] of [
+    [`${REAP_TAG} ok 0 7\n`, 0], [`${REAP_TAG} ok 12 40\n`, 12],
+    [`${REAP_TAG} ok 1`, null], [`${REAP_TAG} ok 1 4`, null], [`${REAP_TAG} blind\n`, null], ['', null], [`x${REAP_TAG} ok 1 4\n`, null],
+  ]) assert.equal(reapedCount(stdout), want, JSON.stringify(stdout));
+});
+
+// PINS the exact bytes a Linux ssh host, a container and an agent are sent.
+test('the scripts every other target gets do not change by accident', () => {
+  const sum = (s) => createHash('sha256').update(s).digest('hex');
+  assert.equal(sum(buildReapScript('0123456789abcdef01234567')), '06beb849a8828ae108b4bc9d092e16bf4d48577c7af798f8a9e83b942ce44b68');
+  assert.equal(sum(buildSessionReapScript('0123456789abcdef01234567', '42')), '75b9df775f81a327337fa923d3edf4582ea21f4e20d0beba7716b812152ff896');
 });

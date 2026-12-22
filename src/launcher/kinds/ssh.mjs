@@ -41,7 +41,7 @@ import { shellQuote } from '../fileops.mjs';
 // descendant).
 import { CMD_SHELL, NO_GIT_BASH, NO_GIT_BASH_TEXT, changedShellText, cmdShellText, isWindows } from '../hostos.mjs';
 import { PTY_INPUT_WINDOW_BYTES } from '../protocol.mjs';
-import { REAP_TAG, TOKEN_VAR, reapScriptFor } from './reapscript.mjs';
+import { REAP_TAG, TOKEN_VAR, reapScriptFor, reapedCount } from './reapscript.mjs';
 import { PTY_ENV_BIN } from './ptyscript.mjs';
 
 // THE ONE PLACE an ssh remote command string is made. Every builder hands it
@@ -1456,7 +1456,7 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
     // the same module (kinds/reapscript.mjs).
     async reap(config, handle) {
       const dest = destFor(config);
-      if (!dest || !handle?.token) return;
+      if (!dest || !handle?.token) return 0;
       let controlPath;
       try { controlPath = controlPathFor(config); }
       catch (e) { throw new Error(`reap could not address '${dest}': ${e instanceof Error ? e.message : e}`); }
@@ -1474,7 +1474,8 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
       // From here the two are identical — no kills, exit 0 — and the difference
       // is a leaked far-side subtree versus a clean shutdown. So this throws,
       // and session.#reap REPORTS it without taking the connection down.
-      if (res.code === 0 && res.stdout.startsWith(`${REAP_TAG} ok `)) return;
+      const ended = reapedCount(res.stdout);
+      if (res.code === 0 && ended !== null) return ended;
 
       // THE ONE BENIGN FAILURE: the host is not there, so its processes went
       // with it. Recognised through the SAME classifier the exec path uses, so
@@ -1483,7 +1484,7 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
       const verdict = this.classifyFailure(config, {
         code: res.code ?? 1, stdout: res.stdout, stderr: res.stderr,
       });
-      if (verdict?.code === 'ENOREMOTE') return;
+      if (verdict?.code === 'ENOREMOTE') return 0;
 
       const why = res.stdout.startsWith(`${REAP_TAG} blind`)
         ? 'the target could not read any /proc/<pid>/environ (no `tr`, or no readable /proc)'
