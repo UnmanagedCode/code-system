@@ -30,8 +30,9 @@ import { makeRunner } from '../src/launcher/run.mjs';
 import { SCHEMA } from '../src/store.mjs';
 import { readDirsArgv } from './ccReadDirs.mjs';
 import { assertCutWritesLeaveTarget } from './cutRows.mjs';
-import { cutTransport } from './cutTransport.mjs';
+import { cutOutputTransport, cutTransport } from './cutTransport.mjs';
 import { Launcher, tempStore, writeRecord } from './helpers.mjs';
+import { assertUnfinishedReadsRefused } from './readRows.mjs';
 import { PTY_LIVE_ROWS, framesOf, openTerminal } from './ptyLiveRows.mjs';
 import {
   countingShim, inContainer, markerCount, resolveDockerCli, run, settle, skipUnlessDocker,
@@ -1149,6 +1150,28 @@ live('a write whose payload is cut leaves the target alone, on the channel', asy
   };
   await assertCutWritesLeaveTarget(makeRunner(tr, { container: box }, 'alpha'), cut);
   for (const p of pools) assert.equal(p.stats().carried, 1, 'the write rode the channel');
+});
+
+// ── a read that fails or is cut short ────────────────────────────────
+
+// PINS that over the real `docker exec` a failed or shortened read is refused,
+// and a whole one is exact.
+live('a read that fails or is cut short is refused, one exec per op', async (t, d) => {
+  const box = await withContainer(t, d.cli);
+  const tr = createDockerTransport({ cli: d.cli });
+  const runner = (transport) => makeRunner(transport, { container: box }, 'alpha');
+  await assertUnfinishedReadsRefused(runner(tr), (n) => runner(cutOutputTransport(tr, n)));
+});
+
+// PINS the same for a failed read on the held-open channel.
+live('a read that fails is refused on the channel', async (t, d) => {
+  const box = await withContainer(t, d.cli);
+  const tr = createDockerTransport({ cli: d.cli });
+  const pool = new ChannelPool({ transport: tr });
+  t.after(() => pool.close());
+  await assertUnfinishedReadsRefused(makeRunner(tr, { container: box }, 'alpha', { channels: pool }), null);
+  // mktemp, the write, four reads, rm.
+  assert.equal(pool.stats().carried, 7, 'every op rode the channel');
 });
 
 // ── terminals ────────────────────────────────────────────────────────

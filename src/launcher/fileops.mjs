@@ -36,6 +36,7 @@ export function shellQuote(s) {
 // The header the read script prints before the payload, so a host-side parse
 // never has to guess where `stat`'s output ends and the file's bytes begin.
 const STAT_TAG = 'CCSTAT';
+const HEADER = new RegExp(`^${STAT_TAG} ([0-9a-f]+) (\\d+) (\\d+)$`);
 
 // HOW OUR OWN REFUSALS ARE CLASSIFIED, and why not by stderr text.
 //
@@ -75,11 +76,13 @@ function refuseLine(nonce, code, fmt, arg) {
   return `printf '${ERR_TAG}-${nonce} ${code}\\n${fmt}\\n' ${arg} >&2; exit 2`;
 }
 
-// The last thing a write script prints, carrying the call's nonce: the write's
-// only proof that the script reached its end. Exit status 0 is not proof,
-// because some ssh servers (Win32-OpenSSH) report it for a script killed by
-// SIGKILL.
+// The completion mark, carrying the call's nonce. Exit status 0 is not proof
+// that a script reached its end, because some ssh servers (Win32-OpenSSH) report
+// it for one killed by SIGKILL. A write prints the mark as its last line. A read
+// puts it in the payload's byte stream behind the file's bytes, ahead of the
+// encoder, so that its arrival also proves `tail` and every later stage.
 const DONE_TAG = 'CCDONE';
+const doneMark = (nonce) => `${DONE_TAG}-${nonce}`;
 
 let tmpSeq = 0;
 
@@ -101,6 +104,7 @@ export function buildReadScript({ path, offset = 0, length = null, maxBytes = MA
     ? `want=$((size - ${off})); if [ "$want" -lt 0 ]; then want=0; fi`
     : `want=${Math.max(0, Math.trunc(length))}`;
   const refuse = (code, fmt, arg) => refuseLine(nonce, code, fmt, arg);
+  const mark = doneMark(nonce);
   return [
     'LC_ALL=C; export LC_ALL',
     `p=${p}`,
@@ -118,9 +122,10 @@ export function buildReadScript({ path, offset = 0, length = null, maxBytes = MA
     wantExpr,
     // Refused BEFORE a byte is transferred.
     `if [ "$want" -gt ${maxBytes} ]; then ${refuse('EFBIG', `%s bytes requested, above the ${maxBytes}-byte protocol cap`, '"$want"')}; fi`,
-    `printf '${STAT_TAG} %s %s\\n' "$mode" "$size"`,
-    `if [ "$want" -gt 0 ]; then tail -c +${off + 1} -- "$p" | head -c "$want" | base64 | tr -d '\\n'; fi`,
-    `printf '\\n'`,
+    `printf '${STAT_TAG} %s %s %s\\n' "$mode" "$size" "$want"`,
+    // Nothing follows the pipeline, so the script's status is `base64`'s own.
+    `if [ "$want" -gt 0 ]; then { tail -c +${off + 1} -- "$p" && printf '${mark}'; }`
+      + ` | head -c $((want + ${mark.length})) | base64; fi`,
   ].join('\n');
 }
 
@@ -244,7 +249,7 @@ export function buildWriteScript({ path, bytes, mode = null, atomic = false, exc
     );
   }
   // Reached only past every step above, each of which exits on failure.
-  lines.push(`printf '${DONE_TAG}-${nonce}\\n'`);
+  lines.push(`printf '${doneMark(nonce)}\\n'`);
   return lines.join('\n');
 }
 
@@ -282,6 +287,29 @@ function refuse(stderr, exitCode, nonce, fallbackMessage) {
   return new ProtocolError(code, detail, { exitCode, stderr: text });
 }
 
+// The file's bytes out of the encoded payload, or `null` when the whole range is
+// not proven to have arrived: either `want` bytes and more behind them, or the
+// mark at the end of what came, which is a real short read.
+function completePayload(encoded, want, nonce) {
+  if (want === 0) return Buffer.alloc(0);
+  const mark = Buffer.from(doneMark(nonce));
+  // The decoder ignores the line breaks `base64` wraps with.
+  const got = Buffer.from(encoded.toString('latin1'), 'base64');
+  if (got.length >= want + mark.length) return got.subarray(0, want);
+  const end = got.length - mark.length;
+  return end >= 0 && got.subarray(end).equals(mark) ? got.subarray(0, end) : null;
+}
+
+// Never `ENOENT`: the script has already seen the file, and cc reads that code
+// as "absent" and may create it, while stderr noise can easily contain the text.
+function unfinishedRead(path, exitCode, stderr) {
+  const text = String(stderr ?? '');
+  const said = text.trim();
+  const code = classifyStderr(text) === 'EACCES' ? 'EACCES' : said ? 'EUNKNOWN' : 'ETRANSPORT';
+  return new ProtocolError(code, `read of '${path}' did not complete${said ? `: ${said}` : ''}`,
+    { exitCode, stderr: text });
+}
+
 /**
  * @param {(req:{script:string, stdinData?:Buffer|null}) => Promise<{code:number, stdout:Buffer, stderr:string}>} runExec
  * @returns {Promise<{size:number, mode:number, isBinary:boolean, data:Buffer}>}
@@ -290,24 +318,22 @@ export async function readFileOp(runExec, { path, offset = 0, length = null, sig
   const nonce = makeNonce();
   const script = buildReadScript({ path, offset, length, nonce });
   const { code, stdout, stderr } = await runExec({ script, signal });
-  if (code !== 0) throw refuse(stderr, code, nonce, `read of '${path}' failed with exit ${code}`);
-
-  const buf = Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout));
-  const nl = buf.indexOf(0x0a);
-  const header = (nl === -1 ? buf : buf.subarray(0, nl)).toString('utf8');
-  const parts = header.split(' ');
-  if (parts[0] !== STAT_TAG || parts.length < 3) {
-    throw new ProtocolError('EUNKNOWN', `read of '${path}' produced an unreadable header: ${header.slice(0, 120)}`,
+  const out = Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout));
+  const nl = out.indexOf(0x0a);
+  const head = HEADER.exec(out.subarray(0, Math.max(nl, 0)).toString('utf8'));
+  if (!head) {
+    // A refusal of our own keeps its code even when it arrives with exit 0.
+    if (code !== 0 || readTag(stderr, nonce).code) {
+      throw refuse(stderr, code, nonce, `read of '${path}' failed with exit ${code}`);
+    }
+    throw new ProtocolError('EUNKNOWN',
+      `read of '${path}' produced an unreadable header: ${out.subarray(0, 120).toString('utf8')}`,
       { exitCode: code, stderr: String(stderr ?? '') });
   }
-  const mode = parseInt(parts[1], 16);
-  const size = Number.parseInt(parts[2], 10);
-  if (!Number.isFinite(mode) || !Number.isFinite(size)) {
-    throw new ProtocolError('EUNKNOWN', `read of '${path}' produced an unreadable stat: ${header.slice(0, 120)}`,
-      { exitCode: code, stderr: String(stderr ?? '') });
-  }
-  const payload = nl === -1 ? '' : buf.subarray(nl + 1).toString('utf8').trim();
-  const data = payload === '' ? Buffer.alloc(0) : Buffer.from(payload, 'base64');
+  const mode = parseInt(head[1], 16);
+  const size = Number(head[2]);
+  const data = completePayload(out.subarray(nl + 1), Number(head[3]), nonce);
+  if (code !== 0 || data === null) throw unfinishedRead(path, code, stderr);
   return {
     size,
     mode,
@@ -343,7 +369,7 @@ export async function writeFileOp(runExec, { path, data, mode = null, atomic = f
   const { code, stdout, stderr } = await runExec({ script, stdinData, signal });
   if (code !== 0) throw refuse(stderr, code, nonce, `write to '${path}' failed with exit ${code}`);
   // Matched anywhere in stdout: a login shell may print a banner ahead of it.
-  if (!String(stdout).includes(`${DONE_TAG}-${nonce}`)) {
+  if (!String(stdout).includes(doneMark(nonce))) {
     // A refusal of our own that arrived with exit 0 still says what happened.
     if (readTag(stderr, nonce).code) throw refuse(stderr, code, nonce, `write to '${path}' did not report completion`);
     throw new ProtocolError('ETRANSPORT',

@@ -65,7 +65,7 @@ async function processesMentioning(needle) {
 
 // EVERY member of a process group, which is what a cancellation actually has to
 // clear. Measuring only direct children is what let the earlier version of
-// these tests pass while orphaning a whole `tail | head | base64 | tr` pipeline:
+// these tests pass while orphaning a whole `tail | head | base64` pipeline:
 // killing `sh` reparents its grandchildren to PID 1, which moves them OUT of a
 // ppid query and makes the leak invisible to the test that caused it.
 async function processesInGroup(pgid) {

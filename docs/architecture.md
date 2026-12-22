@@ -1444,7 +1444,7 @@ side running. §5 is explicit that close means "kill the command (hard)", and cc
 its kill instruction could have been ignored.
 
 **A derived operation is killed BY PROCESS GROUP, and that is not incidental.**
-The read script's payload stage is a pipeline (`tail | head | base64 | tr`) whose
+The read script's payload stage is a pipeline (`tail | head | base64`) whose
 members are the shell's *grandchildren*. `child_process`'s `signal` option kills
 only the direct pid, which reparents the pipeline to PID 1 still blocked — the
 first version of this fix did exactly that, and a full `npm test` left two live
