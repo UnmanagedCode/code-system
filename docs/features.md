@@ -175,8 +175,8 @@ host when:
 The card's mirror may stay at its default. There `/` does not list the drives, so
 code-system advertises **no mirror** instead and a worker sees its project only.
 Set the mirror root to a drive such as `/c` to widen it. Where the host is
-recorded as Windows, the card says so (`no mirror (Windows)`, with a note) and so
-does the edit form.
+recorded as Windows, the card says so (`no mirror (Windows)`, with a note), and
+so does the edit form while its mirror root is `/`.
 
 Known limits, found live:
 
@@ -419,9 +419,8 @@ is the whole geometry. What a new remote advertises depends on its kind:
   not find its project. The stored value is kept, and any other root (`/c`,
   `/d`, `/c/Users/x`) is sent as typed. The card learns the host is Windows from
   the first Connect that opens a new ssh master; until then it shows `mirror /`,
-  and workers start regardless. If the host has not been identified yet and
-  cannot be asked when a session starts, the start is refused with the reason;
-  retry when the host answers.
+  and the host is asked when a session starts. If it cannot be asked, the start
+  is refused with the reason; retry when the host answers.
 
 Each card's **Advanced** group sets the mirror per remote. With *"Advertise a
 mirror root to code-conductor"* ticked, cc is told how much of the target the

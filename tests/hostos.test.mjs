@@ -49,3 +49,11 @@ test('output with no HOST line is undefined', () => {
   }
   assert.equal(windowsHostFrom('OK\tshell\nHOST\tMINGW64_NT\n'), true, 'found among other lines');
 });
+
+// Invariant: the answer is the LAST HOST line, so a login banner that starts with
+// `HOST` cannot decide it.
+test('a banner line starting with HOST does not decide the answer', () => {
+  assert.equal(windowsHostFrom('HOST\nOK\tshell\nHOST\tMINGW64_NT\n'), true, 'a bare HOST banner');
+  assert.equal(windowsHostFrom('HOST\tsomething\nHOST\tMINGW64_NT\n'), true, 'a banner on a Windows host');
+  assert.equal(windowsHostFrom('HOST\tMINGW64_NT\nHOST\tLinux\n'), false, 'a Windows-looking banner on Linux');
+});

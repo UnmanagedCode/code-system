@@ -579,6 +579,22 @@ describe('a Windows host', () => {
     expect(byId(after, 'f-mirror-root')!.getAttribute('aria-describedby')).toBe('f-mirror-root-tip');
   });
 
+  // Invariant: the note is about a typed root of `/` only: a drive already typed needs none,
+  // and it returns when the root is changed back.
+  it('shows the note only while the typed root is /', async () => {
+    const stored: WorkingRemote = { ...box({ state: 'ok', windowsHost: true }), mirror: { root: '/c', exclude: [] } };
+    const { user, form } = await openEdit('ssh-plain', { remotes: [stored] });
+    const current = () => cardEl('ssh-plain').querySelector('form')!;
+    const root = () => byId(current(), 'f-mirror-root')!;
+    expect(noteOf(form)).toBeNull();
+    expect(root().getAttribute('aria-describedby')).toBe('f-mirror-root-tip');
+    await user.clear(root());
+    await user.type(root(), '/');
+    expect(noteOf(current())).toBeTruthy();
+    await user.type(root(), 'c');
+    expect(noteOf(current())).toBeNull();
+  });
+
   // Invariant: a host not known to be Windows gets no note.
   it.each([{ state: 'ok', windowsHost: false }, { state: 'unknown' }])('shows no note for %o', async (baseline) => {
     const { form } = await openEdit('ssh-plain', { remotes: [box(baseline)] });

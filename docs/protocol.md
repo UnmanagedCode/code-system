@@ -88,7 +88,7 @@ fed by `StoreRemoteSource.mirrorFor` (`src/launcher/remotes.mjs`), which reads
 |---|---|
 | enabled, `record.mirror` set | `{"type":"remoteDescriptor","id":…,"mirrorRoot":<mirror.root>,"exclude":[…]}` — the stored entries, in the stored order |
 | enabled, `record.mirror` null | `{"type":"remoteDescriptor","id":…}` — **neither field**, §2.1's valid "I advertise nothing"; cc takes the `NO_ADVERTISEMENT` → `noMirror(systemPath)` path, identical geometry to before this existed |
-| ssh, a valid mirror rooted at `/`, host is Windows (`baseline.windowsHost: true`, or the live check's answer) | `{"type":"remoteDescriptor","id":…}` — **neither field**; the stored record is not rewritten |
+| a valid mirror rooted at `/`, host is Windows: a stored `baseline.windowsHost: true` (**every kind**), or the live check's answer (ssh only) | `{"type":"remoteDescriptor","id":…}` — **neither field**; the stored record is not rewritten |
 | ssh, a valid mirror rooted at `/`, no `baseline.windowsHost` and the live check could not run or answered no `HOST` line | id-addressed `error` with the thrown code, else `EUNKNOWN` (never `EUNSUPPORTED`): `remote '<id>': could not check whether this host runs Windows, which decides whether mirror root '/' can be advertised: <reason>. …`. cc memoises no error, so the next ask checks again |
 | switched **off**, or unknown id | id-addressed `ENOREMOTE` — `lookup` runs before the frame's own handler, for all four request frames |
 
@@ -96,7 +96,8 @@ fed by `StoreRemoteSource.mirrorFor` (`src/launcher/remotes.mjs`), which reads
 Windows means a `uname -s` answer matching `^(MINGW|MSYS)`) runs only for a kind
 with `Transport.mayBeWindows`, a mirror that passes `rootHidesDrives`
 (`src/mirror.mjs`) and no stored `baseline.windowsHost`: one round trip per
-connection generation, run detached so no other frame waits on it, and ended by
+connection generation once answered (a failed check is not memoised, so each
+later ask checks again), run detached so no other frame waits on it, and ended by
 `close` like a file operation. An unreachable host costs up to ssh's
 `ConnectTimeout`.
 

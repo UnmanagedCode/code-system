@@ -3,9 +3,10 @@
 //
 // The CAPABILITY is constant per kind (tests/capabilities.test.mjs); everything
 // per remote is here. Driven through the real launcher as a child, against a
-// temp store, with the docker CLI pointed at a stub — `describeRemote` never
-// touches the transport at all, and the one exec below only has to prove the
-// advertisement is inert on that path.
+// temp store, with the docker CLI pointed at a stub. For docker `describeRemote`
+// never touches the transport, and the one exec below only has to prove the
+// advertisement is inert on that path. ssh is the exception: the last section
+// drives its host check against a stub ssh.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -319,10 +320,11 @@ for (const [name, uname, frame] of [['Windows', 'MINGW64_NT', emptyFrame], ['Lin
     assert.notEqual(err.code, 'EUNSUPPORTED', 'cc reads EUNSUPPORTED as "no advertisement"');
     assert.match(err.message, /remote 'box': could not check whether this host runs Windows/);
     assert.match(err.message, /Connection refused/, 'carrying the reason');
-    assert.equal(l.frames.some(f => f.type === 'remoteDescriptor'), false);
 
     await stub.answer({ stdout: `HOST\t${uname}\n` });
     assert.deepEqual(await describe(l, 'd2', 'box'), frame('d2'));
+    // Judged after a later round trip: anything else owed to d1 would be ahead of it.
+    assert.deepEqual(l.frames.filter(f => f.id === 'd1'), [err]);
   });
 }
 
@@ -334,6 +336,9 @@ test('a check that answers no HOST line is an error, not a descriptor', async (t
   assert.equal(err.type, 'error');
   assert.equal(err.code, 'EUNKNOWN');
   assert.match(err.message, /This account is currently not available/);
+  await stub.answer({ stdout: 'HOST\tLinux\n' });
+  await describe(l, 'd2', 'box');
+  assert.deepEqual(l.frames.filter(f => f.id === 'd1'), [err]);
 });
 
 // Invariant: the check is detached from the frame chain, and `close` kills it,
@@ -357,6 +362,33 @@ test('a held check delays no other remote, and close ends it with no frame', asy
   await describe(l, 'd2', 'other');
   assert.deepEqual(l.frames.filter(f => f.id === 'd1'), []);
 });
+
+// Invariant: a finished check leaves nothing behind, so a late `close` for its id
+// reaps nothing and produces no frame.
+for (const [name, answer] of [
+  ['successful', { stdout: 'HOST\tLinux\n' }],
+  ['failed', { stderr: 'ssh: connect to host box port 22: Connection refused\n', exitCode: 255 }],
+]) {
+  test(`close after a ${name} check reaps nothing and says nothing`, async (t) => {
+    const { l, stub } = await sshLauncher(t, [sshRecord('box'), sshRecord('held')]);
+    await stub.answer(answer);
+    const first = await describe(l, 'd1', 'box');
+    l.send({ type: 'close', id: 'd1' });
+
+    // A later check that IS live when closed: its reap is the yardstick, sent
+    // after any that the first close would have started.
+    await fs.writeFile(stub.at('gate'), '');
+    l.send({ type: 'describeRemote', id: 'd2', remoteId: 'held' });
+    await until(async () => (await stub.lines('pid')).length === 1, 'the second check to start');
+    l.send({ type: 'close', id: 'd2' });
+    await until(async () => (await stub.reaps()).length >= 1, 'its reap');
+    await stub.answer({ stdout: 'HOST\tLinux\n' });
+    await describe(l, 'd3', 'box');
+
+    assert.equal((await stub.reaps()).length, 1, 'only the live check was reaped');
+    assert.deepEqual(l.frames.filter(f => f.id === 'd1'), [first]);
+  });
+}
 
 // Invariant: a docker remote is never asked: its stored `/` goes out unchanged and
 // nothing is run in the container.

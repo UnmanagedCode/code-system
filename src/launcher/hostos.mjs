@@ -10,12 +10,15 @@ export const HOST_LINE = `printf 'HOST\\t%s\\n' "$(uname -s 2>/dev/null)"`;
 
 /**
  * @param {Buffer|string} stdout  output carrying `HOST_LINE`'s line
+ * The LAST HOST line answers: `HOST_LINE` runs after anything else in its script,
+ * so a login banner that starts with `HOST` cannot decide.
  * @returns {boolean|undefined} undefined when there is no HOST line: nothing was determined
  */
 export function windowsHostFrom(stdout) {
+  let windowsHost;
   for (const line of String(stdout ?? '').split('\n')) {
     const [tag, value = ''] = line.split('\t');
-    if (tag === 'HOST') return /^(MINGW|MSYS)/.test(value);
+    if (tag === 'HOST') windowsHost = /^(MINGW|MSYS)/.test(value);
   }
-  return undefined;
+  return windowsHost;
 }

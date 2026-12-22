@@ -1355,7 +1355,14 @@ test('mirrorWithheld appears only for a stored / on a Windows host', async (t) =
   const { call, store, card } = await connected(t, 'MINGW64_NT-10.0');
   assert.equal(card.baseline.windowsHost, true);
   assert.equal(card.mirrorWithheld, true, 'on the connect answer');
-  assert.equal((await call('GET', '/remotes')).body.remotes[0].mirrorWithheld, true);
+  // `mirror` as stored on every answer: the edit form re-sends what it was given.
+  assert.deepEqual(card.mirror, DEFAULT_STORED, 'on the connect answer');
+  const listed = (await call('GET', '/remotes')).body.remotes[0];
+  assert.equal(listed.mirrorWithheld, true);
+  assert.deepEqual(listed.mirror, DEFAULT_STORED, 'on GET');
+  const relabelled = (await call('PATCH', '/remotes/box', { label: 'Renamed' })).body.remote;
+  assert.equal(relabelled.mirrorWithheld, true);
+  assert.deepEqual(relabelled.mirror, DEFAULT_STORED, 'on PATCH');
   assert.deepEqual((await stored(store, 'box')).mirror, DEFAULT_STORED);
   assert.equal(Object.hasOwn(await stored(store, 'box'), 'mirrorWithheld'), false, 'derived, never stored');
 
@@ -1366,6 +1373,19 @@ test('mirrorWithheld appears only for a stored / on a Windows host', async (t) =
   }
   const back = await call('PATCH', '/remotes/box', { mirror: DEFAULT_STORED });
   assert.equal(back.body.remote.mirrorWithheld, true);
+  assert.deepEqual(back.body.remote.mirror, DEFAULT_STORED);
+});
+
+// Invariant: the card applies the launcher's rule: a malformed `/` mirror is
+// forwarded for cc to refuse, so it is not reported as withheld.
+test('a malformed / mirror on a Windows host carries no mirrorWithheld', async (t) => {
+  const { call, store } = await withApi(t);
+  const mirror = { root: '/', exclude: 'x' };
+  const baseline = { state: 'ok', fingerprint: 'f', missing: [], checkedAt: 'x', windowsHost: true };
+  await writeRecord(store.dir, record('box', { kind: 'ssh', config: { host: 'box' }, enabled: false, mirror, baseline }));
+  const [card] = (await call('GET', '/remotes')).body.remotes;
+  assert.deepEqual(card.mirror, mirror);
+  assert.equal(Object.hasOwn(card, 'mirrorWithheld'), false);
 });
 
 // Invariant: a Linux host is never marked, whatever it mirrors.

@@ -79,7 +79,7 @@ export function RemoteForm({ mode, draft, kinds, mirrorDefaults, windowsHost = f
   const setConfig = (name: string, value: string) => set({ config: { ...draft.config, [name]: value } });
   const m = draft.mirror;
   const cap = descriptor?.channelCap ?? null;
-  const windowsNote = windowsHost && m?.on === true;
+  const windowsNote = windowsHost && m?.on === true && m.root.trim() === '/';
   const setMirror = (patch: Partial<FormMirror>) => { if (m) set({ mirror: { ...m, ...patch } }); };
 
   // A SECRET field is a password input, never prefilled (the API never returns its value, and the
