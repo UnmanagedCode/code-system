@@ -1337,9 +1337,11 @@ live('a long command arrives whole on a host with no windowsHost verdict', async
 // PINS that a long command asks no more of the login shell than a short one: under
 // real fish and tcsh, which are not POSIX shells, it arrives whole with no stored
 // verdict, sits in the process tree where a short one does, and the kill relay
-// still finds and ends it. bash is the control.
+// still finds and ends it. bash is the control. NO RELAY UNDER tcsh: it allows no
+// newline inside quotes, so the relay's script fails there for every command, and
+// so does the baseline probe, which is what refuses such a host.
 for (const shell of ['/bin/bash', '/usr/bin/fish', '/bin/tcsh']) {
-  live(`a long command works, and is reaped, under the login shell ${shell}`, async (t, g) => {
+  live(`a long command works under the login shell ${shell}`, async (t, g) => {
     const target = await withSshTarget(t, g);
     const set = await inTarget(g.cli, target.name, `usermod -s ${shell} root && getent passwd root`);
     assert.ok(set.stdout.trim().endsWith(`:${shell}`), `${set.stdout}${set.stderr}`);
@@ -1361,6 +1363,7 @@ for (const shell of ['/bin/bash', '/usr/bin/fish', '/bin/tcsh']) {
     send('short', parent, []);
     send('long', parent, words);
     assert.equal(await done('long'), await done('short'), 'the same parent as a short command has');
+    if (shell === '/bin/tcsh') return;
 
     const marker = newMarker();
     cleanMarkers(t, g.cli, target.name, [marker]);

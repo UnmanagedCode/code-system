@@ -733,7 +733,7 @@ may run them. Exec and file operations only:
 | a **terminal's**, longer than `WINDOWS_COMMAND_MAX` | `true`, or none yet | nothing: `error` `EUNKNOWN`. A terminal's stdin is its keyboard |
 
 ```
- set -- "$(head -c <bytes>)"; case $1 in *' #<token>') eval "exec $1";; *) echo 'code-system: the command did not arrive whole' >&2; exit 125;; esac
+ '/bin/sh' '-c' 'set -- "$(head -c <bytes>)"; case $1 in *" #<token>") eval "exec $1";; esac; if command -v head >/dev/null; then echo "code-system: the command did not arrive whole"; else echo "code-system: a command this long needs head on the PATH of the login shell"; fi >&2; exit 125'
 ```
 
 - `<bytes>` is the byte length of the command string plus ` #<token>`, and stdin
@@ -741,11 +741,18 @@ may run them. Exec and file operations only:
 - A command that arrives cut has no token at its end: nothing runs, exit 125.
 - After it the command's stdin is as asked: end of input for `ignore`, the
   payload or the open pipe for `pipe`.
-- It costs two processes on the target, for these commands only.
+- `/bin/sh` parses the script, so the login shell needs single quotes only, as
+  for every other command. It runs under fish and tcsh.
+- **`head` must be on the login shell's `PATH`.** Without it nothing runs, and
+  exit 125 comes with a message that names `head`.
+- It costs a `/bin/sh`, a subshell and a `head` on the target, for these
+  commands only. On a Windows host the `/bin/sh` is one process start more than
+  the login shell parsing the script itself (inferred, not measured).
 - **BusyBox limit:** its `head -c` reads past its count, so a payload behind a
   long command is lost there. That needs a `writeFile` to a path thousands of
   characters long, off the channel, before the host has a verdict; the write
-  answers `ETRANSPORT` and changes nothing.
+  changes nothing and answers `ETRANSPORT` when the decoded data comes up short,
+  or `EUNKNOWN` with `base64`'s own message when what is left does not decode.
 
 The words, in order (each quoted, then joined; the wire string has the one
 leading space in front of the first):
@@ -763,13 +770,19 @@ leading space in front of the first):
 **`ssh` takes a SHELL STRING, not an argv, and this is the contract sentence a
 reader must not have to derive.** Everything after the destination is joined by
 ssh and **tokenized by the target's login shell**, which must therefore be
-POSIX-compatible in its handling of quotes and `$( )`. On a Windows host the
+POSIX-compatible in its handling of single quotes. **fish is not, for
+backslashes** (measured): inside single quotes it reads `\\` and `\'` as escapes,
+so a word with two adjacent backslashes, or a backslash before its closing quote,
+unbalances the string. **tcsh is not supported**: it allows no newline inside
+quotes, so the baseline probe and the kill relay fail there. On a Windows host the
 string is rewritten and cut before that shell sees it, which the spelling and the
 stdin form above work around. Everything past the login shell is named
 **absolutely**:
 `/bin/sh` enters the working directory and `exec`s `/usr/bin/env`, which
 composes the environment, and the `shell` form's interpreter is `/bin/bash -lc`.
-**Neither side's `PATH` resolves anything.** The target needs a POSIX `/bin/sh`
+**Neither side's `PATH` resolves anything on the way to the command,** with one
+exception: a long command sent over stdin needs `head` on the login shell's
+`PATH`. The target needs a POSIX `/bin/sh`
 and an `env` that honours `-i` and `--`; there is no `--chdir`, which is GNU
 coreutils ≥ 8.28 only. The measurement behind the rule — a command split across argv
 elements losing its quoting and running as two commands — is in

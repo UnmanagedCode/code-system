@@ -75,9 +75,10 @@ Two properties earn their keep:
 
 `SpawnPlan.stdinHead` (ssh only) is bytes the far side takes off stdin before the
 command starts: a command too long for a Windows host's command line. The core
-gives the child a pipe, sends the head first, then ends stdin, sends the payload
-or leaves it open, as the request's `stdinMode` says (`feedStdin` in
-`src/launcher/run.mjs`, used by both spawn paths). `ExecRequest.windowsHost`, the
+always gives such a child a pipe, whatever the request's `stdinMode`, and sends
+the head, then the payload if there is one, then the end, unless `stdinMode` asks
+for a pipe that stays open (`feedStdin` in `src/launcher/run.mjs`, used by both
+spawn paths). `ExecRequest.windowsHost`, the
 stored verdict, is what lets the kind skip it. Wire form: `docs/protocol.md` →
 "`ssh` — what goes on the wire".
 

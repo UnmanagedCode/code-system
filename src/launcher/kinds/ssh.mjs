@@ -71,7 +71,8 @@ const WINDOWS_COMMAND_MAX = 8000;
 // The most bytes sent the other way, over stdin. A multi-megabyte argument can
 // leave a process on the target that nothing can kill and that blocks every reap.
 const LONG_COMMAND_MAX = 1024 * 1024;
-// The shell's exit code when a command sent over stdin did not arrive whole.
+const LOGIN_SAFE_SHELL = '/bin/sh';
+// That shell's exit code when it could not read the whole command.
 const COMMAND_CUT_EXIT = 125;
 
 // Only a stored `false` rules the limit out: a first connection has no verdict,
@@ -85,10 +86,16 @@ const fitsCommandLine = (remote, windowsHost) => windowsHost === false || remote
  * be cut there, over stdin behind a short fixed command that reads exactly its
  * bytes and leaves the rest of stdin to it.
  *
+ * - `/bin/sh -c` PARSES IT, not the login shell, which need not be a POSIX one
+ *   (fish, csh) and is asked for single quotes only, as for every command. So
+ *   the script holds no `'`, `!`, backslash or newline. No `exec` in front:
+ *   other commands have none.
  * - THE TOKEN AT THE END, a shell comment, is the proof it arrived whole: a
  *   client killed mid-send leaves a prefix, and a prefix runs nothing.
- * - `exec` puts the command in the login shell's place, so the far process tree
+ * - `exec` puts the command in that `/bin/sh`'s place, so the far process tree
  *   is the one a command-line exec leaves.
+ * - `head` comes from the login shell's PATH. The check for a missing one is a
+ *   builtin on the failing branch, so it starts no process.
  * - No shell variables, for the reason given at `CHDIR_SCRIPT`.
  *
  * @returns {{command:string, stdinHead?:Buffer}}
@@ -104,8 +111,11 @@ function commandDelivery(remote, { windowsHost, token }) {
       + ' sent to an ssh host that is, or may be, Windows. Put the data in a file or on stdin instead');
   }
   return {
-    command: ` set -- "$(head -c ${stdinHead.length})"; case $1 in *' #${token}') eval "exec $1";;`
-      + ` *) echo 'code-system: the command did not arrive whole' >&2; exit ${COMMAND_CUT_EXIT};; esac`,
+    command: remoteCommand([LOGIN_SAFE_SHELL, '-c',
+      `set -- "$(head -c ${stdinHead.length})"; case $1 in *" #${token}") eval "exec $1";; esac; `
+      + 'if command -v head >/dev/null; then echo "code-system: the command did not arrive whole";'
+      + ' else echo "code-system: a command this long needs head on the PATH of the login shell"; fi >&2;'
+      + ` exit ${COMMAND_CUT_EXIT}`]),
     stdinHead,
   };
 }
@@ -941,10 +951,11 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
         detached: false,
         ...(stdinHead ? { stdinHead } : {}),
       };
-      // `stdinMode` needs nothing here: the core opens ssh's stdin from it, so
-      // 'ignore' already gives ssh a closed stdin (it cannot eat the launcher's
-      // frame stream) and 'pipe' is how writeFile's base64 payload arrives and
-      // how EOF propagates. No `-n` and no `-i`.
+      // `stdinMode` needs nothing here: the core opens ssh's stdin. With no
+      // `stdinHead`, 'ignore' gives ssh a closed stdin and 'pipe' an open one.
+      // With one, ssh always gets a pipe: the head, then writeFile's base64
+      // payload if there is one, then the end unless the pipe is to stay open.
+      // Either way it cannot eat the launcher's frame stream. No `-n`, no `-i`.
     },
 
     // PURE, like `spawnPlan`. THE HELD SHELL OF src/launcher/channel.mjs, on a
