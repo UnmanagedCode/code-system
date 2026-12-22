@@ -302,29 +302,37 @@ const lstatFrame = (id, p) => derivationFrame(id,
 const stdoutOf = (r, id) => r.of(id).filter(f => f.type === 'stdout')
   .map(f => Buffer.from(f.dataB64, 'base64').toString('utf8')).join('');
 
-// PINS that the Session hands a `readDirs` row's `retireOnFailure` to the pool.
-// The `sh` shim kills the script's shell (only `readDirs` resolves `sh` through
-// PATH) and leaves a writer on the channel, which speaks once the next op runs.
-test('a failed `readDirs` retires its channel, and the exec queued behind it answers cleanly', async (t) => {
-  const r = await rig(t);
-  const q = (name) => JSON.stringify(r.at(name));
-  const waitFor = (name) => `i=0; while [ ! -e ${q(name)} ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done`;
-  await fs.writeFile(path.join(r.dir, 'bin', 'sh'),
-    `#!/bin/sh\n: > ${q('armed')}\n( trap '' PIPE; ${waitFor('go')}; printf STRAY; : > ${q('done')} ) &\nkill -9 $$\n`,
-    { mode: 0o755 });
-  await fs.writeFile(path.join(r.dir, 'bin', 'env'),
-    `#!/bin/sh\nif [ -e ${q('armed')} ]; then : > ${q('go')}; ${waitFor('done')}; fi\nexec /usr/bin/env "$@"\n`,
-    { mode: 0o755 });
+// PINS that the session path retires the channel of a killed exec, whatever its
+// row. The `env` shim, which every derivation runs through, kills the first op
+// and leaves a writer on the channel, which speaks once the next op runs.
+for (const [row, frame] of [
+  ['lstat', (r, id) => lstatFrame(id, r.dir)],
+  ['readDirs', (r, id) => derivationFrame(id, readDirsArgv('L/usr'))],
+]) {
+  test(`a killed \`${row}\` retires its channel, and the exec queued behind it answers cleanly`, async (t) => {
+    const r = await rig(t);
+    const q = (name) => JSON.stringify(r.at(name));
+    const waitFor = (name) => `i=0; while [ ! -e ${q(name)} ] && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done`;
+    await fs.writeFile(path.join(r.dir, 'bin', 'env'), [
+      '#!/bin/sh',
+      `if [ -e ${q('armed')} ]; then : > ${q('go')}; ${waitFor('done')}; exec /usr/bin/env "$@"; fi`,
+      `: > ${q('armed')}`,
+      `( trap '' PIPE; ${waitFor('go')}; printf STRAY; printf STRAY >&2; : > ${q('done')} ) &`,
+      'kill -9 $$',
+      '',
+    ].join('\n'), { mode: 0o755 });
 
-  await r.send(derivationFrame('dirs', readDirsArgv('L/usr')));
-  await r.send(lstatFrame('next', r.dir));
-  assert.equal((await terminal(r, 'dirs'))?.code, 137);
-  assert.equal((await terminal(r, 'next'))?.code, 0);
-  assert.match(stdoutOf(r, 'next'), /^d\t\d+\t\d+\t[\d.]+\t\n$/, 'only its own answer');
-  assert.equal(r.pool.stats().channels, 2, 'on a replacement');
-});
+    await r.send(frame(r, 'killed'));
+    await r.send(lstatFrame('next', r.dir));
+    assert.equal((await terminal(r, 'killed'))?.code, 137);
+    assert.equal((await terminal(r, 'next'))?.code, 0);
+    assert.match(stdoutOf(r, 'next'), /^d\t\d+\t\d+\t[\d.]+\t\n$/, 'only its own answer');
+    assert.deepEqual(r.of('next').filter(f => f.type === 'stderr'), []);
+    assert.equal(r.pool.stats().channels, 2, 'on a replacement');
+  });
+}
 
-// PINS that no other row is marked: an ordinary failure costs no reopen.
+// PINS that an ordinary failure (an `ENOENT`) costs no reopen.
 test('a failed `lstat` keeps its channel', async (t) => {
   const r = await rig(t);
   await r.send(lstatFrame('gone', r.at('absent')));

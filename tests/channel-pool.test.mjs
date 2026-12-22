@@ -9,14 +9,18 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { existsSync, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ChannelPool } from '../src/launcher/channel.mjs';
-import { shellQuote } from '../src/launcher/fileops.mjs';
+import { buildReadScript, shellQuote } from '../src/launcher/fileops.mjs';
+import { buildReapScript } from '../src/launcher/kinds/reapscript.mjs';
 import { FS_ERROR_CODES } from '../src/launcher/protocol.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import { readDirsArgv } from './ccReadDirs.mjs';
+import { safeKill } from './helpers.mjs';
 
 // A channel whose every open is COUNTED as a file in `<dir>/opens` (written
 // before anything else, so a failed or held open counts too), which FAILS with
@@ -462,6 +466,27 @@ test('close() rejects every waiter ETRANSPORT and leaves no live timer', async (
   assert.equal(p.stats().queued, 0);
 });
 
+// PINS that killing a channel ends its process even while a command runs in it:
+// end of input alone stops only an idle shell.
+test('killing a busy channel ends the channel shell', async (t) => {
+  const r = await rig(t);
+  const p = pool(t, r);
+  await warm(p);
+  const pids = [];
+  // The op outlives its killed channel shell and holds its pipes.
+  t.after(() => pids.forEach(pid => safeKill(pid)));
+  const f = shellQuote(r.at('pids'));
+  const busy = p.tryRun({ ...REQ, script: `echo $PPID $$ > ${f}.tmp; mv ${f}.tmp ${f}; exec sleep 30` });
+  const rejected = assert.rejects(busy, (e) => e.code === 'ETRANSPORT');
+  assert.ok(await until(() => existsSync(r.at('pids'))), 'the op is running');
+  pids.push(...(await fs.readFile(r.at('pids'), 'utf8')).trim().split(' ').map(Number));
+  const [channel] = pids;
+  p.close();
+  await rejected;
+  const gone = () => { try { process.kill(channel, 0); return false; } catch { return true; } };
+  assert.ok(await until(gone, 3_000), 'the channel shell is gone');
+});
+
 // ── the census ───────────────────────────────────────────────────────
 
 // PINS THE IDENTITY admitted = carried + released + expired + withdrawn + queued.
@@ -564,57 +589,126 @@ test('a pool wait expiry passes through as ETIMEDOUT', async (t) => {
   await busy;
 });
 
-// ── retirement after a failed op ─────────────────────────────────────
+// ── retirement after an op that ended by signal ──────────────────────
 
-// PINS that a queued op is never handed the channel of a failed op flagged
-// `retireOnFailure`: something that op forked may still write into it. The
-// stray writer here outlives its killed shell and writes once the next op is
-// running.
-test('a queued op never receives a killed op\'s bytes: it runs on a replacement channel', async (t) => {
+// A far-side wait for `<dir>/<name>`. It gives up once the rig's directory is
+// gone, so a failed test's cleanup releases every waiter, and after 500 polls
+// (5 s or more) regardless.
+const awaitFile = (r, name) => `i=0; while [ -d ${shellQuote(r.dir)} ] && [ ! -e ${shellQuote(r.at(name))} ]`
+  + ' && [ $i -lt 500 ]; do sleep 0.01; i=$((i+1)); done';
+
+// Each case leaves a background writer behind an op whose shell, or whose child,
+// dies by signal. `op` is what follows the `&`; `abort` cancels the caller after
+// dispatch, as cc's `close` on a file operation does.
+const KILLED = [
+  { what: 'its own shell is killed', op: 'kill -9 $$' },
+  { what: 'it passes on a child\'s signal status', op: "/bin/sh -c 'kill -9 $$'; exit $?" },
+  { what: 'its caller cancelled it', op: 'kill -9 $$', abort: true },
+];
+
+// PINS that no op's leftover reaches the next op: after an op that ended by
+// signal the queued op runs on a replacement channel. The stray writer outlives
+// its op and writes on both streams once the next op is running.
+for (const { what, op, abort = false } of KILLED) {
+  test(`a queued op never receives a killed op's bytes: ${what}`, async (t) => {
+    const r = await rig(t);
+    const p = pool(t, r, { maxPerTarget: 1 });
+    await warm(p);
+    const g = shellQuote(r.at('go'));
+    const d = shellQuote(r.at('done'));
+    const ac = new AbortController();
+    const first = p.tryRun({
+      ...REQ,
+      signal: ac.signal,
+      script: `( trap '' PIPE; ${awaitFile(r, 'go')}; printf STRAY; printf STRAY >&2; : > ${d} ) & ${op}`,
+    });
+    const second = p.tryRun({ ...REQ, script: `: > ${g}; ${awaitFile(r, 'done')}; printf clean` });
+    if (abort) {
+      ac.abort();
+      await assert.rejects(first, /closed by the client/);
+    } else {
+      assert.equal((await first).code, 137);
+    }
+    const res = await second;
+    assert.equal(res.stdout.toString(), 'clean');
+    assert.equal(res.stderr, '');
+    assert.equal(p.stats().channels, 2, 'on a second channel');
+  });
+}
+
+// PINS THE BOUNDARY: an exit status below 128 keeps the channel, so an ordinary
+// failure (an `ENOENT`, a refusal, a missing binary) costs no reopen, and one of
+// 128 or more retires it.
+test('a channel is retired at an exit status of 128 or more, and kept below it', async (t) => {
   const r = await rig(t);
   const p = pool(t, r, { maxPerTarget: 1 });
   await warm(p);
-  const g = shellQuote(r.at('go'));
-  const d = shellQuote(r.at('done'));
-  const first = p.tryRun({
-    ...REQ,
-    retireOnFailure: true,
-    script: `( trap '' PIPE; while [ ! -e ${g} ]; do sleep 0.01; done; printf STRAY; : > ${d} ) & kill -9 $$`,
-  });
-  const second = p.tryRun({ ...REQ, script: `: > ${g}; while [ ! -e ${d} ]; do sleep 0.01; done; printf clean` });
-  assert.equal((await first).code, 137);
-  assert.equal((await second).stdout.toString(), 'clean');
-  assert.equal(p.stats().channels, 2, 'on a second channel');
+  for (const [code, retired] of [[1, false], [2, false], [126, false], [127, false], [128, true], [129, true], [137, true]]) {
+    const before = p.stats().channels;
+    assert.equal((await p.tryRun({ ...REQ, script: `exit ${code}` })).code, code);
+    assert.equal((await p.tryRun({ ...REQ, script: ':' })).code, 0);
+    assert.equal(p.stats().channels - before, retired ? 1 : 0, `exit ${code}`);
+  }
 });
 
-// PINS the other half of the rule: a `readDirs` that exits 0 has no writer left
-// even when one of its `find`s was killed, so its channel is kept, and is clean.
-test('a `readDirs` whose inner `find` is killed exits 0 and leaves a clean channel', async (t) => {
-  const r = await rig(t);
+// A channel whose PATH puts shims first, each a `/bin/sh` body.
+async function shimmed(t, r, shims) {
   const bin = r.at('bin');
   await fs.mkdir(bin);
-  await fs.writeFile(path.join(bin, 'find'), '#!/bin/sh\nprintf partial\nkill -9 $$\n', { mode: 0o755 });
+  for (const [name, body] of Object.entries(shims)) {
+    await fs.writeFile(path.join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  }
   r.transport.channelPlan = () => ({
     file: '/bin/sh', args: [], env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
   });
   const p = pool(t, r, { maxPerTarget: 1 });
   await warm(p);
-  const res = await p.tryRun({
-    ...REQ, retireOnFailure: true, script: readDirsArgv('L/usr').map(shellQuote).join(' '),
-  });
+  return p;
+}
+
+// PINS that a `readDirs` that exits 0 has no writer left even when one of its
+// `find`s was killed, so its channel is kept, and is clean.
+test('a `readDirs` whose inner `find` is killed exits 0 and leaves a clean channel', async (t) => {
+  const r = await rig(t);
+  const p = await shimmed(t, r, { find: 'printf partial\nkill -9 $$' });
+  const res = await p.tryRun({ ...REQ, script: readDirsArgv('L/usr').map(shellQuote).join(' ') });
   assert.equal(res.code, 0);
   assert.ok(res.stdout.includes('#s137'), JSON.stringify(res.stdout.toString()));
   assert.equal((await p.tryRun({ ...REQ, script: 'printf clean' })).stdout.toString(), 'clean');
   assert.equal(p.stats().channels, 1, 'the channel was kept');
 });
 
-// PINS that an ordinary failure (an `ENOENT`, say) on an unflagged op costs no
-// reopen.
-test('an unflagged op that exits non-zero keeps its channel', async (t) => {
+// PINS that a file read's script waits for its last writer even when an earlier
+// pipeline stage is killed: it exits 0 only after that writer is done.
+test('a `readFile` with a killed stage settles after its last writer, and leaves a clean channel', async (t) => {
+  const r = await rig(t);
+  const p = await shimmed(t, r, {
+    tail: 'kill -9 $$',
+    tr: 'cat > /dev/null; sleep 0.1; printf LATE',
+  });
+  await fs.writeFile(r.at('file'), 'content');
+  const res = await p.tryRun({ ...REQ, script: buildReadScript({ path: r.at('file') }) });
+  assert.equal(res.code, 0);
+  assert.ok(res.stdout.includes('LATE'), JSON.stringify(res.stdout.toString()));
+  assert.equal((await p.tryRun({ ...REQ, script: 'printf clean' })).stdout.toString(), 'clean');
+  assert.equal(p.stats().channels, 1, 'the channel was kept');
+});
+
+// PINS that a reap arriving after its op settled touches nothing: tokens are per
+// op, so the op now on the channel is not matched.
+test('a late reap never touches the op now on the channel', async (t) => {
   const r = await rig(t);
   const p = pool(t, r, { maxPerTarget: 1 });
   await warm(p);
-  assert.equal((await p.tryRun({ ...REQ, script: 'exit 1' })).code, 1);
-  assert.equal((await p.tryRun({ ...REQ, script: ':' })).code, 0);
-  assert.equal(p.stats().channels, 1);
+  const [a, b] = [randomBytes(12).toString('hex'), randomBytes(12).toString('hex')];
+  assert.equal((await p.tryRun({ ...REQ, token: a, script: ':' })).code, 0);
+  const started = shellQuote(r.at('started'));
+  const run = p.tryRun({ ...REQ, token: b, script: `: > ${started}; ${awaitFile(r, 'gate')}; printf clean` });
+  assert.ok(await until(() => existsSync(r.at('started'))), 'the second op is running');
+  const reaped = execFileSync('/bin/sh', ['-c', buildReapScript(a)], { encoding: 'utf8' });
+  assert.match(reaped, /^CCREAP ok 0 /);
+  await r.set('gate');
+  const res = await run;
+  assert.equal(res.code, 0);
+  assert.equal(res.stdout.toString(), 'clean');
 });

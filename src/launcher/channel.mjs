@@ -43,11 +43,11 @@ export const CHANNEL_ENV = 'CODE_SYSTEM_CHANNEL';
 // `writeFile` for as long as its transfer takes. Most admitted ops are either
 // fast and silent (`mkdir`, `chmod`, `rm -d`, `unlink`, `ln`) or slow and
 // progressively NOISY (`find` over a very large directory, a large `readFile`'s
-// base64). A `writeFile` is neither: between the ready marker and the sentinel
-// it emits ZERO bytes on either stream BY CONSTRUCTION, because the whole
-// transfer is on stdin. So `#releasePayload` feeds host-side write progress to
-// this same timer — see there for why an output-only timer would kill a healthy
-// write.
+// base64). A `writeFile` is neither: between the ready marker and its completion
+// line a successful one emits ZERO bytes on either stream BY CONSTRUCTION,
+// because the whole transfer is on stdin. So `#releasePayload` feeds host-side
+// write progress to this same timer — see there for why an output-only timer
+// would kill a healthy write.
 //
 // ANCHORED AT BOTH ENDS. The measured medians are 2–7 ms, and the largest payload
 // the protocol permits (`MAX_FILE_BYTES`, 32 MiB) transfers in well under a
@@ -150,6 +150,9 @@ export function channelCapOf(raw, fallback) {
   const v = validateMaxChannels(raw ?? null);
   return v.ok && v.value !== null ? v.value : fallback;
 }
+
+// A POSIX shell reports a child killed by signal n as 128+n.
+const SIGNAL_EXIT_BASE = 128;
 
 // How much of a stdin payload is handed to the channel at a time. It is not a
 // throughput knob — the whole payload could be written in one call — it is the
@@ -368,7 +371,7 @@ export class ChannelPool {
   tryRun({
     config, remoteId = null, script, stdinData = null, token,
     signal = null, collect = true, onStdout = null, onStderr = null, maxChannels = undefined,
-    onDispatch = null, retireOnFailure = false,
+    onDispatch = null,
   }) {
     if (!this.#enabled || this.#closed) return null;
     let plan;
@@ -377,7 +380,7 @@ export class ChannelPool {
     if (!plan) return null;
     this.#n.admitted += 1;
     const startedAt = this.#now();
-    const opts = { script, stdinData, token, signal, collect, onStdout, onStderr, onDispatch, retireOnFailure };
+    const opts = { script, stdinData, token, signal, collect, onStdout, onStderr, onDispatch };
 
     const cap = channelCapOf(maxChannels, this.#maxPerTarget);
     const bucket = this.#bucketFor(plan);
@@ -618,7 +621,6 @@ export class ChannelPool {
 
   #dispatch(ch, {
     script, stdinData = null, token, signal = null, collect = true, onStdout = null, onStderr = null,
-    retireOnFailure = false,
   }) {
     const nonce = makeNonce();
     return new Promise((resolve, reject) => {
@@ -631,7 +633,6 @@ export class ChannelPool {
         err: new Scan(`\n${END}-${nonce}\n`),
         rdy: stdinData ? new Scan(`\n${RDY}-${nonce}\n`) : null,
         stdinData,
-        retireOnFailure,
         outChunks: [],
         errChunks: [],
         rcBuf: Buffer.alloc(0),
@@ -639,9 +640,9 @@ export class ChannelPool {
         settled: false,
         // ORPHANED: the caller has gone (a `close`, a `signal`, a timeout) but
         // the far side has not. The channel stays BUSY until the op's sentinel
-        // arrives — the reap relay is what kills it, and the idle watchdog is
-        // what bounds the wait — because tearing the channel down for a
-        // cancellation would cost every other op on it.
+        // arrives, because the caller leaving does not end the op — the reap
+        // relay is what kills it, and the idle watchdog is what bounds the wait.
+        // How it ended then decides whether the channel is kept.
         orphaned: false,
         resolve,
         reject,
@@ -696,9 +697,9 @@ export class ChannelPool {
    * WATCHDOG on every accepted chunk and on every drain.
    *
    * THE WATCHDOG WOULD OTHERWISE BE STRUCTURALLY BLIND TO THIS PHASE. Between
-   * the ready marker and the sentinel a `writeFile` emits ZERO bytes on either
-   * stream by construction — the whole transfer is on stdin — so an output-only
-   * timer measures the far side's *silence* while it is in fact reading as fast
+   * the ready marker and its completion line a successful `writeFile` emits ZERO
+   * bytes on either stream by construction — the whole transfer is on stdin — so
+   * an output-only timer measures the far side's *silence* while it is in fact reading as fast
    * as it can. On a slower daemon than the one `CHANNEL_IDLE_MS` was measured
    * against, a large write would then be killed mid-`base64 -d`, and for an
    * `exclusive` write that can leave a PARTIAL NEW FILE: worse than a spurious
@@ -807,15 +808,15 @@ export class ChannelPool {
     // Retiring costs one lazy reopen, which is already the status quo for a
     // channel death.
     //
-    // A `retireOnFailure` OP THAT FAILED MAY HAVE LEFT A WRITER BEHIND. The reap
-    // kills from one snapshot of `/proc`, so a process the op forks afterwards
-    // outlives its shell and writes into the NEXT op's stdout. Exit 0 proves
-    // every writer is gone (the row's script waits on each one); anything else
-    // may leave one.
-    if (op.code !== 0 && (op.stdinData || op.retireOnFailure)) {
-      this.#kill(ch, op.stdinData
-        ? `a stdin payload op exited ${op.code} and may not have drained its payload`
-        : `an op that forks as it runs exited ${op.code} and may have left a writer behind`);
+    // AN OP THAT ENDED BY SIGNAL MAY HAVE LEFT A WRITER BEHIND. The reap kills
+    // from one snapshot of `/proc`, so a child of the op can outlive its shell
+    // and write into the NEXT op's output. A status below `SIGNAL_EXIT_BASE`
+    // means the op's shell ended by itself, after waiting for everything it
+    // forked.
+    if (op.code >= SIGNAL_EXIT_BASE || (op.code !== 0 && op.stdinData)) {
+      this.#kill(ch, op.code >= SIGNAL_EXIT_BASE
+        ? `an op ended by signal (exit ${op.code}) and may have left a writer behind`
+        : `a stdin payload op exited ${op.code} and may not have drained its payload`);
       return;
     }
     // HANDOFF AFTER THE RETIREMENT DECISION, so a retired channel is never

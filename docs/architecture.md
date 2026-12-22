@@ -1143,14 +1143,32 @@ provably drained (`base64 -d` reads to EOF), so **exit 0 is the whole condition*
 no threshold is involved. Retiring costs one lazy reopen, which is already the
 status quo for a channel death. See `.wiki/gotchas/docker-channel.md`.
 
-**A channel whose `readDirs` FAILED is retired too** (`retireOnFailure`, set by
-its admission row). The reap kills from one snapshot of `/proc`, and `readDirs`
-keeps forking, so a `find` forked after the snapshot outlives its shell and
-writes into the next op's stdout. **Exit 0 is enough to keep the channel**: every
-`find` that writes to the channel runs inside `$(…)` with that substitution as
-its stderr, so the script cannot get past it while the `find` lives — even a
-`find` killed by the reap under a surviving shell. The retirement happens before
-the handoff to a queued op, so no waiter is given the channel.
+**A channel whose op ended by signal is retired too**: an exit status of
+`SIGNAL_EXIT_BASE` or more (`src/launcher/channel.mjs`), for every op. The reap
+kills from one snapshot of `/proc`, so it can kill the op's shell while a child
+it has not reached, or one forked afterwards, goes on to write into the next op's
+output. The rule reads how the op ended, not whether a reap was sent, so a kill
+from anywhere (an OOM kill, say) is covered. The retirement happens before the
+handoff to a queued op, so no waiter is given the channel.
+
+**A lower status keeps the channel**, so an ordinary failure (`ENOENT` is 1, a
+script's own refusal 2, a missing binary 126 or 127) costs no reopen. It is safe
+because a shell that exits by itself has waited for its foreground children, and
+a killed shell is reported as 128+n:
+
+- **single-command rows**: the shell forks one process (`env`, which execs the
+  tool), so the shell exiting means the tool is gone;
+- **`readFile`, `writeFile`, the resize relay**: only foreground commands,
+  pipelines and `$(…)`, so a killed stage under a surviving shell still leaves
+  the script waiting for its last writer;
+- **`readDirs`**: every `find` that writes to the channel runs inside `$(…)`
+  with that substitution as its stderr, so the script cannot get past it while
+  the `find` lives.
+
+A new row or script must therefore background nothing. **The cost of a
+retirement is one reopen** for the next op: about 55 ms on `docker` against
+1.5 ms on a warm channel, and 34 ms against 2.8 ms on `agent` (`node:24-slim`
+target, median-scale figures over 25 samples each).
 
 **Failure asymmetry.** A channel that is dead or absent *before* an op starts is
 simply not offered, and the op takes the unchanged spawn path — including all of
@@ -1178,8 +1196,8 @@ worst pathological `readDir`.
 for as long as a transfer takes.** Most admitted ops are either fast and silent (`mkdir`, `chmod`,
 `rm -d`, `unlink`, `ln`) or slow and progressively noisy (`find` over a very
 large directory, a large `readFile`'s base64). A `writeFile` is neither: between
-the ready marker and the sentinel it emits **zero bytes on either stream by
-construction**, because the whole transfer is on stdin. An output-only timer is
+the ready marker and its completion line a successful one emits **zero bytes on
+either stream by construction**, because the whole transfer is on stdin. An output-only timer is
 therefore structurally blind to exactly the phase that takes longest, and on a
 daemon slower than the localhost this constant was measured against it would kill
 a healthy, progressing write. So the payload goes out one pipe buffer at a time
@@ -1196,11 +1214,11 @@ may remain. The cleanups in
 `buildWriteScript` run on a failed step, not on a SIGKILL. The whole table is in
 `docs/protocol.md` → "What an abandoned write leaves behind".
 
-**The residual silent window is bounded and does not grow with the payload.**
-After the host writes its last byte there is genuinely no signal left but the
-sentinel, and the far side still has whatever the kernel pipes hold — at most two
-pipe buffers — to decode. That tail is the same for a 1 KiB write and a 32 MiB
-one, which is why bounding the *transfer* is the whole of what this needs.
+**The residual silent window is bounded.** After the host writes its last byte
+the only signals left are the completion line and the sentinel, and the far side
+still has whatever the kernel pipes hold — at most two pipe buffers — to decode.
+A plain write then also copies its staged file over the target, a local copy that
+grows with the payload; the other modes' tail does not.
 
 **`CHANNEL_IDLE_MS` is anchored at both ends.** The measured medians are 2–7 ms,
 and the largest payload the protocol permits (`MAX_FILE_BYTES`) transfers in well
@@ -1472,11 +1490,12 @@ kill. That works because the token rides as the far-side **command's environment
 prefix** (`CC_EXEC_TOKEN=<tok> /bin/sh -c …`), never on the channel's own
 `docker exec -e`: measured, the channel shell's `/proc/<pid>/environ` carries
 zero tokens, the unmodified `buildReapScript` answers `CCREAP ok` having killed
-the op's tree alone, the channel survives, and the reaped op still emits its
-sentinel (with `$? = 137`) so its pool slot is reclaimed. A channel-wide token
-would instead mean reaping one op killed every other op on that channel, and the
-design would be rejected. Pinned by `tests/docker-live.test.mjs` → *"an op on a
-shared channel is reaped by its own token, and the channel survives"*.
+the op's tree alone, the relay spares the channel shell, and the reaped op still
+emits its sentinel, so it settles. The pool then retires the channel if the op
+ended by signal ("The held-open channel"). A channel-wide token would instead
+let a late reap kill the op now running on that channel. Pinned by
+`tests/docker-live.test.mjs` → *"an op on a shared channel is reaped by its own
+token, and no other op is touched"*.
 
 **The CHANNEL itself needs no token and joins no reap set.** Measured: a shell
 blocked on a `docker exec`'s stdin dies with its host client — unlike a *running*

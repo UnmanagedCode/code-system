@@ -40,7 +40,7 @@ const FIND_FIELDS = '%y\\t%m\\t%s\\t%T@\\t%l';
 // (providerSystem.ts). The format is two-character escapes, as in `FIND_FIELDS`.
 // Every `find` that writes to fd 3 runs inside `$(…)` with that substitution as
 // its stderr, so the script cannot pass it while the `find` lives — which is why
-// this script exiting 0 proves nothing is left writing (see `retireOnFailure`).
+// this script ending by itself proves nothing is left writing.
 const READ_DIRS_FIELDS = '%y\\t%m\\t%s\\t%T@\\0%l\\0%f\\0';
 const READ_DIRS_SCRIPT = [
   'F=$1; M=$2; shift 2; exec 3>&1',
@@ -66,6 +66,10 @@ const DIR_REQUEST = (v) => /^[LS]\/[^\0]*$/.test(v);
  * string element must be equal byte-for-byte, a function element is a free
  * operand. Nothing is optional: a row matches only a frame of exactly its
  * length, or, with `rest`, that fixed head followed by one or more operands.
+ *
+ * A NEW ROW MUST BACKGROUND NOTHING, AND ITS SHELL MUST NOT BE ABLE TO EXIT BY
+ * ITSELF WHILE SOMETHING IT FORKED CAN STILL WRITE: the pool keeps the channel of
+ * an op that ended by itself.
  */
 const ROWS = [
   { op: 'stat', argv: [...DERIVATION_PREFIX, 'stat', '-L', '-c', '%f %s %.3Y', '--', ANY] },
@@ -87,13 +91,11 @@ const ROWS = [
   // THE ONE VARIADIC ROW: a fixed head, then one or more operands. `maxCount`
   // bounds how long one op holds a channel; `maxBytes` keeps the composed script
   // under the kernel's 131072-byte limit on a single argument, since quoting
-  // turns one `'` into four bytes. `retireOnFailure`: the script forks as it
-  // goes, so a killed run can leave a `find` writing into the channel.
+  // turns one `'` into four bytes.
   {
     op: 'readDirs',
     argv: [...DERIVATION_PREFIX, 'sh', '-c', READ_DIRS_SCRIPT, 'sh', READ_DIRS_FIELDS, '1000'],
     rest: { each: DIR_REQUEST, maxCount: 64, maxBytes: 16 * 1024 },
-    retireOnFailure: true,
   },
 ];
 
@@ -168,7 +170,7 @@ function derivationShaped(argv) {
  * @param {{all?:boolean}} [opts] `all: true` answers the LIST of row names that
  *   matched, so a test can prove no row shadows another. Never used in
  *   production.
- * @returns {{ok:true, op:string, argv:string[], retireOnFailure?:true}
+ * @returns {{ok:true, op:string, argv:string[]}
  *          |{ok:false, reason:'envelope'|'excluded'|'oversize'|'no-row', drift:boolean}}
  */
 export function admits(f, { all = false } = {}) {
@@ -181,7 +183,7 @@ export function admits(f, { all = false } = {}) {
   for (const row of ROWS) {
     if (!matches(row, argv)) continue;
     if (!withinBounds(row, argv)) return { ok: false, reason: 'oversize', drift: false };
-    return { ok: true, op: row.op, argv, ...(row.retireOnFailure ? { retireOnFailure: true } : {}) };
+    return { ok: true, op: row.op, argv };
   }
   for (const row of EXCLUDED) {
     if (matches(row, argv)) return { ok: false, reason: 'excluded', drift: false };

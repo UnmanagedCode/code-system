@@ -566,10 +566,9 @@ test('an op that keeps producing output outlives its idle deadline many times ov
 
 // ── cancellation ─────────────────────────────────────────────────────
 
-// PINS that an aborted op releases its caller at once WITHOUT taking the channel
-// with it: `close` on a file operation reaps by token and the op still emits its
-// sentinel, so the channel is RECLAIMED rather than destroyed. Tearing it down
-// for one cancellation would cost every other op on it.
+// PINS that an abort alone does not retire a channel: the caller is released at
+// once, the op runs on to its sentinel, and having ended by itself it leaves the
+// channel to serve the next one.
 test('an aborted op rejects at once and the channel survives to serve the next one', async (t) => {
   // ONE channel allowed, which is what makes this discriminating: had the
   // abort torn the channel down, the pool would have had to OPEN a second one
