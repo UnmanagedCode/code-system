@@ -110,7 +110,7 @@ test('a host with no Git Bash is refused in the same words everywhere', { skip: 
     l.send({ type: 'exec', id: `e-${remoteId}`, remoteId, cwd: '/', argv: ['true'], stdin: 'ignore' });
     l.send({ type: 'readFile', id: `r-${remoteId}`, remoteId, path: '/etc/profile' });
     for (const id of [`e-${remoteId}`, `r-${remoteId}`]) {
-      const end = await l.waitFor(f => f.id === id, { timeoutMs: 20_000 });
+      const end = await l.waitFor(f => f.id === id && ['error', 'exit', 'end'].includes(f.type), { timeoutMs: 20_000 });
       assert.deepEqual([end.type, end.message], ['error', detail], id);
     }
   }
