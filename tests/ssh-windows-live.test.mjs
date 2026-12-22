@@ -17,6 +17,7 @@ import path from 'node:path';
 import { shellQuote } from '../src/launcher/fileops.mjs';
 import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
 import { settle, tempDir } from './dockerFixture.mjs';
+import { HOSTILE, batches, randomWords, tracingWords } from './hostileWords.mjs';
 import { Launcher, record, tempStore, writeRecord } from './helpers.mjs';
 
 const ENV = 'CODE_SYSTEM_WINDOWS_SSH';
@@ -25,16 +26,9 @@ const SKIP = raw ? false
   : `needs a Windows host: set ${ENV} to {"host","user","identityFile"} as JSON`;
 
 const sha = (b) => createHash('sha256').update(b).digest('hex');
-const RUNS = Array.from({ length: 9 }, (_, i) => '\\'.repeat(i + 1));
-const WORDS = [
-  ...RUNS.flatMap(r => ['a', ' ', "'", '"', '$', '`', '*', '%', '\n', '\r', 'é', '😀', ''].map(c => `x${r}${c}`)),
-  '\r', 'a\rb\r\n', '\\\\server\\share\\', 'C:\\Users\\x', '/c/Users/x', '//x', '^&!',
-];
-// Quoting makes a word a few times longer; this keeps each command short enough
-// for the command line, so the spelling is what is tested.
-const GROUPS = Array.from({ length: Math.ceil(WORDS.length / 45) }, (_, i) => WORDS.slice(i * 45, (i + 1) * 45));
+const GROUPS = batches(HOSTILE);
 
-test('commands reach a Windows host byte for byte', { skip: SKIP, timeout: 300_000 }, async (t) => {
+test('commands reach a Windows host byte for byte', { skip: SKIP, timeout: 600_000 }, async (t) => {
   const config = JSON.parse(raw);
   const dir = await tempDir(t);
   const cli = ['ssh', '-F', '/dev/null', '-o', `UserKnownHostsFile=${path.join(dir, 'known_hosts')}`, '-o', 'IdentityAgent=none'];
@@ -99,6 +93,14 @@ test('commands reach a Windows host byte for byte', { skip: SKIP, timeout: 300_0
       assert.ok(r.end.message.includes(`${cwd}:`), r.end.message);
     });
   }
+
+  await t.test('random words arrive exact, and no text of a word is evaluated', async () => {
+    const trace = `${scratch}/evaluated`;
+    for (const words of batches([...tracingWords(trace), ...randomWords(3000)])) {
+      assert.equal((await ok({ argv: ['/bin/sh', '-c', summed, 'sh', ...words] })).toString(), digest(words));
+    }
+    assert.equal((await ok({ argv: ['/bin/sh', '-c', '[ -e "$1" ] && echo RAN || echo CLEAN', 'sh', trace] })).toString(), 'CLEAN\n');
+  });
   await tr.disconnect(config);
 
   await t.test('a heredoc writes its exact text, and sed gets its exact expression', async () => {
@@ -110,7 +112,7 @@ test('commands reach a Windows host byte for byte', { skip: SKIP, timeout: 300_0
 
   await t.test('long commands arrive whole, with the verdict and without', async () => {
     for (const size of [9_000, 40_000, 1_000_000]) {
-      const words = Array.from({ length: Math.ceil(size / 1_000) }, (_, i) => `${i}é:`.padEnd(996, 'x'));
+      const words = Array.from({ length: Math.ceil(size / 1_000) }, (_, i) => `${i}é\\\\\r:`.padEnd(990, 'x'));
       for (const remoteId of ['known', 'unset']) {
         const out = await ok({ argv: ['/bin/sh', '-c', `cat; ${summed}`, 'sh', ...words] }, { remoteId });
         assert.equal(out.toString(), digest(words), `${size} characters, ${remoteId}`);

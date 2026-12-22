@@ -18,6 +18,7 @@ import { FS_ERROR_CODES } from '../src/launcher/protocol.mjs';
 import { probePtyHelper } from '../src/launcher/ptyhost.mjs';
 import { settle } from './dockerFixture.mjs';
 import { Launcher, record, safeKill, tempStore, writeRecord } from './helpers.mjs';
+import { HOSTILE, batches, randomWords, tracingWords } from './hostileWords.mjs';
 import { WINDOWS_KEEPS, stubWindowsSsh, windowsParses, windowsReceives } from './windowsSsh.mjs';
 
 const CONFIG = { host: 'box', user: 'me' };
@@ -42,28 +43,6 @@ function runOn(host, plan, input = plan.stdinHead ?? '') {
 }
 
 const nulls = (buf) => buf.toString('utf8').split('\0').slice(0, -1);
-
-// `words` in groups small enough to travel on the command line itself, so what
-// is under test is the spelling and not the way round it.
-function batches(words, room = 3000) {
-  const out = [[]];
-  let size = 0;
-  for (const w of words) {
-    const cost = shellQuote(w).length * 2;
-    if (size + cost > room) { out.push([]); size = 0; }
-    out.at(-1).push(w);
-    size += cost;
-  }
-  return out;
-}
-
-const AFTER = ['a', ' ', "'", '"', '$', '$HOME', '`', '*', '?', '[', '%', '%PATH%', '\n', '\t', '&', '!', '^', '\r', 'é', '😀', ''];
-const HOSTILE = [
-  ...Array.from({ length: 9 }, (_, i) => '\\'.repeat(i + 1)).flatMap(run => AFTER.flatMap(c => [run + c, `x${run}${c}y`, `"${run}${c}"`])),
-  ...AFTER,
-  '\r\n', 'a\rb\r', '\r\\\\\r', '"\r"', "'\r'", 'C:\\Users\\x', '\\\\server\\share\\', '/c/Users/x', '//x',
-  's/\\\\/\\//g', "it's \\\\'quoted\\\\'", '-n', 'trailing \n',
-];
 
 // ── the stand-in ─────────────────────────────────────────────────────
 
@@ -93,6 +72,20 @@ test('the stand-in reproduces each measured row', () => {
   assert.equal(windowsReceives('x'.repeat(32_701)), null, 'and past this it is refused');
   // The shell ignores a CR it did receive.
   assert.equal(windowsParses('a\rb'), 'ab');
+});
+
+// The spelling of a backslash rests on this row of the rule and on no other: a
+// run directly in front of a `"` arrives as it was sent, however it is mixed with
+// runs that do not.
+test('the stand-in leaves a backslash run alone directly before a double quote, and only there', () => {
+  for (let n = 1; n <= 20; n++) {
+    const run = '\\'.repeat(n);
+    const half = '\\'.repeat(Math.ceil(n / 2));
+    assert.equal(windowsReceives(`a${run}"b`), `a${run}"b`, `${n} before a quote`);
+    assert.equal(windowsReceives(`"${run}"${run}"`), `"${run}"${run}"`, `${n}, twice`);
+    assert.equal(windowsReceives(`a${run}'"b${run}"`), `a${half}'"b${run}"`, `${n}, with a single quote between`);
+    assert.equal(windowsReceives(`"${run} "`), `"${half} "`, `${n}, with a space between`);
+  }
 });
 
 // ── one spelling ─────────────────────────────────────────────────────
@@ -145,38 +138,49 @@ test('a cwd with backslash runs and a CR is entered exactly', async (t) => {
   }
 });
 
-test('2,000 seeded random words arrive byte-exact on every kind of host', () => {
-  let seed = 0x2f6e2b1;
-  const rnd = (n) => {
-    seed = (seed + 0x6d2b79f5) | 0;
-    let x = Math.imul(seed ^ (seed >>> 15), 1 | seed);
-    x = (x + Math.imul(x ^ (x >>> 7), 61 | x)) ^ x;
-    return ((x ^ (x >>> 14)) >>> 0) % n;
-  };
-  const alphabet = ['\\', '\\', '\\\\', '\\\\\\', "'", '"', '$', '`', '*', '%', ' ', '\n', '\r', '\t', '!', 'a', 'Z', '0', '/', 'é', '😀'];
-  const words = Array.from({ length: 2000 }, () =>
-    Array.from({ length: rnd(13) }, () => alphabet[rnd(alphabet.length)]).join(''));
+test('3,000 seeded random words arrive byte-exact on every kind of host', () => {
+  const words = randomWords(3000);
   for (const host of Object.keys(HOSTS)) {
     for (const group of batches(words)) {
-      const r = runOn(host, planOf({ argv: [...PRINTF, ...group] }));
+      const plan = planOf({ argv: [...PRINTF, ...group] });
+      assert.equal(plan.stdinHead, undefined, 'short enough for the command line');
+      const r = runOn(host, plan);
       assert.equal(r.status, 0, `${host}: ${r.stderr}`);
       assert.deepEqual(nulls(r.stdout), group, host);
     }
   }
 });
 
+// PINS that no text of a word is ever a command to the login shell, on every kind
+// of host: words that would each leave a file behind if it were.
+test('no text from a word is evaluated by the login shell', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-wintrace-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const trace = path.join(dir, 'evaluated');
+  for (const host of Object.keys(HOSTS)) {
+    for (const words of batches(tracingWords(trace))) {
+      const r = runOn(host, planOf({ argv: [...PRINTF, ...words] }));
+      assert.equal(r.status, 0, `${host}: ${r.stderr}`);
+      assert.deepEqual(nulls(r.stdout), words, host);
+      await assert.rejects(fs.stat(trace), { code: 'ENOENT' }, `${host} ran a word's text`);
+    }
+  }
+});
+
 // The property the arrival tests rest on, over every builder: nothing in the
 // string is a shape the runtime rewrites.
-test('no builder emits adjacent backslashes, a literal CR, or a backslash at the end', async (t) => {
+test('every builder keeps backslash runs in front of a double quote, and emits no CR and no backslash at the end', async (t) => {
   const stub = await stubWindowsSsh(t);
   const tr = createSshTransport({ cli: stub.cli });
   const nasty = 'a\\\\b\rc\\\\\\';
+  const noCr = nasty.replace('\r', '');
   await tr.reap(CONFIG, { pid: null, token: TOKEN, remoteId: 'r1' });
   await tr.reap(CONFIG, { pid: null, token: TOKEN, remoteId: 'r1', sid: '999999999' });
   const relays = await stub.commands();
   assert.equal(relays.length, 2);
   const strings = {
     argv: planOf({ argv: ['x', nasty] }).args.at(-1),
+    noCr: planOf({ argv: ['x', noCr] }).args.at(-1),
     shell: planOf({ argv: null, shell: nasty }).args.at(-1),
     env: planOf({ env: { K: nasty } }).args.at(-1),
     cwd: planOf({ cwd: `/${nasty}` }).args.at(-1),
@@ -186,7 +190,7 @@ test('no builder emits adjacent backslashes, a literal CR, or a backslash at the
     sessionReap: relays[1],
   };
   for (const [name, s] of Object.entries(strings)) {
-    assert.equal(/\\\\|\r|\\$/.test(s), false, `${name}: ${JSON.stringify(s)}`);
+    assert.equal(/\\{2,}(?!["\\])|\r|\\$/.test(s), false, `${name}: ${JSON.stringify(s)}`);
     assert.equal(windowsParses(s), s, name);
   }
   // Fixed commands never need the way round the command line.

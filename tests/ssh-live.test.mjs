@@ -30,6 +30,7 @@ import { SCHEMA } from '../src/store.mjs';
 import { ChannelPool } from '../src/launcher/channel.mjs';
 import { readFileOp, writeFileOp } from '../src/launcher/fileops.mjs';
 import { assertCutWritesLeaveTarget } from './cutRows.mjs';
+import { HOSTILE, batches, randomWords, tracingWords } from './hostileWords.mjs';
 import { LSTAT, bareShellCount, blockingFifo } from './liveChannel.mjs';
 import { cutOutputTransport, cutTransport } from './cutTransport.mjs';
 import { Launcher, tempStore, writeRecord } from './helpers.mjs';
@@ -1372,6 +1373,32 @@ for (const shell of ['/bin/bash', '/usr/bin/fish', '/bin/tcsh']) {
     l.send({ type: 'signal', id: 's', signal: 'SIGKILL', processGroup: true });
     await l.waitFor(f => f.id === 's' && f.type === 'exit');
     assert.ok(await settle(async () => (await markerCount(g.cli, target.name, marker)) === 0), l.stderr);
+  });
+}
+
+// PINS the one spelling under every login shell this provider serves, with the real
+// programs: words arrive exact, several awkward ones to a command, and no text of
+// a word is ever run. fish is the one that reads backslashes inside single quotes.
+for (const [shell, image] of [
+  ['/bin/bash', 'debian'], ['/bin/dash', 'debian'], ['/usr/bin/fish', 'debian'], ['/bin/ash', 'alpine'],
+]) {
+  live(`hostile and random words are exact, and never evaluated, under the login shell ${shell}`, async (t, g) => {
+    const target = await withSshTarget(t, g, { image });
+    const set = await inTarget(g.cli, target.name, `sed -i '/^root:/s,:[^:]*$,:${shell},' /etc/passwd && grep ^root: /etc/passwd`);
+    assert.ok(set.stdout.trim().endsWith(`:${shell}`), `${set.stdout}${set.stderr}`);
+    await target.transport().connect(target.config);
+    const l = launcherFor(t, await storeFor(t, target), target.sshEnv);
+    await l.hello();
+    const trace = '/tmp/cc-evaluated';
+    const groups = batches([...HOSTILE, ...tracingWords(trace), ...randomWords(3000)]);
+    for (const [i, words] of groups.entries()) {
+      l.send({ type: 'exec', id: `w${i}`, remoteId: 'alpha', cwd: '/', argv: ['printf', '%s\\0', ...words], stdin: 'ignore' });
+      const end = await l.waitFor(f => f.id === `w${i}` && (f.type === 'exit' || f.type === 'error'));
+      assert.equal(end.code, 0, `${JSON.stringify(end)} ${textOf(l.frames, `w${i}`, 'stderr')}`);
+      assert.deepEqual(textOf(l.frames, `w${i}`).split('\0').slice(0, -1), words);
+    }
+    const left = await inTarget(g.cli, target.name, `[ -e ${trace} ] && echo RAN || echo CLEAN`);
+    assert.equal(left.stdout, 'CLEAN\n');
   });
 }
 
