@@ -1437,6 +1437,42 @@ exec sleep 20
   assert.doesNotThrow(() => process.kill(pid, 0), 'the holder was still alive');
 });
 
+// An `ssh` that runs `script` for whatever it is asked.
+async function scriptedSsh(t, script) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-sshscript-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, 'ssh');
+  await fs.writeFile(bin, `#!/bin/sh\ncat >/dev/null &\n${script}\n`, { mode: 0o755 });
+  return createSshTransport({ cli: [bin] });
+}
+const reapOn = (tr, loginShell) => tr.reap(CONFIG, { pid: null, token: 'tok', remoteId: 'r1', loginShell })
+  .then(n => n, e => e.message);
+
+// PINS: a relay that ran out of time says that, and not whatever the far side happened to
+// have written to stderr; one whose answer did arrive is believed, though its client is
+// still there at the limit.
+test('reap: a timeout names itself, and an answer that arrived before it counts', async (t) => {
+  await withTmpdir(t);
+  const [silent, answered] = await Promise.all([
+    scriptedSsh(t, 'echo "/proc/7/environ: No such file or directory" >&2; exec sleep 20'),
+    scriptedSsh(t, 'echo "CCREAP ok 3 4"; exec sleep 20'),
+  ].map(async (tr) => reapOn(await tr, 'posix')));
+  assert.match(silent, /no answer within \d+ ms/);
+  assert.doesNotMatch(silent, /No such file/);
+  assert.equal(answered, 3);
+});
+
+// PINS: only a host known to be Windows gets the long limit. A slow answer is a failure
+// anywhere else, as shutdown leaves no time for it.
+test('reap: a Windows host gets longer to answer than any other', async (t) => {
+  await withTmpdir(t);
+  const tr = await scriptedSsh(t, 'sleep 1.7; echo "CCREAP ok 1 4"');
+  const [posix, unset, cmd, gitBash] = await Promise.all(['posix', undefined, 'cmd', 'git-bash'].map(s => reapOn(tr, s)));
+  assert.match(posix, /no answer within/);
+  assert.match(unset, /no answer within/);
+  assert.deepEqual([cmd, gitBash], [1, 1]);
+});
+
 // ── U18: where the control directory is created, and where it is NOT ──
 
 // PINS A DESIGN CONSTRAINT THAT WAS MEASURED, and the measurement contradicts
