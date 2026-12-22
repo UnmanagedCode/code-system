@@ -464,8 +464,17 @@ function runSsh(cli, args, { timeoutMs, env }) {
     const out = [];
     const err = [];
     let settled = false;
+    // The bound settles the call itself: `close` may not fire until the remote
+    // command ends, because a master holds a copy of this client's stderr.
     const timer = setTimeout(() => {
       if (child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } }
+      done({
+        code: 1,
+        signal: 'SIGKILL',
+        stdout: Buffer.concat(out).toString('utf8'),
+        stderr: Buffer.concat(err).toString('utf8'),
+        error: null,
+      });
     }, timeoutMs);
     timer.unref?.();
     const done = (v) => {

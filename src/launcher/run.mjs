@@ -133,7 +133,12 @@ function spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData
       if (!child.pid) return;
       try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
     };
-    const onAbort = () => killGroup();
+    // Rejects AT THE ABORT, not at `close`, which may not fire until the far-side
+    // command ends (an ssh master holds a copy of its client's stderr).
+    const onAbort = () => {
+      killGroup();
+      reject(new Error('operation was closed by the client'));
+    };
     signal?.addEventListener('abort', onAbort, { once: true });
     const settle = (fn) => (...args) => {
       signal?.removeEventListener('abort', onAbort);

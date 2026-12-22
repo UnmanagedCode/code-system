@@ -1168,7 +1168,7 @@ a killed shell is reported as 128+n:
 A new row or script must therefore background nothing. **The cost of a
 retirement is one reopen** for the next op: about 55 ms on `docker` against
 1.5 ms on a warm channel, and 34 ms against 2.8 ms on `agent` (`node:24-slim`
-target, median-scale figures over 25 samples each).
+target, over 25 samples each).
 
 **Failure asymmetry.** A channel that is dead or absent *before* an op starts is
 simply not offered, and the op takes the unchanged spawn path — including all of
@@ -1473,15 +1473,25 @@ trip into the container per command, buying nothing. (Reviewed twice; do not
 re-litigate. Fenced by `tests/docker-live.test.mjs` → *"five commands that exit
 on their own cost exactly five docker invocations"*.)
 
-**A command WE TERMINATED is reaped — that is the same case, at four sites.**
+**A command WE TERMINATED is reaped, and the reap goes out WITH THE KILL.**
 `reap` exists for the case where the host-side proxy was **killed** while the far
-side kept running. `close` and shutdown are two such sites; a **`timeoutMs`
-expiry** and a **`signal` frame** are the other two, because
-`Session.#terminate` kills the host-side proxy and — measured for `docker` — the
-container process keeps running. Without it the launcher emits
+side kept running: a **`timeoutMs` expiry**, a **`signal` frame**, `close` and
+shutdown. For the first three, `Session.#terminate` signals the host child and
+sends the reap in the same turn. Without it the launcher emits
 `{code:124, timedOut:true}`, cc's own "the provider killed it", for a command
-still running in the container. `#terminate` therefore sets `state.terminated`,
-and the child's `close` handler reaps when it is set.
+still running on the target. The reap cannot wait for the child's `close` event:
+an ssh master holds a copy of its client's stderr, so `close` may not fire until
+the remote command ends, and the reap is what ends it.
+
+**A target that never lets go is answered at a bound.** After SIGTERM or SIGKILL,
+if `close` has not fired within `killGraceMs` (`DEFAULT_KILL_GRACE_MS` unless the
+frame carries one) plus `REAP_DEADLINE_MS`, the exec gets its terminal frame
+anyway, with `descendantsMaySurvive`, and nothing follows it. The grace is part
+of the delay because answering cancels the pending SIGKILL. Other signals arm no
+bound: a command may handle one and carry on, and must stay open. The same
+constraint applies to the other waits on a killed child: `makeRunner`
+(`run.mjs`) rejects at the abort, and `runSsh` (`kinds/ssh.mjs`) settles at its
+own timeout.
 
 **A CHANNEL OP IS REAPED BY ITS OWN TOKEN, AND THE CHANNEL IS NOT.** A channel
 op has no host-side child at all — it is a command inside a shell that is already
@@ -1684,7 +1694,9 @@ living in the socket: cc restarts launchers, and tearing the connection down on
 every restart would make the multiplexing worthless. `ControlPersist=600` is
 what stops a master orphaned by a crashed launcher living for ever. `reap` still
 has work to do, because killing the local slave does **not** kill the remote
-command (measured).
+command (measured). The master also keeps a killed slave's stderr open until the
+remote command ends, so node's `close` on that child waits that long, while
+`exit` does not.
 
 **How `ssh` reaps: the same token scan `docker` uses.** Extracted to
 `kinds/reapscript.mjs` when this kind landed — identical mechanism, identical
