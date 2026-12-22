@@ -35,7 +35,7 @@ import { CHANNEL_CAP } from '../channel.mjs';
  *                                   no spawning — the core spawns it, which is what
  *                                   makes every kind's argv assertable with no
  *                                   docker and no ssh.
- * @property {(config:object, ctx:{remoteId:string|null})
+ * @property {(config:object, ctx:{remoteId:string|null, loginShell?:LoginShell})
  *            => (SpawnPlan & {maxPayloadBytes?:number, probeIdle?:boolean, serialOpen?:boolean,
  *                  login?:string, openFailed?:(end:{code:number, stderr:string, signal:AbortSignal})
  *                    => Promise<{hold:boolean, final:boolean}|null>})|null} [channelPlan]
@@ -44,8 +44,9 @@ import { CHANNEL_CAP } from '../channel.mjs';
  *   into instead of paying a process + daemon + container-exec setup per frame
  *   (measured: 84–94 ms → 3.5–4.4 ms per op). It must be INVARIANT across every
  *   op that may ride it — no cwd, no per-op env, no per-exec token — because the
- *   pool keys its channels on this argv and `env`, and a running shell has no
- *   per-op command line to put anything on. `maxPayloadBytes` keeps a larger stdin payload off
+ *   pool keys its channels on this argv, `env` and `stdinHead`, and a running shell
+ *   has no per-op command line to put anything on. A `stdinHead` is written once,
+ *   as the channel opens. `maxPayloadBytes` keeps a larger stdin payload off
  *   the channel; `probeIdle` has a channel that sat idle prove itself before it
  *   is handed an op; `serialOpen` opens one channel of a `login` at a time.
  *   `openFailed` reads the client of an open that exited by itself: `hold` opens
@@ -57,7 +58,7 @@ import { CHANNEL_CAP } from '../channel.mjs';
  *   A KIND WITHOUT IT IS UNTOUCHED. Every call site treats an absent member as
  *   "no channel offered" and takes the per-op spawn path, which is why `host`
  *   is unaffected although `makeRunner` is shared by every kind.
- * @property {(config:object, req:{command:string[], token:string, remoteId:string|null, windowsHost?:boolean})
+ * @property {(config:object, req:{command:string[], token:string, remoteId:string|null, loginShell?:LoginShell})
  *            => {file:string, args:string[], env?:Record<string,string>}} [ptyPlan]
  *   OPTIONAL, and PURE. A TERMINAL's client: wraps `command` — the far-side
  *   trampoline (kinds/ptyscript.mjs), opaque here — in whatever reaches the
@@ -110,7 +111,7 @@ import { CHANNEL_CAP } from '../channel.mjs';
  *   `disconnect` throwing is a warning on an otherwise-successful disable —
  *   disabling is a safety action and must not be blockable.
  * @property {(config:object, res:{code:number, stdout:string, stderr:string, stderrTail?:string})
- *            => {code:string, message:string, stderr?:string}|null} [classifyFailure]
+ *            => {code:string, message:string, stderr?:string, reason?:string}|null} [classifyFailure]
  *   OPTIONAL. Reads THE TRANSPORT's own error vocabulary — a docker daemon
  *   response, an ssh refusal — and turns a non-zero exit into a named protocol
  *   failure instead of an `exit` frame. Returns null when the failure is the
@@ -122,12 +123,14 @@ import { CHANNEL_CAP } from '../channel.mjs';
  *   bounded END of stderr, for a transport whose own diagnostic can arrive
  *   after the command's output (`agent`: a session lost mid-command). It is
  *   absent where no tail exists (a terminal that never started).
+ *
+ *   `reason` reaches the runner's caller as `ProtocolError.reason` and no frame.
  */
 
 /**
  * @typedef {{argv:string[]|null, shell:string|null, cwd:string,
  *            env:Record<string,string>|null, stdinMode:'pipe'|'ignore',
- *            remoteId:string|null, token:string, windowsHost?:boolean}} ExecRequest
+ *            remoteId:string|null, token:string, loginShell?:LoginShell}} ExecRequest
  *
  * `env` is THE FRAME'S OWN `env`, passed through unchanged: an object REPLACES
  * the environment exactly as posix_spawn does (§5), and `null` means inherit
@@ -146,8 +149,17 @@ import { CHANNEL_CAP } from '../channel.mjs';
  * command's environment itself, inside spawnPlan, which is why the core never
  * injects it into `env` and cannot pollute a frame-supplied environment.
  *
- * `windowsHost` is the stored `baseline.windowsHost`, and absent means not
- * determined. A kind may rely on `false`; it must be right without a verdict.
+ * `loginShell` is the stored `baseline.loginShell`, here and on `channelPlan`,
+ * `ptyPlan` and the `ExecHandle`.
+ */
+
+/**
+ * What answers a command string on an ssh host, as the last baseline probe found
+ * it. `posix`: a machine that is not Windows. `git-bash`: a Windows machine that
+ * answered through a POSIX shell. `cmd`: cmd.exe. Absent: not determined. A kind
+ * may rely on `posix`; it must be right, or fail having run nothing, whatever
+ * answers in any other case.
+ * @typedef {'posix'|'git-bash'|'cmd'|undefined} LoginShell
  */
 
 /**
@@ -165,7 +177,7 @@ import { CHANNEL_CAP } from '../channel.mjs';
 
 /** @typedef {{connected:boolean, detail:string, fingerprint:string|null}} Reachability */
 /**
- * @typedef {{pid:number|null, token:string, remoteId:string|null, sid?:string|null}} ExecHandle
+ * @typedef {{pid:number|null, token:string, remoteId:string|null, sid?:string|null, loginShell?:LoginShell}} ExecHandle
  * `sid` is set only for a terminal whose trampoline reported its session: the
  * reap is then scoped to it (`reapScriptFor`, kinds/reapscript.mjs).
  */

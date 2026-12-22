@@ -24,7 +24,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { controlPathFor, createSshTransport } from '../src/launcher/kinds/ssh.mjs';
 import { buildReapScript } from '../src/launcher/kinds/reapscript.mjs';
-import { PROBE_SCRIPT, parseProbeOutput } from '../src/baseline.mjs';
+import { PROBE_SCRIPT, parseProbeOutput, probeBaseline } from '../src/baseline.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import { SCHEMA } from '../src/store.mjs';
 import { ChannelPool } from '../src/launcher/channel.mjs';
@@ -1322,7 +1322,7 @@ live('hostile words reach a real host byte-exact, as argv and in the environment
 // PINS that the way round the Windows limit is safe before the host is known: a
 // Linux host with no stored verdict gets a long command whole, and the command
 // reads end of input.
-live('a long command arrives whole on a host with no windowsHost verdict', async (t, g) => {
+live('a long command arrives whole on a host with no stored login shell', async (t, g) => {
   const target = await withSshTarget(t, g);
   const l = launcherFor(t, await storeFor(t, target), target.sshEnv);
   await l.hello();
@@ -1406,6 +1406,46 @@ for (const [shell, image] of [
     }
     const left = await inTarget(g.cli, target.name, `[ -e ${trace} ] && echo RAN || echo CLEAN`);
     assert.equal(left.stdout, 'CLEAN\n');
+  });
+}
+
+// PINS that a first contact, which has to be safe for cmd.exe too, works under every
+// login shell this provider serves: the probe records `posix`, and before and after
+// that an exec and the held channel answer exactly and with nothing on stderr.
+for (const [shell, image] of [
+  ['/bin/bash', 'debian'], ['/bin/dash', 'debian'], ['/usr/bin/fish', 'debian'], ['/bin/ash', 'alpine'],
+]) {
+  live(`first contact and after it, under the login shell ${shell}`, async (t, g) => {
+    const target = await withSshTarget(t, g, { image });
+    const set = await inTarget(g.cli, target.name, `sed -i '/^root:/s,:[^:]*$,:${shell},' /etc/passwd && grep ^root: /etc/passwd`);
+    assert.ok(set.stdout.trim().endsWith(`:${shell}`), `${set.stdout}${set.stderr}`);
+    const tr = target.transport();
+    await tr.connect(target.config);
+    const baseline = await probeBaseline(tr, { config: target.config, remoteId: 'alpha' }, 'fp');
+    assert.equal(baseline.loginShell, 'posix');
+    assert.equal(baseline.windowsHost, false);
+
+    const store = await tempStore();
+    t.after(() => store.cleanup());
+    const state = { state: 'ok', fingerprint: 'fp', missing: [], checkedAt: null };
+    await writeRecord(store.dir, sshRecord('first', target.alias));
+    await writeRecord(store.dir, sshRecord('after', target.alias, { baseline: { ...state, loginShell: baseline.loginShell } }));
+    const l = launcherFor(t, store, target.sshEnv);
+    await l.hello();
+    const hostname = (await inTarget(g.cli, target.name, 'cat /etc/hostname')).stdout;
+    for (const remoteId of ['first', 'after']) {
+      const words = ["it's", 'a\\', 'b\\\\', '\r', '"$HOME"', 'x & y'];
+      l.send({ type: 'exec', id: `e-${remoteId}`, remoteId, cwd: '/', argv: ['printf', '%s\\0', ...words], stdin: 'ignore' });
+      assert.equal((await l.waitFor(f => f.id === `e-${remoteId}` && (f.type === 'exit' || f.type === 'error'))).code, 0);
+      assert.deepEqual(textOf(l.frames, `e-${remoteId}`).split('\0').slice(0, -1), words);
+      assert.equal(textOf(l.frames, `e-${remoteId}`, 'stderr'), '');
+      l.send({ type: 'readFile', id: `r-${remoteId}`, remoteId, path: '/etc/hostname' });
+      assert.equal((await l.waitFor(f => f.id === `r-${remoteId}` && (f.type === 'end' || f.type === 'error'))).type, 'end');
+      assert.equal(bytesOf(l.frames, `r-${remoteId}`).toString(), hostname);
+    }
+    l.closeStdin();
+    await l.exited;
+    assert.match(l.stderr, /channel carried 2 of 2 admitted ops on 2 channels/);
   });
 }
 

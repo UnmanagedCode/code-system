@@ -48,7 +48,11 @@ unknown key is ignored, so any other key would be a field with no reader.
 descriptor the hello used to carry (`os`, `pathSep`, `shell`, `home`) is
 deleted: `shell` was the only field cc ever read — it opened the long-lived
 shell with it — and that shell is gone. **Do not reintroduce a per-kind
-`defaultShell`, a per-remote `shell` field, or a probe for either.**
+`defaultShell`, a per-remote `shell` field, or a probe for either.** That is about
+which shell runs a `shell` exec: always `/bin/bash -lc`. The stored
+`baseline.loginShell` is another fact, how a command string has to be sent to
+reach an ssh host at all (["`ssh` — what goes on the wire"](#ssh--what-goes-on-the-wire)),
+and it is never on this wire.
 
 **`docker`'s `false` is a decision, not a placeholder.** It is *achievable*:
 measured, a `docker exec`'d process is already its own process-group and session
@@ -93,7 +97,7 @@ fed by `StoreRemoteSource.mirrorFor` (`src/launcher/remotes.mjs`), which reads
 | switched **off**, or unknown id | id-addressed `ENOREMOTE` — `lookup` runs before the frame's own handler, for all four request frames |
 
 **The host check** (`src/launcher/hostos.mjs`: `HOST_LINE`, `windowsHostFrom`;
-Windows means a `uname -s` answer matching `^(MINGW|MSYS)`) runs only for a kind
+Windows means a `uname -sr` answer matching `^(MINGW|MSYS)`) runs only for a kind
 with `Transport.mayBeWindows`, a mirror that passes `rootHidesDrives`
 (`src/mirror.mjs`) and no stored `baseline.windowsHost`: one round trip per
 connection generation once answered (a failed check is not memoised, so each
@@ -705,8 +709,8 @@ set (the password value is never hashed).
 
 The remote command is a **single argv element**: every token below quoted once
 with `wireQuote`, joined with spaces, **and prefixed with one space**, so the
-string never begins with `'`. Win32-OpenSSH with Git for Windows' `bash.exe` as
-`DefaultShell` drops every argument after the first word of a command that
+string never begins with `'`. Win32-OpenSSH, when Git for Windows' `bash.exe` is
+its default shell, drops every argument after the first word of a command that
 begins with `'`; a POSIX login shell skips the blank, so Linux targets parse the
 same argv. `remoteCommand` in `kinds/ssh.mjs` is the one function that builds
 the string, for `spawnPlan`, `ptyPlan`, `channelPlan` and `reap` alike.
@@ -726,17 +730,66 @@ nothing else. bash, dash, BusyBox ash and fish are tested; fish was measured fro
 2.7.1 to 4.0.2, and the CR form asks nothing of its version. The CR form costs one
 `/bin/sh` and one subshell on the target, for commands with a CR only.
 
-**A long command goes over stdin** (`commandDelivery` in `kinds/ssh.mjs`), because
-Git Bash silently keeps only the first 8,186 characters of a command string and
-may run them. Exec and file operations only:
+**How that string reaches the host** (`commandDelivery` in `kinds/ssh.mjs`) depends
+on the stored `baseline.loginShell`, which the baseline probe records for ssh:
 
-| Command string | Stored `baseline.windowsHost` | Sent |
+| `loginShell` | Recorded when the shell that answered is |
+|---|---|
+| `posix` | on a machine that is not Windows |
+| `git-bash` | a POSIX shell on a Windows machine: `uname -sr` begins `MINGW`, `MSYS` or `CYGWIN`, or contains `microsoft` (WSL), in any case |
+| `cmd` | `cmd.exe` |
+| absent | not determined |
+
+| `loginShell` | Command string | Sent |
 |---|---|---|
-| up to `WINDOWS_COMMAND_MAX` characters | any | as ssh's argument |
-| longer | `false` | as ssh's argument |
-| longer | `true`, or none yet | on stdin (`SpawnPlan.stdinHead`), behind the fixed command below |
-| over `LONG_COMMAND_MAX` bytes on stdin | `true`, or none yet | nothing: `error` `EUNKNOWN` naming the size and the limit |
-| a **terminal's**, longer than `WINDOWS_COMMAND_MAX` | `true`, or none yet | nothing: `error` `EUNKNOWN`. A terminal's stdin is its keyboard |
+| `posix` | any | as ssh's argument, exactly as built above |
+| `git-bash` or absent | up to `WINDOWS_COMMAND_MAX` characters with the guard | **the guard line**, then the string, as ssh's argument |
+| `git-bash` or absent | longer | the guard line, then the fixed `head -c` command below; the string on stdin (`SpawnPlan.stdinHead`) |
+| `cmd` | any | **the starter**; the string on stdin |
+| any but `posix` | over `LONG_COMMAND_MAX` bytes on stdin | nothing: `error` `EUNKNOWN` naming the size and the limit |
+
+Execs, file operations, held channels, the host check and the kill relay all go
+this way. A **terminal's** stdin is its keyboard, so its string is never sent on it:
+with `cmd`, or when it is too long with the guard, the terminal is refused
+(`error` `EUNKNOWN`).
+
+**The guard** (`CMD_GUARD`) is one line in front of the string, closed by a newline:
+
+```
+set "code_system" "x=" # & echo code-system: this login shell is cmd.exe>&2& exit 125
+```
+
+`cmd.exe /c` stops reading at the first newline. So `cmd.exe` never sees any of
+the string, whose quotes it does not honour: it prints the marker and exits 125.
+To bash, dash, BusyBox ash and fish the line is a `set` with no effect and a comment.
+
+**The starter** (`CMD_STARTER`) is fixed text, and nothing of the caller's is in it:
+
+```
+set "code_system" "x=" # & (for %I in ("%LOCALAPPDATA%\Programs\Git\bin\bash.exe" "%ProgramFiles%\Git\bin\bash.exe") do @if exist %I (%I & exit)) & (for %I in (git.exe) do @if not "%~$PATH:I"=="" if exist "%~dp$PATH:I..\bin\bash.exe" ("%~dp$PATH:I..\bin\bash.exe" & exit)) & echo code-system: Git Bash was not found>&2& exit 125
+exec /bin/bash
+```
+
+- `cmd.exe` runs the first `bash.exe` it finds, by full path. `bash` by name would
+  be WSL's. With none it prints its own marker and exits 125.
+- A host whose shell has become Git Bash since runs the second line instead.
+- That bash reads its script from stdin, which opens with (`starterHead`):
+
+  ```
+  { [ -r ~/.bashrc ] && . ~/.bashrc </dev/null
+  export SHELL="$BASH"
+  exec <the command string>
+  }
+  ```
+
+  A copy cut short leaves the `{` open: a syntax error, and nothing runs.
+  `~/.bashrc` is read because bash also reads it when sshd starts it directly.
+  `SHELL` would otherwise name `cmd.exe`. What follows the `}` line is the
+  command's own stdin.
+
+**A command too long for a command line.** Git Bash silently keeps only the first
+8,186 characters of a command string and may run them, so a longer one goes behind
+this fixed command:
 
 ```
  '/bin/sh' '-c' 'set -- "$(head -c <bytes>)"; case $1 in *" #<token>") eval "exec $1";; esac; if command -v head >/dev/null; then echo "code-system: the command did not arrive whole"; else echo "code-system: a command this long needs head on the PATH of the login shell"; fi >&2; exit 125'
@@ -754,7 +807,7 @@ may run them. Exec and file operations only:
   and two forms put the whole command text into one: a command with a CR in any
   word, and a `shell` exec, whose text is `bash -lc`'s argument. Past it nothing
   runs: exit 126, `Argument list too long`. An `argv` exec with no CR has the limit
-  per word only. With a stored `false` the command is ssh's own argument, so cc's
+  per word only. With a stored `posix` the command is ssh's own argument, so cc's
   host refuses it first, in every form: `error` `EUNKNOWN`, `spawn E2BIG`.
 - **`head` must be on the login shell's `PATH`.** Without it nothing runs, and
   exit 125 comes with a message that names `head`.
@@ -782,7 +835,8 @@ leading space in front of the first):
 
 **`ssh` takes a SHELL STRING, not an argv, and this is the contract sentence a
 reader must not have to derive.** Everything after the destination is joined by
-ssh and **tokenized by the target's login shell**, which must read the spelling
+ssh and **tokenized by the target's login shell** (under `cmd.exe`, by the Git Bash
+the starter runs), which must read the spelling
 above as a POSIX shell does. **tcsh is not supported**: it allows no newline inside
 quotes, so the baseline probe and the kill relay fail there. On a Windows host the
 string is rewritten and cut before that shell sees it, which the spelling and the
@@ -945,6 +999,8 @@ once, in `.wiki/gotchas/ssh-controlmaster-transport.md` §1.
 | 255 | stderr | `Host key verification failed` on a line of ssh's own **opening** — either the first line, or the second when ssh prefixes it (with CRLF) with `No <type> host key is known for … strict checking.` Reached only when `CODE_SYSTEM_SSH` forces strict checking | `EUNKNOWN` naming `known_hosts` and `CODE_SYSTEM_SSH`, same reason |
 | **127** | stderr | one line opening `env: ` — GNU `env: '<argv0>': No such file or directory`, BusyBox `env: can't execute '<argv0>': No such file or directory`. GNU adds a hint line, `env: use -[v]S to pass options in shebang lines`, when the command name contains whitespace; that exact line (`ENV_SHEBANG_HINT`) is the only permitted second line | `ENOENT` — §5's "a command that never started is an `error` frame, not an `exit` frame" |
 | **125** | stderr | `code-system: cannot change directory to <dir>: <the login /bin/sh's own cd diagnostic>`, **opening** stderr — our marker, from `CHDIR_SCRIPT` | `ENOENT`, same reason. **Note the different exit code.** `125` + an `env: ` line is the *command's own* failure (a nested `env`), and `127` + our marker is too |
+| **125** | stderr | `code-system: this login shell is cmd.exe`, **opening** stderr: the guard's answer | `EUNKNOWN` (`cmdShellText`, `src/launcher/hostos.mjs`): the shell is not the one last recorded, nothing was run, Disconnect and Connect |
+| **125** | stderr | `code-system: Git Bash was not found`, **opening** stderr: the starter's answer | `EUNKNOWN` (`NO_GIT_BASH_TEXT`): the places looked in, and to install Git for Windows |
 | anything else | — | — | **not a transport failure**: the command's own `exit` frame |
 
 **Two anchors are in use, and the difference is measured rather than stylistic.**
@@ -964,7 +1020,23 @@ normalised diagnostic as `stderr` and quote the **matched line** in the message,
 because ssh's host-key refusal spans two lines and the first is the less useful
 half.
 
-**A KNOWN LIMITATION, stated rather than claimed away.** The bound above is a
+**The baseline probe acts on the two `cmd.exe` answers** (`probeBaseline` in
+`src/baseline.mjs`; `ProtocolError.reason`, which is on no wire). It always asks as
+if no `loginShell` were stored:
+
+| Answer to the guarded probe | Then |
+|---|---|
+| the guard's marker | asked again through the starter; `loginShell: 'cmd'` |
+| … and the starter's marker | `unsupported`, the card and every operation say `NO_GIT_BASH_TEXT` |
+| nothing on stdout, and PowerShell's `ParserError` on stderr | `unsupported`, both say `POWERSHELL_TEXT`; no `loginShell` |
+| anything else | read as the probe's output |
+
+Only the probe recognises PowerShell. An operation sent to it on an older verdict
+runs nothing and fails with PowerShell's own exit status and error text, as if
+they were the command's; no code or message of ours names PowerShell until the
+card has been reconnected.
+
+**A KNOWN LIMITATION, stated rather than claimed away.** The bound on forging a row is a
 bound on plausibility, not a proof, and there is one case where it is *not*
 implausible: a caller's own command that runs `ssh`, `scp` or git-over-ssh and
 whose **first** action fails — a submodule fetch, a jump host — prints these
@@ -1341,7 +1413,7 @@ only and re-derived at every start.
 | `POST /api/registration/retry` | the only retry; user-driven |
 | `GET /api/agent/broker` | the agent listener: `{listen, dialDefault, running, pid?, address?, error?, refusals:[{remoteId, reason, peer, at}]}`. `listen` is `CODE_SYSTEM_AGENT_LISTEN` (or its default); `dialDefault` is `127.0.0.1:<port>`, the port the broker actually holds when it runs; `error` is why it does not (its `broker-error.json`, or no agent remote exists); `refusals` are agents refused for a remote id no agent card has (`unknown-remote`, `not-an-agent-remote`), the last few. Never a secret |
 | `GET /api/kinds` | `{kinds:[{kind,label,configFields,mirrorByDefault,channelCap}], mirrorDefaults:{root,exclude}}` — the card UI's form definition, per registered kind, plus the Advanced group's prefill from `src/mirror.mjs`'s `DEFAULT_MIRROR`. **`mirrorByDefault`** is always a boolean, read from the kind's `KIND_META` (`true` for docker, ssh and agent): whether a new remote's create form starts with the mirror box ticked. **`channelCap`** is `CHANNEL_CAP` (`{min, default, max}`, `src/launcher/channel.mjs`) for a kind with a channel pool (`KIND_META.channelPool`) and `null` otherwise; the cap field's bounds and placeholder come from it. A `configFields` entry may carry **`advanced: true`** (docker's `user`; ssh's `port`, `password`, `identityFile`): render it in the card's Advanced group instead of the connection block. A field may also carry **`credential: true`** (ssh's `identityFile`, additive on the descriptor): REST still serves it, but the MCP views withhold it. It is otherwise an ordinary config field — same validator, same store, same reset-on-change. `GET /api/health` keeps a **plain** kind-name list: a liveness probe has no use for descriptors or defaults |
-| `GET /api/remotes` | every stored remote, each with a live `reachability`, a `baseline` and its `mirror`; A `baseline` from a probe that answered the host question carries `windowsHost` (boolean; absent means not determined). A remote with `windowsHost: true` and a mirror rooted at `/` carries **`mirrorWithheld: true`** (absent otherwise, derived, never stored) on every response that returns a remote; a record `readRemote` refuses appears as `{remoteId, broken:{reason,message}}` under its **filename stem**, rather than being hidden; `reason` is one of `unreadable`, `malformed`, `too-deep` (nested past `MAX_RECORD_DEPTH` in `src/store.mjs`), `schema` or `id-mismatch` (the record's `remoteId` is not its filename). A record whose `kind` names no registered kind — including a name inherited from `Object.prototype` such as `constructor` or `__proto__`, which the lookup never falls through to — is listed with `reachability: {connected: false, detail: "unknown kind '<kind>'", fingerprint: null}`, never a 500. Its `kinds` field is the **descriptor array**, the same shape `GET /api/kinds` serves, and it carries the same `mirrorDefaults` |
+| `GET /api/remotes` | every stored remote, each with a live `reachability`, a `baseline` and its `mirror`; A `baseline` from a probe that answered the host question carries `windowsHost` (boolean; absent means not determined). An ssh remote's also carries `loginShell` (`posix`, `git-bash` or `cmd`; absent means not determined), which decides how a command string is sent. A remote with `windowsHost: true` and a mirror rooted at `/` carries **`mirrorWithheld: true`** (absent otherwise, derived, never stored) on every response that returns a remote; a record `readRemote` refuses appears as `{remoteId, broken:{reason,message}}` under its **filename stem**, rather than being hidden; `reason` is one of `unreadable`, `malformed`, `too-deep` (nested past `MAX_RECORD_DEPTH` in `src/store.mjs`), `schema` or `id-mismatch` (the record's `remoteId` is not its filename). A record whose `kind` names no registered kind — including a name inherited from `Object.prototype` such as `constructor` or `__proto__`, which the lookup never falls through to — is listed with `reachability: {connected: false, detail: "unknown kind '<kind>'", fingerprint: null}`, never a 500. Its `kinds` field is the **descriptor array**, the same shape `GET /api/kinds` serves, and it carries the same `mirrorDefaults` |
 | `POST /api/remotes` | create — validates the `remoteId` charset, delegates `config` to the kind, and validates `mirror` with `src/mirror.mjs` (**400**, message quoting the offending value and an exclude entry's index). An **absent** `mirror` stores `DEFAULT_MIRROR` for a kind with `mirrorByDefault` (docker, ssh, agent) and `null` otherwise; an explicit `mirror: null` stores `null`. The default applies at creation only: a `PATCH` that omits `mirror` keeps the stored value, and no stored record is re-defaulted. Optional **`maxChannels`**, the remote's channel cap: absent or `null` stores no key (the default applies); otherwise a whole number inside `CHANNEL_CAP`, else **400** quoting the value (`validateMaxChannels`; a numeric string is refused). A non-null value on a kind with no channel pool is **400** `kind '<k>' has no channel pool, so maxChannels does not apply`. Checked before any write. Created **`enabled: false`**. 400 / 409 |
 | `PATCH /api/remotes/:id` | edit everything **except** `remoteId`; a changed `config` resets `baseline` to `unknown` **and `enabled` to `false`**; a label-only edit preserves both. **A `mirror` change resets neither** — it names the same target — and an omitted `mirror` preserves the stored one. An invalid `mirror` is a 400 and writes nothing. **`maxChannels`**: absent keeps the stored value, `null` removes the key, a value is checked as on POST (400, writes nothing); it **resets neither the gate nor the baseline**. A `config` on a record whose stored kind no transport answers to is **409** `{error: "unknown kind '<k>'"}` and writes nothing. The Advanced group is **not** uniformly reset-free: an Advanced-rendered *config* field (docker `user`) is a config change and resets both |
 | `POST /api/remotes/:id/connect` | 200 `{remote}` — the kind's `connect` **first**, then the gate. 404 absent / 409 unreadable / **409** `{error: "unknown kind '<k>'"}` for a stored kind no transport answers to (gate left off) / **502** `{error, remote}` on a transport refusal |
@@ -1458,7 +1530,7 @@ matches how it reaches argv.
 (It is not a general escaping scheme, and it is precise about where a shell is
 in play. For `host` and `docker` nothing validated here reaches a shell at all —
 the core spawns argv directly and `fileops.mjs` quotes what it interpolates. For
-`ssh` the remote command **is** tokenized by the target's login shell, which is
+`ssh` the remote command **is** tokenized by a shell on the target, which is
 why `kinds/ssh.mjs` quotes every token it interpolates and hands ssh one argv
 element. Either way the operand rule is about the **argv/option boundary**: a
 leading `-` in a stored `host`/`user` is an option to the *local* ssh client,

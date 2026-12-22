@@ -789,6 +789,22 @@ test('a plan with the same argv and a new env opens the next channel with the ne
   assert.equal(await read(), 'new');
 });
 
+// PINS that a plan's `stdinHead` reaches the held shell first, and that two plans
+// differing in nothing else never share a channel.
+test('plans that differ only in stdinHead have a channel each', async (t) => {
+  const r = await rig(t);
+  r.transport.channelPlan = (_config, { remoteId }) => ({
+    file: '/bin/sh', args: [], stdinHead: Buffer.from(`WHO=${remoteId}; export WHO\n`),
+  });
+  const p = pool(t, r);
+  for (const remoteId of ['a', 'b', 'a']) {
+    const res = await p.tryRun({ ...REQ, remoteId, script: 'printf %s "$WHO"' });
+    assert.equal(res.stdout.toString(), remoteId);
+  }
+  assert.equal(p.stats().buckets, 2);
+  assert.equal(p.stats().channels, 2);
+});
+
 // ── the idle probe ───────────────────────────────────────────────────
 
 const MUTE_RELAY = path.join(path.dirname(fileURLToPath(import.meta.url)), 'muteRelay.mjs');

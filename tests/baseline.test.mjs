@@ -15,7 +15,9 @@ import {
 } from '../src/baseline.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import { createHostTransport } from '../src/launcher/kinds/host.mjs';
+import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
 import { FAKE_TRANSPORT, Launcher, record, tempStore, writeRecord } from './helpers.mjs';
+import { CMD_GUARD_LINE, CMD_STARTER_LINE, stubWindowsSsh } from './windowsSsh.mjs';
 
 // What a GNU coreutils target answers.
 const GNU_OUT = [
@@ -269,4 +271,127 @@ test('the HOST line leaves the tooling verdict unchanged', async () => {
 test('the probe script, really run, records this host as not Windows', async () => {
   const baseline = await probeBaseline(createHostTransport(), { config: {}, remoteId: 'a' }, 'fp');
   assert.equal(baseline.windowsHost, false);
+});
+
+// ── which login shell answers ────────────────────────────────────────
+
+const SSH_REC = { config: { host: 'h' }, remoteId: 'a' };
+const overSsh = async (t, opts, rec = SSH_REC) => {
+  const stub = await stubWindowsSsh(t, opts);
+  const baseline = await probeBaseline(createSshTransport({ cli: stub.cli }), rec, 'fp');
+  const lines = (await stub.commands()).map(s => s.split('\n')[0]);
+  return { baseline, lines, ran: await stub.ran() };
+};
+
+// Invariant: each kind of host is recorded as what answered, a POSIX shell in one
+// round trip, and only an ssh remote has the field at all.
+test('the probe records the login shell from the host line, for ssh only', async () => {
+  const windowsKind = { mayBeWindows: true };
+  const of = async (transport, host) => {
+    let n = 0;
+    const b = await probeBaseline(transport, SSH_REC, 'fp', {
+      run: async () => { n++; return { code: 0, stdout: `${GNU_OUT}HOST\t${host}\n`, stderr: '' }; },
+    });
+    assert.equal(n, 1, 'one round trip');
+    assert.equal(b.state, 'ok');
+    return b;
+  };
+  for (const [host, want, windowsHost] of [
+    ['Linux 6.1.0', 'posix', false], ['MINGW64_NT-10.0-26200 3.6.10', 'git-bash', true],
+    ['Linux 5.15.90.1-microsoft-standard-WSL2', 'git-bash', false], ['CYGWIN_NT-10.0 3.5.3', 'git-bash', false],
+  ]) {
+    const b = await of(windowsKind, host);
+    assert.equal(b.loginShell, want, host);
+    assert.equal(b.windowsHost, windowsHost, `${host}: the mirror's question is a different one`);
+  }
+  assert.equal(Object.hasOwn(await of(windowsKind, ''), 'loginShell'), false);
+  assert.equal(Object.hasOwn(await of({}, 'Linux 6.1.0'), 'loginShell'), false, 'docker, agent and host');
+});
+
+// Invariant: a first contact is guarded, cmd.exe costs one round trip more, and
+// what is stored does not decide how the probe asks.
+test('the starter is sent only after cmd.exe has answered, whatever was stored', async (t) => {
+  const stored = (loginShell) => ({ ...SSH_REC, baseline: { state: 'ok', loginShell } });
+  for (const rec of [SSH_REC, stored('cmd'), stored('posix')]) {
+    const linux = await overSsh(t, { windows: false }, rec);
+    assert.deepEqual(linux.lines, [CMD_GUARD_LINE]);
+    assert.equal(linux.baseline.loginShell, 'posix');
+    const cmd = await overSsh(t, { cmd: true }, rec);
+    assert.deepEqual(cmd.lines, [CMD_GUARD_LINE, CMD_STARTER_LINE]);
+    assert.deepEqual([cmd.baseline.loginShell, cmd.baseline.state, cmd.baseline.missing], ['cmd', 'ok', []]);
+    assert.deepEqual(cmd.ran, []);
+  }
+});
+
+// Invariant: a missing Git Bash is an unsupported host with the reason on its
+// card, not a probe that could not run.
+test('no Git Bash is one missing capability that names cmd.exe', async (t) => {
+  const { baseline, ran } = await overSsh(t, { cmd: true, gitBash: false });
+  assert.deepEqual([baseline.state, baseline.loginShell, baseline.fingerprint], ['unsupported', 'cmd', 'fp']);
+  assert.deepEqual(baseline.missing.map(m => [m.capability, m.probe]), [['default ssh shell', 'cmd.exe']]);
+  assert.match(baseline.missing[0].detail, /Git Bash was not found/);
+  assert.deepEqual(ran, []);
+});
+
+// Invariant: only cmd.exe's own answer earns a second round trip. Any other first
+// failure is a probe that could not run, though a second try would have answered.
+// And only a kind that can be Windows has a cmd.exe answer at all.
+test('a first probe that fails for any other reason is not asked again', async () => {
+  for (const [what, transport, reason] of [
+    ['no reason', { mayBeWindows: true }, undefined],
+    ['the starter\'s reason', { mayBeWindows: true }, 'no-git-bash'],
+    ['a kind that cannot be Windows', {}, 'cmd-shell'],
+  ]) {
+    let n = 0;
+    const run = async () => {
+      if (n++ === 0) throw Object.assign(new Error('x'), { reason });
+      return { code: 0, stdout: `${GNU_OUT}HOST\tMINGW64_NT-10.0-26200 3.6.10\n`, stderr: '' };
+    };
+    assert.equal(await probeBaseline(transport, SSH_REC, 'fp', { run }), null, what);
+    assert.equal(n, 1, what);
+  }
+});
+
+// What PowerShell 5.1 really printed for the guarded probe, cut in the middle.
+const POWERSHELL_ERR = [
+  'At line:2 char:12', "+  '/bin/sh' '-c' '[ -n \"$1\" ] && cd -P -- \"$1\" 2>/dev/null || { printf ...", '+            ~~~~',
+  "Unexpected token ''-c'' in expression or statement.",
+  'Not all parse errors were reported.  Correct the reported errors and try again.',
+  '    + CategoryInfo          : ParserError: (:) [], ParentContainsErrorRecordException',
+  '    + FullyQualifiedErrorId : UnexpectedToken', ' ', '',
+].join('\r\n');
+
+// Invariant: PowerShell is named, by a word that is not translated, and nothing is
+// claimed about its login shell; a kind that cannot be Windows is not read so.
+test('PowerShell as the login shell is named on the card', async () => {
+  const run = async () => ({ code: 1, stdout: '', stderr: POWERSHELL_ERR });
+  const b = await probeBaseline({ mayBeWindows: true }, SSH_REC, 'fp', { run });
+  assert.equal(b.state, 'unsupported');
+  assert.equal(Object.hasOwn(b, 'loginShell'), false);
+  assert.deepEqual(b.missing.map(m => [m.capability, m.probe]), [['default ssh shell', 'PowerShell']]);
+  assert.match(b.missing[0].detail, /PowerShell.*not support/);
+  const other = await probeBaseline({}, SSH_REC, 'fp', { run });
+  assert.deepEqual(other.missing.map(m => m.capability), ['shell']);
+});
+
+// Invariant: anything on stdout came from a shell that ran the probe, so the word
+// on stderr alone does not make it PowerShell.
+test('a host that answers on stdout is not PowerShell, whatever its stderr says', async () => {
+  const of = (code, stdout) => probeBaseline({ mayBeWindows: true }, SSH_REC, 'fp', {
+    run: async () => ({ code, stdout, stderr: POWERSHELL_ERR }),
+  });
+  const served = await of(0, `${GNU_OUT}HOST\tLinux 6.1.0\n`);
+  assert.deepEqual([served.state, served.missing, served.loginShell], ['ok', [], 'posix']);
+  assert.ok((await of(1, 'x\n')).missing.every(m => m.capability !== 'default ssh shell'));
+});
+
+// Invariant: a probe that could not run at all on the second try stores nothing.
+test('a starter that fails for another reason leaves the stored verdict alone', async () => {
+  let n = 0;
+  const run = async () => {
+    if (n++ === 0) throw Object.assign(new Error('x'), { reason: 'cmd-shell' });
+    throw new Error('the connection is gone');
+  };
+  assert.equal(await probeBaseline({ mayBeWindows: true }, SSH_REC, 'fp', { run }), null);
+  assert.equal(n, 2);
 });

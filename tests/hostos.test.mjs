@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { HOST_LINE, windowsHostFrom } from '../src/launcher/hostos.mjs';
+import { HOST_LINE, loginShellFrom, windowsHostFrom } from '../src/launcher/hostos.mjs';
 
 const run = (PATH = process.env.PATH) => execFileSync('/bin/sh', ['-c', HOST_LINE],
   { env: { PATH }, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -22,8 +22,9 @@ async function shimmedUname(t, answer) {
 // Invariant: on this Linux the script answers a HOST line that reads as not Windows.
 test('this host is not Windows', () => {
   const out = run();
-  assert.match(out.toString('utf8'), /^HOST\tLinux\n$/);
+  assert.match(out.toString('utf8'), /^HOST\tLinux \S+\n$/);
   assert.equal(windowsHostFrom(out), false);
+  assert.equal(loginShellFrom(out), 'posix');
 });
 
 // Invariant: Git Bash's two uname prefixes read as Windows, and nothing else does.
@@ -35,6 +36,19 @@ test('MINGW and MSYS are Windows; any other value, an empty one included, is not
     const dir = await shimmedUname(t, answer);
     assert.equal(windowsHostFrom(run(`${dir}:${process.env.PATH}`)), want, JSON.stringify(answer));
   }
+});
+
+// Invariant: `posix`, which lifts every protection, is said only of a machine that
+// is not Windows: WSL's kernel and Cygwin are Windows too. No answer says nothing.
+test('loginShellFrom: posix is never said of a Windows machine, nor of no answer', () => {
+  for (const [answer, want] of [
+    ['MINGW64_NT-10.0-26200 3.6.10-5a1665c8.x86_64', 'git-bash'], ['MSYS_NT-10.0-19045 3.4.9', 'git-bash'],
+    ['CYGWIN_NT-10.0 3.5.3', 'git-bash'], ['Linux 5.15.90.1-microsoft-standard-WSL2', 'git-bash'],
+    ['Linux 4.4.0-19041-Microsoft', 'git-bash'], ['Linux 6.1.0-18-amd64', 'posix'], ['Darwin 23.4.0', 'posix'],
+    ['', undefined],
+  ]) assert.equal(loginShellFrom(`HOST\t${answer}\n`), want, answer);
+  assert.equal(loginShellFrom('OK\tshell\n'), undefined, 'no HOST line');
+  assert.equal(loginShellFrom('HOST\tLinux 6.1\nHOST\tMINGW64_NT-10.0 3.6\n'), 'git-bash', 'a banner does not decide');
 });
 
 // Invariant: a host with no `uname` answered, and its answer is "not Windows".

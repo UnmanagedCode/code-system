@@ -6,6 +6,8 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
 import { DEFAULT_MIRROR } from '../src/mirror.mjs';
 import { SCHEMA, readRemote } from '../src/store.mjs';
 import { CHANNEL_CAP } from '../src/launcher/channel.mjs';
@@ -13,7 +15,7 @@ import { createTransport } from '../src/launcher/kinds/index.mjs';
 import { operatorError } from '../src/launcher/kinds/config.mjs';
 import { dockerOverrideArgv } from '../src/launcher/kinds/dockerCli.mjs';
 import { sshCliArgv } from '../src/launcher/kinds/ssh.mjs';
-import { fakeConductor, record, stubDockerCli, stubSshCli, withApi, writeRecord } from './helpers.mjs';
+import { Launcher, fakeConductor, record, stubDockerCli, stubSshCli, withApi, writeRecord } from './helpers.mjs';
 
 // What a GNU coreutils target answers the baseline probe, so a stub-driven
 // probe lands on a definite verdict rather than an incidental one.
@@ -1415,4 +1417,38 @@ test('a label edit keeps windowsHost and a changed host drops it', async (t) => 
   const moved = await call('PATCH', '/remotes/box', { config: { host: 'elsewhere' } });
   assert.equal(Object.hasOwn(moved.body.remote.baseline, 'windowsHost'), false);
   assert.equal(Object.hasOwn(moved.body.remote, 'mirrorWithheld'), false);
+});
+
+// ── a Windows host with no Git Bash ──────────────────────────────────
+
+// Invariant: the operator reads one sentence everywhere: on the card after a real
+// Connect, and from an exec and a read of a worker.
+test('a missing Git Bash is said in the same words on the card, by an exec and by a read', async (t) => {
+  const stub = await stubSshCli(t, { master: true });
+  // cmd.exe answers whatever is not about the connection itself.
+  const bin = path.join(stub.dir, 'ssh-cmd');
+  await fs.writeFile(bin, [
+    '#!/bin/sh',
+    'for last in "$@"; do case "$last" in -O|-N|-V) exec ' + stub.cli.map(a => `'${a}'`).join(' ') + ' "$@" ;; esac; done',
+    'case "$last" in',
+    "  *'%LOCALAPPDATA%'*) printf 'code-system: Git Bash was not found\\r\\n' >&2 ;;",
+    "  *) printf 'code-system: this login shell is cmd.exe\\r\\n' >&2 ;;",
+    'esac; exit 125', '',
+  ].join('\n'), { mode: 0o755 });
+  const CODE_SYSTEM_SSH = JSON.stringify([bin]);
+  const { call, store } = await withApi(t, {}, { CODE_SYSTEM_SSH });
+  await call('POST', '/remotes', { remoteId: 'box', kind: 'ssh', config: { host: 'box' } });
+  const { remote } = (await call('POST', '/remotes/box/connect')).body;
+  assert.deepEqual([remote.enabled, remote.baseline.state, remote.baseline.loginShell], [true, 'unsupported', 'cmd']);
+  const { detail } = remote.baseline.missing[0];
+  assert.match(detail, /Git Bash was not found/);
+  const l = new Launcher(['--kind', 'ssh'], { CODE_SYSTEM_STORE: store.dir, CODE_SYSTEM_SSH });
+  t.after(() => l.kill());
+  await l.hello();
+  l.send({ type: 'exec', id: 'e', remoteId: 'box', cwd: '/', argv: ['true'] });
+  l.send({ type: 'readFile', id: 'r', remoteId: 'box', path: '/x' });
+  for (const id of ['e', 'r']) {
+    const err = await l.waitFor(f => f.id === id);
+    assert.deepEqual([err.type, err.code, err.message], ['error', 'EUNKNOWN', detail]);
+  }
 });

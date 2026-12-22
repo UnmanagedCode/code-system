@@ -10,7 +10,10 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { ChannelPool } from '../src/launcher/channel.mjs';
+import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
 import { Launcher, record, safeKill, tempStore, writeRecord } from './helpers.mjs';
+import { stubWindowsSsh } from './windowsSsh.mjs';
 
 // `$CTL/master` is a live master. `$CTL/refuse` makes it refuse a connection of
 // its own, as a server at its login limit does, while a session on the master
@@ -150,6 +153,59 @@ test('the host check of describeRemote rides the held shell', async (t) => {
   await finish(r);
 });
 
+// Remotes on one login of a Windows host whose login shell is cmd.exe.
+async function cmdRig(t, remotes, { env = {}, ...host } = {}) {
+  const store = await tempStore();
+  t.after(() => store.cleanup());
+  const stub = await stubWindowsSsh(t, { cmd: true, ...host });
+  for (const [id, loginShell] of Object.entries(remotes)) {
+    await writeRecord(store.dir, record(id, {
+      kind: 'ssh', config: { host: 'h' }, baseline: { state: 'ok', fingerprint: 'f', missing: [], checkedAt: null, loginShell },
+    }));
+  }
+  const l = new Launcher(['--kind', 'ssh'], { CODE_SYSTEM_STORE: store.dir, CODE_SYSTEM_SSH: stub.env, ...env });
+  t.after(() => l.kill());
+  await l.hello();
+  return { l, stub, store };
+}
+
+// PINS that what goes on stdin is part of which channel an op may ride: on a
+// cmd.exe host two cards on one login have the same argv, and only that tells them
+// apart. Each stays on its one held shell.
+test('two cards on one cmd.exe login each see their own CC_REMOTE', async (t) => {
+  const stub = await stubWindowsSsh(t, { cmd: true });
+  const pool = new ChannelPool({ transport: createSshTransport({ cli: stub.cli }) });
+  t.after(() => pool.close());
+  for (const remoteId of ['one', 'two', 'one', 'two']) {
+    const res = await pool.tryRun({
+      config: { host: 'h' }, remoteId, loginShell: 'cmd', token: 'tok', script: 'printf %s "$CC_REMOTE"',
+    });
+    assert.equal(res?.stdout.toString(), remoteId);
+  }
+  assert.equal((await stub.commands()).length, 2, 'one held shell per card');
+});
+
+// PINS that the launcher carries the stored fact to the channel, and that a payload
+// behind the head arrives whole.
+test('file operations on a cmd.exe host ride one held shell', async (t) => {
+  const { l, stub, store } = await cmdRig(t, { alpha: 'cmd' });
+  expectWork(await work({ dir: store.dir, l }));
+  assert.equal((await stub.commands()).length, 1);
+  assert.deepEqual(await stub.ran(), []);
+  await finish({ l });
+});
+
+// PINS that a stale fact is safe on the channel path too, and as clear.
+test('a channel to a host that now answers with cmd.exe runs nothing, and the read says why', async (t) => {
+  const { l, stub } = await cmdRig(t, { alpha: 'git-bash' });
+  l.send({ type: 'readFile', id: 'r', remoteId: 'alpha', path: '/etc/hostname' });
+  const end = await l.waitFor(f => f.id === 'r');
+  assert.equal(end.type, 'error');
+  assert.match(end.message, /cmd\.exe.*Nothing was run.*Disconnect and Connect/);
+  assert.deepEqual(await stub.ran(), []);
+  await finish({ l });
+});
+
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 async function until(pred, what) {
@@ -158,6 +214,48 @@ async function until(pred, what) {
     if (Date.now() > deadline) assert.fail(`timed out waiting for ${what}`);
     await new Promise(res => setTimeout(res, 10));
   }
+}
+
+// PINS that an op the pool gives back still goes the way cmd.exe needs: it succeeds
+// on its own session.
+test('with no channel to be had, a file operation on a cmd.exe host still works', async (t) => {
+  const { l, stub, store } = await cmdRig(t, { alpha: 'cmd' }, { ownConnections: false });
+  const file = path.join(store.dir, 'x');
+  await fs.writeFile(file, 'hello');
+  l.send({ type: 'readFile', id: 'r', remoteId: 'alpha', path: file });
+  const end = await l.waitFor(f => f.id === 'r' && ['end', 'error'].includes(f.type));
+  assert.equal(end.type, 'end', end.message);
+  assert.equal(Buffer.from(l.frames.find(f => f.id === 'r' && f.type === 'data').dataB64, 'base64').toString(), 'hello');
+  assert.equal((await stub.commands()).length, 2, 'a channel was tried, then one session');
+  assert.deepEqual(await stub.ran(), []);
+  await finish({ l });
+});
+
+// PINS that cancelling an op a held shell is running ends it on a cmd.exe host: the
+// reap goes the way that host needs. The op blocks in a tool of ours, `tool`, first
+// on PATH, which only the reap can end.
+for (const [what, tool, frame] of [
+  ['an exec', 'find', { type: 'exec', cwd: '/', stdin: 'ignore', argv: ['env', 'LC_ALL=C', 'find', '/etc', '-maxdepth', '0', '-printf', '%y\\t%m\\t%s\\t%T@\\t%l\\n'] }],
+  ['a file operation', 'base64', { type: 'readFile', path: '/etc/passwd' }],
+]) {
+  test(`${what} cancelled on a cmd.exe host's held shell is reaped there`, async (t) => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-cmdreap-'));
+    t.after(() => fs.rm(dir, { recursive: true, force: true }));
+    const pidFile = path.join(dir, 'pid');
+    await fs.writeFile(path.join(dir, tool), `#!/bin/sh\necho $$ > "${pidFile}.new"; mv "${pidFile}.new" "${pidFile}"\nexec sleep 60\n`, { mode: 0o755 });
+    const { l, stub } = await cmdRig(t, { alpha: 'cmd' }, { env: { PATH: `${dir}:${process.env.PATH}` } });
+    l.send({ ...frame, id: 'x', remoteId: 'alpha' });
+    const pidOf = () => fs.readFile(pidFile, 'utf8').then(Number, () => 0);
+    await until(pidOf, 'the op to run');
+    const pid = await pidOf();
+    t.after(() => safeKill(pid));
+    assert.equal((await stub.commands()).length, 1, 'it runs on the held shell');
+    l.send({ type: 'close', id: 'x' });
+    await until(() => !alive(pid), 'the op to die on the host');
+    await finish({ l });
+    assert.doesNotMatch(l.stderr, /reap failed/);
+    assert.deepEqual(await stub.ran(), []);
+  });
 }
 
 const readFrame = (id) => ({ type: 'readFile', id, remoteId: 'alpha', path: '/etc/hostname' });

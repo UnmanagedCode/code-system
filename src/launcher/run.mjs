@@ -41,7 +41,7 @@ function settleResult(transport, config, { code, stdout, stderr }, resolve, reje
     : null;
   if (verdict) {
     reject(new ProtocolError(verdict.code, verdict.message, {
-      exitCode: code ?? 1, stderr: verdict.stderr ?? stderr,
+      exitCode: code ?? 1, stderr: verdict.stderr ?? stderr, reason: verdict.reason ?? null,
     }));
     return;
   }
@@ -54,7 +54,7 @@ function settleResult(transport, config, { code, stdout, stderr }, resolve, reje
  * @param {string|null} remoteId
  * @param {{token?:string|null, onSpawn?:Function|null,
  *          channels?:import('./channel.mjs').ChannelPool|null, maxChannels?:unknown,
- *          onLost?:Function|null, windowsHost?:boolean}} opts
+ *          onLost?:Function|null, loginShell?:string}} opts
  *   `channels` is the held-open channel pool, when the launcher has one. It is
  *   consulted FIRST: an op it carries may wait briefly in its bucket's queue for
  *   a free channel (a wait that expires rejects `ETIMEDOUT` and the op never
@@ -63,8 +63,9 @@ function settleResult(transport, config, { code, stdout, stderr }, resolve, reje
  *   probe (src/baseline.mjs) passes none: it is a one-off call with no shutdown
  *   path to close a channel on. `maxChannels` is the remote's raw channel cap,
  *   forwarded to the pool, which sanitises it, as is `onLost` (channel.mjs →
- *   `tryRun`). `windowsHost` is the remote's stored verdict, for `spawnPlan`.
- * @returns {(req:{script:string, stdinData?:Buffer|null, signal?:AbortSignal|null})
+ *   `tryRun`). `loginShell` is the remote's stored fact, for `spawnPlan` and
+ *   `channelPlan`; one on the request beats it.
+ * @returns {(req:{script:string, stdinData?:Buffer|null, signal?:AbortSignal|null, loginShell?:string})
  *            => Promise<{code:number, stdout:Buffer, stderr:string}>}
  *
  * `signal` is how `close` reaches a derived operation. §5 says close means "cc
@@ -75,27 +76,27 @@ function settleResult(transport, config, { code, stdout, stderr }, resolve, reje
  */
 export function makeRunner(transport, config, remoteId = null, {
   token = null, onSpawn = null, channels = null, maxChannels = undefined, onLost = null,
-  windowsHost = undefined,
+  loginShell: stored = undefined,
 } = {}) {
-  return ({ script, stdinData = null, signal = null }) => {
+  return ({ script, stdinData = null, signal = null, loginShell = stored }) => {
     if (signal?.aborted) return Promise.reject(new Error('operation was closed by the client'));
     // ONE TOKEN PER CALL, minted here so BOTH paths reap by the same handle: on
     // the channel it becomes the far-side command's environment prefix, on the
     // spawn path the kind puts it there itself.
     const tok = token ?? randomBytes(12).toString('hex');
     const viaChannel = channels?.tryRun({
-      config, remoteId, script, stdinData, token: tok, signal, maxChannels, onLost,
+      config, remoteId, script, stdinData, token: tok, signal, maxChannels, onLost, loginShell,
     });
     if (viaChannel) {
       return viaChannel.then((res) => {
         if (res === null) {
           if (signal?.aborted) throw new Error('operation was closed by the client');
-          return spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData, signal, windowsHost });
+          return spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData, signal, loginShell });
         }
         return new Promise((resolve, reject) => { settleResult(transport, config, res, resolve, reject); });
       });
     }
-    return spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData, signal, windowsHost });
+    return spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData, signal, loginShell });
   };
 }
 
@@ -115,7 +116,7 @@ export function feedStdin(child, { head = null, data = null, end }) {
   if (end) child.stdin.end();
 }
 
-function spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData, signal, windowsHost }) {
+function spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData, signal, loginShell }) {
   return new Promise((resolve, reject) => {
     const req = {
       argv: ['/bin/sh', '-c', script],
@@ -125,7 +126,7 @@ function spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData
       stdinMode: stdinData ? 'pipe' : 'ignore',
       remoteId,
       token: tok,
-      windowsHost,
+      loginShell,
     };
     let plan;
     try { plan = transport.spawnPlan(config ?? {}, req); }

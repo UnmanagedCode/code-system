@@ -13,12 +13,13 @@
 import path from 'node:path';
 import { rootHidesDrives } from '../mirror.mjs';
 import { listRemoteIds, readRemote } from '../store.mjs';
+import { LOGIN_SHELL_CAPABILITY } from './hostos.mjs';
 
 /**
  * @typedef {{remoteId:string|null, config:object, root:string|null, maxChannels?:unknown,
- *            windowsHost?:boolean}} ResolvedRemote
+ *            loginShell?:string}} ResolvedRemote
  *
- * `windowsHost` is the record's stored `baseline.windowsHost`; absent means not
+ * `loginShell` is the record's stored `baseline.loginShell`; absent means not
  * determined.
  *
  * `maxChannels` is the record's channel cap, RAW: the pool sanitises it
@@ -145,7 +146,7 @@ export class StoreRemoteSource {
       // fresh per frame, which is what makes a changed cap apply with no relaunch.
       remote: {
         remoteId, config: rec.config ?? {}, root: null, maxChannels: rec.maxChannels,
-        windowsHost: rec.baseline?.windowsHost,
+        loginShell: rec.baseline?.loginShell,
       },
     };
   }
@@ -303,10 +304,13 @@ export function baselineRefusal(rec) {
   if (!b || b.state !== 'unsupported') return null;
   const missing = Array.isArray(b.missing) ? b.missing : [];
   const names = missing.map(m => m.capability).join(', ') || 'the POSIX/GNU tooling baseline';
+  // A login shell that cannot be used is no toolchain to fix: its detail already
+  // says what is wrong and what to do, in the card's words.
+  const shell = missing.find(m => m.capability === LOGIN_SHELL_CAPABILITY);
   return {
     ok: false,
     code: 'EUNKNOWN',
-    message: `remote '${rec.remoteId}' does not meet the tooling baseline cc's derived operations need:`
+    message: shell ? shell.detail : `remote '${rec.remoteId}' does not meet the tooling baseline cc's derived operations need:`
       + ` ${names}. Fix the target's toolchain (GNU coreutils + findutils) or point this project elsewhere.`,
     stderr: missing.map(m => `${m.capability}: ${m.probe}: ${m.detail}`).join('\n'),
   };

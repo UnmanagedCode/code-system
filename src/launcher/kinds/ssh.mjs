@@ -20,9 +20,11 @@
 // `/bin/sh -c pwd` and then evaluated `echo $CC_REMOTE` in the LOGIN shell,
 // where it was unset. So the whole remote command is built ONCE by
 // `remoteCommand` (each word through `wireQuote`, behind one leading space) and
-// handed over as a SINGLE argv element. A Windows host rewrites and cuts that
-// string on its way to the login shell: `wireQuote` spells around the first,
-// `commandDelivery` goes round the second.
+// handed over as a SINGLE argv element. Git Bash on Windows rewrites and cuts that
+// string before it parses it: `wireQuote` spells around the first, `commandDelivery`
+// goes round the second. cmd.exe, Windows' own login shell, cannot parse it at all
+// and runs pieces of it: `commandDelivery` is also what keeps every string away
+// from it, and what starts Git Bash there instead.
 // See .wiki/gotchas/ssh-controlmaster-transport.md for every measurement.
 
 import { spawn } from 'node:child_process';
@@ -37,12 +39,13 @@ import { shellQuote } from '../fileops.mjs';
 // The kill relay's far-side script is SHARED with `docker`: identical
 // mechanism, identical reason (a far-side child is not this process's OS
 // descendant).
+import { CMD_SHELL, NO_GIT_BASH, NO_GIT_BASH_TEXT, cmdShellText } from '../hostos.mjs';
 import { REAP_TAG, TOKEN_VAR, reapScriptFor } from './reapscript.mjs';
 import { PTY_ENV_BIN } from './ptyscript.mjs';
 
 // THE ONE PLACE an ssh remote command string is made. Every builder hands it
 // WORDS, never a pre-joined string.
-// The leading space: Win32-OpenSSH with Git Bash as DefaultShell drops every
+// The leading space: Win32-OpenSSH, with Git Bash as its default shell, drops every
 // argument after the first word of a command that BEGINS with `'` (measured),
 // and shellQuote always opens with one. A POSIX login shell skips leading
 // blanks, so Linux targets parse the identical argv.
@@ -82,7 +85,7 @@ function wireQuote(word) {
 }
 
 // THE LONGEST COMMAND STRING SENT ON THE COMMAND LINE to a host that may be
-// Windows. Git Bash's runtime keeps only the first 8,186 characters, reports
+// Windows, everything included. Git Bash's runtime keeps only the first 8,186 characters, reports
 // nothing, and may run what is left. `.length` counts at least as many.
 const WINDOWS_COMMAND_MAX = 8000;
 // The most bytes sent the other way, over stdin. A multi-megabyte argument can
@@ -91,17 +94,74 @@ const LONG_COMMAND_MAX = 1024 * 1024;
 // That shell's exit code when it could not read the whole command.
 const COMMAND_CUT_EXIT = 125;
 
-// Only a stored `false` rules the limit out: a first connection has no verdict,
-// and the way round it needs only a POSIX shell and `head -c`. BusyBox's `head`
-// reads past its count, so a payload behind a long command is lost there; the
-// write script checks its size and refuses.
-const fitsCommandLine = (remote, windowsHost) => windowsHost === false || remote.length <= WINDOWS_COMMAND_MAX;
+// WHAT cmd.exe SAYS INSTEAD OF RUNNING ANYTHING, at our own exit code. Each opens
+// stderr, which is how `classifyFailure` tells it from a command's own words.
+const LOGIN_SHELL_EXIT = 125;
+const CMD_MARKER = 'code-system: this login shell is cmd.exe';
+const NO_GIT_BASH_MARKER = 'code-system: Git Bash was not found';
+
+// WHAT BOTH FIXED LINES OPEN WITH. To cmd.exe, a `set` that does nothing, and then
+// the commands behind the `&`. To every shell we serve, a `set` that does nothing
+// and a comment: bash and dash set positional parameters of a shell that has none,
+// fish sets a variable of its own.
+const CMD_ONLY = 'set "code_system" "x=" # & ';
+const cmdSays = (marker) => `echo ${marker}>&2& exit ${LOGIN_SHELL_EXIT}`;
+
+// THE GUARD, in front of a command string for a host that may answer with cmd.exe.
+// `cmd.exe /c` stops at the first newline, so it never sees the string itself.
+const CMD_GUARD = `${CMD_ONLY}${cmdSays(CMD_MARKER)}\n`;
+
+// THE STARTER, the whole command string for a host known to answer with cmd.exe: it
+// runs the first Git Bash it finds, which reads the command from stdin (`stdinHead`).
+// - FULL PATHS ONLY. `bash` by name is WSL's.
+// - The user's own Git first. On PATH there is only `git.exe`, as Git's installer
+//   puts its `cmd` folder there and not the one with bash.
+// - `bin\bash.exe` sets up PATH, as it does when it is the default shell.
+// - The second line is for a host that has gone back to Git Bash since.
+// EVERY CHARACTER WAS RUN ON A REAL HOST: tests/windowsSsh.mjs has it spelled out.
+const CMD_STARTER = `${CMD_ONLY}(for %I in ("%LOCALAPPDATA%\\Programs\\Git\\bin\\bash.exe"`
+  + ' "%ProgramFiles%\\Git\\bin\\bash.exe") do @if exist %I (%I & exit)) & (for %I in (git.exe) do'
+  + ' @if not "%~$PATH:I"=="" if exist "%~dp$PATH:I..\\bin\\bash.exe" ("%~dp$PATH:I..\\bin\\bash.exe" & exit))'
+  + ` & ${cmdSays(NO_GIT_BASH_MARKER)}\nexec /bin/bash`;
+
+// What that Git Bash reads first.
+// - THE BRACES: bash runs nothing of a group it has not read to the end, so a copy
+//   cut short is a syntax error.
+// - Bash reads a script from a pipe byte by byte, so what follows is left for the
+//   command.
+// - `~/.bashrc`, because bash reads it for a command it is given as an argument
+//   under sshd, so a PATH set there works whichever shell answers.
+// - `SHELL` names cmd.exe there, and a program that starts it would get that.
+const starterHead = (remote) => `{ [ -r ~/.bashrc ] && . ~/.bashrc </dev/null\nexport SHELL="$BASH"\nexec${remote}\n}\n`;
+
+/** Whether `loginShell` rules cmd.exe and the Windows limits out. */
+const notWindows = (loginShell) => loginShell === 'posix';
+const fitsCommandLine = (remote) => CMD_GUARD.length + remote.length <= WINDOWS_COMMAND_MAX;
+
+function onStdin(text) {
+  // Bash drops a NUL, which would run a different command. Node refuses one on
+  // the command line.
+  if (text.includes('\0')) throw new Error('a command cannot contain a NUL byte');
+  const stdinHead = Buffer.from(text);
+  if (stdinHead.length > LONG_COMMAND_MAX) {
+    throw new Error(`the command is ${stdinHead.length} bytes long, and at most ${LONG_COMMAND_MAX} bytes can be`
+      + ' sent to an ssh host that is, or may be, Windows. Put the data in a file or on stdin instead');
+  }
+  return stdinHead;
+}
 
 /**
- * How `remote` reaches the login shell: as ssh's own argument, or, when it could
- * be cut there, over stdin behind a short fixed command that reads exactly its
- * bytes and leaves the rest of stdin to it.
+ * How `remote` reaches the far shell that parses it, by the stored
+ * `baseline.loginShell`. EVERY COMMAND STRING GOES THROUGH HERE, a terminal's
+ * excepted (`ptyPlan`), so that cmd.exe is never given a caller's text.
  *
+ * | `loginShell` | sent |
+ * |---|---|
+ * | `posix` | `remote` as it is |
+ * | `cmd` | the starter, `remote` on stdin |
+ * | any other, or none | the guard and `remote`; when it could be cut there, the guard and a short fixed command that reads `remote` from stdin |
+ *
+ * That fixed command reads exactly its bytes and leaves the rest of stdin to it:
  * - `/bin/sh -c` PARSES IT, not the login shell, which need not be a POSIX one
  *   (fish) and is asked for no more than any other command asks of it. So
  *   the script holds no `'`, `!`, backslash or newline. No `exec` in front:
@@ -111,23 +171,20 @@ const fitsCommandLine = (remote, windowsHost) => windowsHost === false || remote
  * - `exec` puts the command in that `/bin/sh`'s place, so the far process tree
  *   is the one a command-line exec leaves.
  * - `head` comes from the login shell's PATH. The check for a missing one is a
- *   builtin on the failing branch, so it starts no process.
+ *   builtin on the failing branch, so it starts no process. BusyBox's reads past
+ *   its count, so a payload behind a long command is lost there; the write script
+ *   checks its size and refuses.
  * - No shell variables, for the reason given at `CHDIR_SCRIPT`.
  *
  * @returns {{command:string, stdinHead?:Buffer}}
  */
-function commandDelivery(remote, { windowsHost, token }) {
-  if (fitsCommandLine(remote, windowsHost)) return { command: remote };
-  // `$( )` drops a NUL, which would run a different command. Node refuses one on
-  // the command line.
-  if (remote.includes('\0')) throw new Error('a command cannot contain a NUL byte');
-  const stdinHead = Buffer.from(`${remote} #${token}`);
-  if (stdinHead.length > LONG_COMMAND_MAX) {
-    throw new Error(`the command is ${stdinHead.length} bytes long, and at most ${LONG_COMMAND_MAX} bytes can be`
-      + ' sent to an ssh host that is, or may be, Windows. Put the data in a file or on stdin instead');
-  }
+function commandDelivery(remote, { loginShell, token }) {
+  if (notWindows(loginShell)) return { command: remote };
+  if (loginShell === 'cmd') return { command: CMD_STARTER, stdinHead: onStdin(starterHead(remote)) };
+  if (fitsCommandLine(remote)) return { command: CMD_GUARD + remote };
+  const stdinHead = onStdin(`${remote} #${token}`);
   return {
-    command: remoteCommand([POSIX_SHELL, '-c',
+    command: CMD_GUARD + remoteCommand([POSIX_SHELL, '-c',
       `set -- "$(head -c ${stdinHead.length})"; case $1 in *" #${token}") eval "exec $1";; esac; `
       + 'if command -v head >/dev/null; then echo "code-system: the command did not arrive whole";'
       + ' else echo "code-system: a command this long needs head on the PATH of the login shell"; fi >&2;'
@@ -551,18 +608,19 @@ function destFor(config) {
  * `connect` is the one caller that must not collapse it at all, and it is the
  * only one that reads `signal`.
  *
- * `abort` kills it as the timeout does: its caller is going away.
+ * `abort` kills it as the timeout does: its caller is going away. `input` is all
+ * its stdin gets; without it there is none.
  *
  * @returns {Promise<{code:number|null, signal:string|null, stdout:string,
  *   stderr:string, error:Error|null}>}
  */
-function runSsh(cli, args, { timeoutMs, env, abort }) {
+function runSsh(cli, args, { timeoutMs, env, abort, input }) {
   return new Promise((resolve) => {
     let child;
     try {
       // detached so the timeout can kill the whole group: an operator's wrapper
       // invocation may put ssh a generation below us.
-      child = spawn(cli[0], [...cli.slice(1), ...args], { stdio: ['ignore', 'pipe', 'pipe'], detached: true, env });
+      child = spawn(cli[0], [...cli.slice(1), ...args], { stdio: [input ? 'pipe' : 'ignore', 'pipe', 'pipe'], detached: true, env });
     } catch (e) { resolve({ code: null, signal: null, stdout: '', stderr: '', error: e }); return; }
     const out = [];
     const err = [];
@@ -589,6 +647,11 @@ function runSsh(cli, args, { timeoutMs, env, abort }) {
       abort?.removeEventListener('abort', kill);
       resolve(v);
     };
+    if (input && child.stdin) {
+      // A client gone before it read this says so by its exit.
+      child.stdin.on('error', () => {});
+      child.stdin.end(input);
+    }
     child.stdout?.on('data', b => out.push(b));
     child.stderr?.on('data', b => err.push(b));
     child.on('error', e => done({ code: null, signal: null, stdout: '', stderr: '', error: e }));
@@ -980,13 +1043,13 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
     // from an exec or terminal, and it works with no live master. An op sees the
     // environment the per-op path gives it, at `/`. No `CC_EXEC_TOKEN` here: it
     // rides on each op.
-    channelPlan(config, { remoteId = null } = {}) {
+    channelPlan(config, { remoteId = null, loginShell } = {}) {
       const auth = sshAuth(config, env);
-      const remote = remoteCommand([
+      const { command: remote, stdinHead } = commandDelivery(remoteCommand([
         CHDIR_SHELL, '-c', CHDIR_SCRIPT, 'sh', '/', '--',
         ...(remoteId !== null ? [`CC_REMOTE=${remoteId}`] : []),
         CHANNEL_SHELL,
-      ]);
+      ]), { loginShell });
       const dial = [
         ...argv0.slice(1),
         ...sshBaseArgs('none', { master: 'no', config }),
@@ -997,6 +1060,7 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
         file: argv0[0],
         args: [...dial, remote],
         env: auth.env,
+        ...(stdinHead ? { stdinHead } : {}),
         // WHAT A REFUSAL IS OF: how this account is dialled and with what
         // credential, whichever card asks. No remote id, and no password in
         // clear.
@@ -1046,18 +1110,25 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
     // reaches the program only. The client's own env is the credential's, as
     // for every invocation.
     ptyPlan(config, req) {
+      // A terminal's stdin is its keyboard, so nothing can be sent on it: neither a
+      // command for the shell the starter finds, nor one past the limit.
+      if (req.loginShell === 'cmd') {
+        throw new Error(`terminals do not work on this Windows host: the default ssh shell on '${destFor(config)}' is cmd.exe,`
+          + ' and a terminal cannot start Git Bash through it');
+      }
       const auth = sshAuth(config, env);
-      const remote = remoteCommand([
+      const plain = remoteCommand([
         PTY_ENV_BIN, '--',
         ...(req.remoteId !== null ? [`CC_REMOTE=${req.remoteId}`] : []),
         `${TOKEN_VAR}=${req.token}`,
         ...req.command,
       ]);
-      // A terminal's stdin is its keyboard, so there is no way round the limit.
-      if (!fitsCommandLine(remote, req.windowsHost)) {
-        throw new Error(`the terminal's command is ${remote.length} characters long once quoted, and at most`
-          + ` ${WINDOWS_COMMAND_MAX} can be sent to an ssh host that is, or may be, Windows`);
+      const bare = notWindows(req.loginShell);
+      if (!bare && !fitsCommandLine(plain)) {
+        throw new Error(`the terminal's command is ${plain.length} characters long once quoted, and at most`
+          + ` ${WINDOWS_COMMAND_MAX - CMD_GUARD.length} can be sent to an ssh host that is, or may be, Windows`);
       }
+      const remote = bare ? plain : CMD_GUARD + plain;
       return {
         file: argv0[0],
         args: [
@@ -1304,11 +1375,12 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
 
       // The relay carries NO token in its own environment, so it cannot kill
       // itself — the token appears only inside the script it scans FOR.
-      const remote = remoteCommand([REAP_SHELL, '-c', reapScriptFor(handle)]);
+      const { command: remote, stdinHead } = commandDelivery(
+        remoteCommand([REAP_SHELL, '-c', reapScriptFor(handle)]), handle);
       const auth = sshAuth(config, env);
       const res = await runSsh(
         argv0, [...sshBaseArgs(controlPath, { master: 'no', config }), ...auth.args, '--', dest, remote],
-        { timeoutMs: REAP_TIMEOUT_MS, env: auth.env });
+        { timeoutMs: REAP_TIMEOUT_MS, env: auth.env, input: stdinHead });
 
       // A REAP THAT COULD NOT RUN MUST NOT READ AS A REAP THAT FOUND NOTHING.
       // From here the two are identical — no kills, exit 0 — and the difference
@@ -1421,6 +1493,15 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
       // What stays unseparable is a command whose only act is a nested failing
       // `env`: it prints those same bytes at 127 (docs/protocol.md).
       if (stdout === '') {
+        // THE LOGIN SHELL IS cmd.exe and ran nothing of ours: the guard's answer, and
+        // the starter's when there is no Git Bash to run. `reason` is for the
+        // baseline probe, which acts on both.
+        if (code === LOGIN_SHELL_EXIT && stderr.startsWith(CMD_MARKER)) {
+          return { code: 'EUNKNOWN', reason: CMD_SHELL, message: cmdShellText(dest), stderr: allOf(stderr) };
+        }
+        if (code === LOGIN_SHELL_EXIT && stderr.startsWith(NO_GIT_BASH_MARKER)) {
+          return { code: 'EUNKNOWN', reason: NO_GIT_BASH, message: NO_GIT_BASH_TEXT, stderr: allOf(stderr) };
+        }
         const refused = code === CHDIR_EXIT && stderr.startsWith(CHDIR_REFUSED);
         const [, ...rest] = allOf(stderr).split('\n');
         const unexecable = code === ENV_EXEC_EXIT && stderr.startsWith(ENV_PREFIX)

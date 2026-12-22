@@ -220,7 +220,8 @@ async function hostStub(t) {
     '#!/bin/sh',
     'case "$*" in *ControlPath=none*) exit 1 ;; esac',
     `case "$*" in *CCREAP*) echo reap >> ${q(at('reaps'))}; printf 'CCREAP ok 0 7\\n'; exit 0 ;; esac`,
-    `printf '%s\\n' "$*" >> ${q(at('runs'))}`,
+    // One line per run, whatever newlines the command holds.
+    `{ printf '%s' "$*" | tr '\\n' ' '; echo; } >> ${q(at('runs'))}`,
     `case " $* " in *" -- held "*) echo $$ > ${q(at('pid'))}; while [ -e ${q(at('gate'))} ]; do sleep 0.02; done ;; esac`,
     `cat ${q(at('out'))}; cat ${q(at('err'))} >&2; exit "$(cat ${q(at('code'))})"`,
   ].join('\n'), { mode: 0o755 });

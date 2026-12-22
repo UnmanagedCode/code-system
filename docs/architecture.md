@@ -41,7 +41,7 @@ an absolute path — which is what forces the store location below.
 | `src/launcher/ptyhost.mjs` | the host pty: the python3 probe and a driver for the vendored `ptyHelper.py` (a byte-for-byte copy of cc's) |
 | `src/launcher/fileops.mjs` | `readFile`/`writeFile`, derived over `exec`, once for every kind |
 | `src/launcher/run.mjs` | run one script on a target — shared by fileops and the probe |
-| `src/launcher/hostos.mjs` | whether a target is Git Bash on Windows: the one script (`HOST_LINE`) and parser (`windowsHostFrom`), shared by the probe and the launcher's `describeRemote` check |
+| `src/launcher/hostos.mjs` | what the target's OS answer means: the one script (`HOST_LINE`), whether it is Git Bash on Windows (`windowsHostFrom`, shared by the probe and the launcher's `describeRemote` check), which login shell answered (`loginShellFrom`), and the words for a login shell that cannot be used |
 | `src/launcher/remotes.mjs` | `RemoteSource`: store-backed (production) and flag-backed (conformance) — `lookup` resolves a named target, `list` answers its configured set (`listRemotes`), both from one configuration predicate |
 | `src/launcher/kinds/` | one file per kind, plus the registry, the kill-relay script (`reapscript.mjs`) shared by `docker`, `ssh` and `agent`, and the terminal trampoline (`ptyscript.mjs`) shared by every kind |
 | `agent/agent.py` | the dial-in agent, one stdlib-only Python file; its `PROTOCOL` block is the agent wire's single source of truth |
@@ -74,13 +74,19 @@ Two properties earn their keep:
   nothing about its target; `docker` and `ssh` ignore it.
 
 `SpawnPlan.stdinHead` (ssh only) is bytes the far side takes off stdin before the
-command starts: a command too long for a Windows host's command line. The core
+command starts: a command that cannot be on a Windows host's command line, because
+it is too long or because `cmd.exe` reads that line. The core
 always gives such a child a pipe, whatever the request's `stdinMode`, and sends
 the head first (`feedStdin` in `src/launcher/run.mjs`). What follows depends on
 the spawn path: a script (`spawnOne` in `src/launcher/run.mjs`) gets its payload,
 if it has one, and always the end; an exec (`src/launcher/session.mjs`) has no
 payload, and gets the end for `stdinMode: 'ignore'` and an open pipe for `'pipe'`.
-`ExecRequest.windowsHost`, the stored verdict, is what lets the kind skip it. Wire form: `docs/protocol.md` →
+A held channel's is written once, right after its client starts
+(`src/launcher/channel.mjs`), and a reap's is its client's input.
+`loginShell`, the stored `baseline.loginShell`, tells the kind which form to use.
+It is in the `ExecRequest`, in `channelPlan`'s and `ptyPlan`'s request and in
+`reap`'s handle; a caller that omits it gets the form that is safe on any host.
+Wire form: `docs/protocol.md` →
 "`ssh` — what goes on the wire".
 
 `mayBeWindows` (ssh only) lets `describeRemote` ask the host its OS before
@@ -108,7 +114,7 @@ frame loop calls them; the backend's two gate routes and the live fixtures do.
 they govern, what may throw, and what the backend does when one does — read it
 there rather than here.
 
-`channelPlan(config, {remoteId})` is **optional** and, like `spawnPlan`, **pure**
+`channelPlan(config, {remoteId, loginShell})` is **optional** and, like `spawnPlan`, **pure**
 — it builds the argv of **one long-lived shell** on the target which
 `src/launcher/channel.mjs` holds open and writes framed commands into, instead
 of paying a process + daemon + container-exec setup, or an ssh session, per
@@ -129,7 +135,7 @@ single funnel. The tail exists for `agent`, whose own diagnostic (a session lost
 mid-command) comes AFTER the command's output; the other kinds ignore it. Returning `null` — the common
 case, and every kind without the member — leaves behaviour exactly as it was.
 
-`ptyPlan(config, {command, token, remoteId, windowsHost})` is **optional** and **pure**, with
+`ptyPlan(config, {command, token, remoteId, loginShell})` is **optional** and **pure**, with
 `ptyMode` (`'exec'`/`'child'`) and `ptyResizeRelay`. It wraps the far-side
 command `src/launcher/terminal.mjs` hands it — the shared trampoline — in the
 kind's client, which the pty helper then runs under a host pty. A kind without
@@ -545,6 +551,14 @@ does. Validated once, at the API's front door, by `src/mirror.mjs`.
 the one spelling of "not determined", so no record needs migrating. It is reset
 with the rest of the baseline by a config change.
 
+**`baseline.loginShell`** (ssh only) is how a command string has to be sent to
+this host; its values are the `LoginShell` typedef in
+`src/launcher/kinds/index.mjs`. Absent is "not determined" here too, and a record
+without it is served, so none needs migrating. The two fields differ on purpose:
+`windowsHost` decides the mirror, for every kind, and only `posix` lifts the
+protections against `cmd.exe`, so a host that merely is not Git Bash does not
+get it.
+
 **`maxChannels` sits beside `mirror`**, for the same reasons: the remote's
 channel cap (see "The held-open channel") is kind-agnostic operator policy, and
 it is outside `sameConfig`, so changing it resets neither the gate nor the
@@ -879,7 +893,7 @@ surfaces.
 | `CODE_SYSTEM_FAKE_CHANNEL` | `tests/fakeTransport.mjs` | `=1` gives `--kind fake` a `channelPlan` over the local `/bin/sh`, so the channel's wiring is drivable with no docker. Tests only; without it every existing fake-kind test is byte-identical |
 | `CODE_SYSTEM_FAKE_STDIN_CUT` | `tests/fakeTransport.mjs` | `=<n>` ends every piped payload after `n` bytes (`tests/cutTransport.mjs`), so a transfer cut mid-way is drivable through the launcher. Tests only |
 | `CODE_SYSTEM_FAKE_CHANNEL_OPENS` | `tests/fakeTransport.mjs` | with `CODE_SYSTEM_FAKE_CHANNEL=1`: a directory each fake channel drops one file in as it starts, so `tests/channel-cap.test.mjs` counts opens live; also makes the bucket key per remote. Tests only |
-| `CODE_SYSTEM_WINDOWS_SSH` | `tests/ssh-windows-live.test.mjs` | a real Windows ssh host as JSON, `{"host","user","identityFile"}`. Unset, the test skips naming it. Run it with a private, short `TMPDIR` (see "Test patterns"). Tests only |
+| `CODE_SYSTEM_WINDOWS_SSH` | `tests/ssh-windows-live.test.mjs` | a real Windows ssh host as JSON, `{"host","user","identityFile","expect"}`. `expect` is how the host is set up: `cmd` or `git-bash` for its default shell, or `none` for `cmd.exe` with no Git Bash to find; the tests that need another setup skip, naming it. Unset, the test skips naming it. Run it with a private, short `TMPDIR` (see "Test patterns"). Tests only |
 | `CC_CHECKOUT` | `tests/ccCheckout.mjs` | gates every conformance run; the checkout the derivation drift guard reads |
 | `REPO_DIR` | `tests/ccCheckout.mjs` → `derivationsCheckout` | set by cc's container to its live checkout; the drift guard's fallback when `CC_CHECKOUT` is unset. Never used to run cc's suite |
 | `CODE_SYSTEM_PYTHON` | `launcher/ptyhost.mjs` → `pythonName`; `tests/agentFixture.mjs`, `tests/conformance-agent.mjs` | the python3 that runs the pty helper; in tests, also the one that runs `agent.py` (the agent suites skip loudly, naming it, without a Python ≥ 3.9) |
@@ -1059,8 +1073,9 @@ reaches them except as a quoted operand, and they background nothing. The backen
 one-off call with no shutdown path to close a channel on.
 
 **A bounded pool with a wait queue.** A single `sh` is strictly sequential. The
-pool is bucketed per target, identity and remote — the plan's own argv and
-environment, hashed, the latter carrying a password — and
+pool is bucketed per target, identity and remote — the plan's own argv,
+environment and `stdinHead`, hashed (`bucketKey`), the environment carrying a password and the
+head, under `cmd.exe`, the remote's id — and
 each bucket holds at most the remote's cap: the record's `maxChannels`, else
 `CHANNEL_CAP.default` (`src/launcher/channel.mjs`). `ChannelPool.tryRun` answers:
 
@@ -1891,7 +1906,9 @@ global.
 - **A stand-in Windows ssh host** (`tests/windowsSsh.mjs`): `windowsReceives` is
   the measured rule for what Git Bash behind Win32-OpenSSH does to a command
   string, and `stubWindowsSsh` is an `ssh` that applies it and runs the result in
-  a local bash. `tests/ssh-windows.test.mjs` drives the builders and the real
+  a local bash. With `cmd: true` it is a host whose shell is `cmd.exe`: `cmdReads`
+  stops at the first newline and accepts only the two fixed lines, spelled out
+  there and not imported, and `gitBash: false` leaves none to find. `tests/ssh-windows.test.mjs` drives the builders and the real
   launcher through it. A change to the rule starts with a measurement on a real
   host; `tests/ssh-windows-live.test.mjs` runs there, gated by
   `CODE_SYSTEM_WINDOWS_SSH`. **Give it a private, short `TMPDIR`**
