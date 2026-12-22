@@ -185,7 +185,7 @@ Known limits, found live:
 - A forced `command=` in `authorized_keys` is broken under multiplexing, because Win32-OpenSSH keeps `SSH_ORIGINAL_COMMAND` stale across mux sessions.
 - Git Bash ignores a literal CR in **script text** (a shell command), as it does locally. Arguments, environment values, paths and file contents keep theirs.
 - Git Bash rewrites POSIX paths in the arguments of a **native Windows program** it starts (`git.exe` sees `/usr/bin` as `C:/…/Git/usr/bin`), as it does locally.
-- A command over 1 MiB is refused with an error that says so. The same limit holds for any ssh host until its card has been checked once. Put the data in a file or on stdin. A Linux host takes less: a shell command, or a command with a CR in an argument, fails there past about 128 KiB with `Argument list too long`.
+- A command over 1 MiB is refused with an error that says so. The same limit holds for any ssh host until its card has been checked once. Put the data in a file or on stdin. A Linux host takes less, and nothing runs past its limit: about 128 KiB for any command once the card has been checked, and before that for a shell command or one with a CR in an argument. The errors are in `docs/protocol.md` → "`ssh` — what goes on the wire".
 - A terminal's command line is limited to about 8,000 characters, also until the host has been checked.
 - Terminals are untested.
 
