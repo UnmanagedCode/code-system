@@ -442,6 +442,20 @@ test('a CR in the typed environment survives a variable of any name of ours', ()
   }
 });
 
+// PINS that no value reaches the program a second time, in a function: bash keeps one the
+// host exports exported, whatever it is defined as again.
+test('a function of our name that the host exports is not handed to the program', () => {
+  const line = typedBlob(overlayBlob([['V', 'a\rb'], ['W', '1\r2']]));
+  const env = { ...process.env, 'BASH_FUNC__ccp_f%%': '() {  echo host\n}' };
+  const inside = spawnSync('/bin/bash', ['-c', 'declare -Fx _ccp_f'], { env });
+  assert.equal(inside.status, 0, 'bash does import it');
+  const r = spawnSync('/bin/bash', ['-c', `${line}declare -F _ccp_f; exec env -0`], { env });
+  assert.equal(r.status, 0, String(r.stderr));
+  const seen = r.stdout.toString().split('\0');
+  assert.deepEqual(seen.filter(e => e.includes('_ccp_f')), []);
+  assert.ok(seen.includes('V=a\rb') && seen.includes('W=1\r2'));
+});
+
 // PINS that the title is found wherever its bytes are split, and that not one byte of
 // the program's is lost, added or moved.
 test('ExitTitle finds the title at every split, and drops what follows it', () => {

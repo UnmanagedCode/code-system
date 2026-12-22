@@ -193,13 +193,15 @@ export function overlayBlob(entries) {
  * - A CR is spelled as `$1` of a function, because Git Bash ignores a literal one in
  *   script text. Not as a variable: the blob or the host may set one of any name.
  *   Every CR in a blob stands inside single quotes.
+ * - The function is unset before and after: one the host exports under that name stays
+ *   exported when it is defined again, with every value of the blob in its body.
  * @param {Buffer} blob
  * @returns {Buffer}
  */
 export function typedBlob(blob) {
   const text = blob.toString('latin1');
   const script = text.includes('\r')
-    ? `_ccp_f() {\n${text.replaceAll('\r', `'"$1"'`)}}\n_ccp_f "$(printf '\\r')"\n`
+    ? `unset -f _ccp_f\n_ccp_f() {\n${text.replaceAll('\r', `'"$1"'`)}}\n_ccp_f "$(printf '\\r')"\nunset -f _ccp_f\n`
     : text;
   return Buffer.from(`eval "$(echo ${Buffer.from(script, 'latin1').toString('base64')}|base64 -d)"\n`);
 }

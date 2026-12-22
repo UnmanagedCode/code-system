@@ -131,7 +131,8 @@ export function cmdReads(s) {
  *
  * UNDER `-tt` a Windows host is one with a console: its title comes first, the login
  * shell gets what `conhostLine` leaves, the far `tty` is a console's, the client stays
- * until nothing of the session is left, and it exits 0 whatever ran. `tty` names that tty.
+ * until nothing of the session is left, and it exits 0 for any
+ * command that ran and 255 for a login that failed. `tty` names that tty.
  * `relays: false` runs nothing but terminals, so a kill relay is logged and does nothing.
  * `sessions` is a shared connection with no room for this one: `own-login` gets in on
  * another, and `refused` does not. `shell` parses the string on a host with `windows: false`.

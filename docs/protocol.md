@@ -923,8 +923,9 @@ g=$(stty -g); stty raw -echo; echo -ne '\033]0;<nonce> COMMAND\007'; s=$(head -c
 
   A copy that loses any part of the closing brace or what is before it is a syntax
   error, and nothing runs. One that loses only the last few characters of the base64 can
-  still hold the whole group: then the trampoline runs, and **no program starts**,
-  because it waits for the environment and the go.
+  still hold the whole group: then the trampoline runs and asks for the environment.
+  **No program starts**: a command is cut only when the connection has ended, so nobody
+  answers with the environment or the go byte.
 - **A master with no room for another session** costs one more login: the client then
   connects on its own, and the terminal does not notice.
 
@@ -1147,9 +1148,11 @@ once, in `.wiki/gotchas/ssh-controlmaster-transport.md` §1.
 **A terminal that ended before any marker, on a host that may be Windows**
 (`terminal: true`), is read first by these rows, in this order. They look anywhere in
 `stderrTail`, because no command has run whose output it could be, and for the console
-title in `stderr` too, because a bash prints all its variables after it. A line the console host wrapped while
-its screen scrolled is joined again first (`joinWrapped`). They look at
-the exit status only where it is named, because it is 0 there for any command that ran. All are `EUNKNOWN`.
+title in `stderr` too, because a bash prints all its variables after it. They look at
+the exit status only where it is named, because it is 0 there for any command that ran.
+All are `EUNKNOWN`. For the two `code-system:` rows, a line the console host wrapped
+while its screen scrolled is joined again first (`joinWrapped`). The refused-session line
+needs none: the local ssh client prints it, and no console host sees it.
 
 | Text | Message |
 |---|---|

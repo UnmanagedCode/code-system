@@ -1935,8 +1935,8 @@ global.
   stops at the first newline and accepts only the guard, the starter and the terminal's
   starter, spelled out there and not imported, and `gitBash: false` leaves none to find. Under `-tt` it has a
   console: `conhostLine` is the measured rule for what a console host does to the line,
-  the far tty is `/dev/cons0` unless `tty` names another, and the client exits 0 whatever
-  ran, once nothing of its session is left. `relays: false` runs nothing but terminals.
+  the far tty is `/dev/cons0` unless `tty` names another, and the client exits 0 for
+  any command that ran, once nothing of its session is left; a login that fails gives 255. `relays: false` runs nothing but terminals.
   `sessions` makes the shared connection full. `tests/ssh-windows.test.mjs` drives the builders and the real
   launcher through it. A change to the rule starts with a measurement on a real
   host; `tests/ssh-windows-live.test.mjs` runs there, gated by

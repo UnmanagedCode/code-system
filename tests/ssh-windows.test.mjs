@@ -589,7 +589,10 @@ const ptyPlanOf = (over = {}) => createSshTransport({ cli: ['ssh'] })
   .ptyPlan(CONFIG, { command: ['x'], token: TOKEN, nonce: 'ab12', remoteId: 'r1', loginShell: 'cmd', ...over });
 // The ssh commands that are not a terminal: with no held channel, a kill relay each.
 const relays = async (stub) => (await stub.argvs()).filter(argv => !argv.includes('-tt'));
-const parentOf = (p) => Number(/^PPid:\t(\d+)$/m.exec(readFileSync(`/proc/${p}/status`, 'latin1'))?.[1]);
+// The parent of `p`, or null once `p` has ended.
+const parentOf = (p) => {
+  try { return Number(/^PPid:\t(\d+)$/m.exec(readFileSync(`/proc/${p}/status`, 'latin1'))?.[1]); } catch { return null; }
+};
 const clientsOf = (stub) => holding('LogLevel=ERROR').filter(p => clientOf(stub, p));
 
 // A launcher whose ssh is the shell script `body`, with the terminal's nonce in `$n`.
@@ -746,12 +749,14 @@ for (const [name, host] of Object.entries(WINDOWS)) {
     const count = (c) => outOf(l, 'f').toString().split(c).length - 1;
     assert.ok(await settle(() => count('x') === first, 10_000), `${count('x')}`);
     const [helper] = holding('ptyHelper.py').filter(p => parentOf(p) === l.pid);
-    safeKill(helper, 'SIGSTOP', { expect: 'ptyHelper.py' });
-    t.after(() => safeKill(helper, 'SIGCONT', { expect: 'ptyHelper.py' }));
+    // Only while it is this launcher's child, so never a process that took its number.
+    const signal = (sig) => parentOf(helper) === l.pid && safeKill(helper, sig, { expect: 'ptyHelper.py' });
+    t.after(() => signal('SIGCONT'));
+    assert.equal(signal('SIGSTOP'), true, 'the helper is stopped');
     await fs.writeFile(go, '');
     assert.ok(await settle(() => holding(go).length === 0, 5_000), 'the program is gone');
     await new Promise(r => setTimeout(r, 200));
-    safeKill(helper, 'SIGCONT', { expect: 'ptyHelper.py' });
+    assert.equal(signal('SIGCONT'), true, 'and goes on');
     assert.ok(await settle(() => outOf(l, 'f').length === PTY_WINDOW_BYTES, 5_000), `${outOf(l, 'f').length}`);
     assert.ok(count('y') > 0 && count('y') < 200, `the credit ran out inside the last output: ${count('y')}`);
     await new Promise(r => setTimeout(r, 200));
@@ -847,9 +852,10 @@ test('a typed command cut before its closing brace runs nothing', async (t) => {
   await fs.stat(made);
 });
 
-// PINS that a command cut at any point never starts the program: where it still decodes
-// whole, the far side asks for the environment, which nobody sends any more.
-test('a terminal whose command arrives cut at any point never starts its program', { skip: NO_PTY }, async (t) => {
+// PINS that a lost connection inside the command, at any point, never starts the program:
+// where the command still decodes whole, the far side asks for the environment, and with
+// the connection gone nobody answers.
+test('a command cut short by a lost connection never starts its program', { skip: NO_PTY }, async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-wincut-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   const blob = Buffer.from('eval ""\n');
@@ -935,6 +941,13 @@ test('a refusal wrapped on a small screen is still named', { skip: NO_PTY }, asy
     const l = await scripted(t, `printf '%b' '${opening}${bytes}'`);
     openTerminal(l, 't', remoteId);
     assertRefused(await ended(l, 't'), [needle]);
+  }
+  // Only the repeated character makes it one line: with another after the move, two texts
+  // that would read as a refusal together are not one.
+  for (const rest of ['h was not found', 'xh was not found']) {
+    const l = await scripted(t, `printf '%b' '${opening}code-system: Git Bas\\r\\n\\e[4;20H${rest}\\r\\n'`);
+    openTerminal(l, 't', 'cmd');
+    assertRefused(await ended(l, 't'), [/default ssh shell is not the one/]);
   }
 });
 
