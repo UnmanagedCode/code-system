@@ -175,8 +175,9 @@ host when:
 The card's mirror may stay at its default. There `/` does not list the drives, so
 code-system advertises **no mirror** instead and a worker sees its project only.
 Set the mirror root to a drive such as `/c` to widen it. Where the host is
-recorded as Windows, the card says so (`no mirror (Windows)`, with a note), and
-so does the edit form while its mirror root is `/`.
+recorded as Windows and the mirror root is `/`, the card says so (`no mirror
+(Windows)`, with a note), and so does the edit form while the box is ticked and
+its root is `/`.
 
 Known limits, found live:
 
