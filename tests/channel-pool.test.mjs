@@ -684,7 +684,7 @@ test('a `readFile` with a killed stage settles after its last writer, and leaves
   const r = await rig(t);
   const p = await shimmed(t, r, {
     tail: 'kill -9 $$',
-    tr: 'cat > /dev/null; sleep 0.1; printf LATE',
+    base64: 'cat > /dev/null; sleep 0.1; printf LATE',
   });
   await fs.writeFile(r.at('file'), 'content');
   const res = await p.tryRun({ ...REQ, script: buildReadScript({ path: r.at('file') }) });

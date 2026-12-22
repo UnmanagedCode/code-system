@@ -640,7 +640,7 @@ per-op spawn, so a stopped container still answers `ENOREMOTE` as above.
 Measured against Docker Engine 29.7.2. **Note the channel**: a daemon-level
 refusal is on **stderr** with exit 1, but a command that never started is on
 **stdout** with exit 127 or 128 — so a stderr-only classifier is blind to it, and
-`fileops`' header parse sees the text as file content.
+`fileops` finds that text where its header should be.
 
 `reachability` for a running container in `sudo` mode appends ` — via \`sudo -n docker\` (root-equivalent on this host)` to its detail (the card and the `list_remotes` json view; the text view never shows `detail`). When neither `docker` nor `sudo -n docker` can reach the socket, `reachability` answers `connected:false` with the resolver's detail and runs no `inspect`.
 

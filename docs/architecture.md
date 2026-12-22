@@ -1158,9 +1158,15 @@ a killed shell is reported as 128+n:
 
 - **single-command rows**: the shell forks one process (`env`, which execs the
   tool), so the shell exiting means the tool is gone;
-- **`readFile`, `writeFile`, the resize relay**: only foreground commands,
-  pipelines and `$(…)`, so a killed stage under a surviving shell still leaves
-  the script waiting for its last writer;
+- **`writeFile`, the resize relay**: only foreground commands, pipelines and
+  `$(…)`, so a killed stage under a surviving shell still leaves the script
+  waiting for its last writer;
+- **`readFile`**: the same, with one indirection. The payload pipeline's first
+  stage is a group, so `tail` runs under a subshell and holds the pipe that
+  `head` and `base64` wait on: killing the subshell alone still leaves the script
+  waiting for `tail`'s output. Its stderr is not covered: once `head` has all its
+  bytes, a `tail` that has outlived the subshell can still write a diagnostic
+  there after the script has ended;
 - **`readDirs`**: every `find` that writes to the channel runs inside `$(…)`
   with that substitution as its stderr, so the script cannot get past it while
   the `find` lives.
@@ -1444,8 +1450,8 @@ side running. §5 is explicit that close means "kill the command (hard)", and cc
 its kill instruction could have been ignored.
 
 **A derived operation is killed BY PROCESS GROUP, and that is not incidental.**
-The read script's payload stage is a pipeline (`tail | head | base64`) whose
-members are the shell's *grandchildren*. `child_process`'s `signal` option kills
+The read script's payload stage is a pipeline (`{ tail …; } | head | base64`)
+whose members are processes *below* the shell, `tail` under a subshell of it. `child_process`'s `signal` option kills
 only the direct pid, which reparents the pipeline to PID 1 still blocked — the
 first version of this fix did exactly that, and a full `npm test` left two live
 quartets behind. So `run.mjs` spawns `detached: true` and kills `-pid`. A test

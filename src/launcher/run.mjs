@@ -119,8 +119,8 @@ function spawnOne(transport, config, remoteId, tok, onSpawn, { script, stdinData
         // group by hand rather than using node's `signal` option.
         //
         // node's `signal` kills only the direct pid. The read script's payload
-        // stage is a PIPELINE (`tail | head | base64`) whose members are
-        // the shell's GRANDCHILDREN: killing `sh` alone reparents them to PID 1
+        // stage is a PIPELINE (`{ tail …; } | head | base64`) whose members are
+        // processes BELOW the shell: killing `sh` alone reparents them to PID 1
         // still blocked on the far side, forever. Measured — before this, a
         // full `npm test` left two live quartets behind.
         detached: true,
