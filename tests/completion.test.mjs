@@ -132,7 +132,7 @@ test('a command that never started quotes the client\'s last line', () => {
   for (const client of [{ code: 255 }, { code: 0 }, { code: null, signal: 'SIGTERM' }]) {
     const r = judge({ wire: { stderr: ['noise\r\nkex: ENOENT reset\r\n'] }, ...client });
     assert.deepEqual([r.error.code, r.lost, r.error.reason], ['ETRANSPORT', false, NOT_STARTED]);
-    assert.match(r.error.message, /never|before the command started/);
+    assert.match(r.error.message, /before the command started/);
     assert.match(r.error.message, /kex: enoent reset$/);
   }
   const shell = judge({ wire: { stderr: ['ParserError'] }, code: 1 });

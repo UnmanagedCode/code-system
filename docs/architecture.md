@@ -1148,8 +1148,8 @@ each bucket holds at most the remote's cap: the record's `maxChannels`, else
   that exited by itself). For `ssh`, exit 255 is a failure to connect, whatever
   stderr says. With **no live master** (checked only now) it is the answer of
   every op then waiting on a bucket with no channel, in every bucket of that
-  login: the client's exit status and stderr, classified by the caller as a
-  per-op exec's are, so no op dials twice to learn the same thing. With a live
+  login: the client's exit status and stderr, marked `unsent` and classified by the caller
+  as a per-op exec that never started, so no op dials twice to learn the same thing. With a live
   master they are released to run over it, and so they are when the check does
   not answer. A bucket with a live channel keeps its waiters for it either way.
 - **A refused login is held** for `CHANNEL_AUTH_HOLD_MS` in place of the
@@ -1968,7 +1968,8 @@ global.
   string, and `stubWindowsSsh` is an `ssh` that applies it and runs the result in
   a local bash. With `cmd: true` it is a host whose shell is `cmd.exe`: `cmdReads`
   stops at the first newline and accepts only the guard, the starter and the terminal's
-  starter, spelled out there and not imported, and `gitBash: false` leaves none to find. Under `-tt` it has a
+  starter, spelled out there and not imported, and `gitBash: false` leaves none to find. A shell killed by a signal makes the client
+  exit 0, as the real server does. Under `-tt` it has a
   console: `conhostLine` is the measured rule for what a console host does to the line,
   the far tty is `/dev/cons0` unless `tty` names another, and the client exits 0 for
   any command that ran, once nothing of its session is left; a login that fails gives 255. `relays: false` runs nothing but terminals.

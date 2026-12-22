@@ -13,7 +13,7 @@ import {
   REQUEST_FRAMES, classifySpawnError,
 } from './protocol.mjs';
 import { admits, derivedCommand } from './admission.mjs';
-import { Completion, verdict } from './completion.mjs';
+import { Completion, unsent, verdict } from './completion.mjs';
 import { makeNonce, readFileOp, shellQuote, writeFileOp } from './fileops.mjs';
 import { feedStdin, makeRunner, stdinFor } from './run.mjs';
 import { isWindows } from './hostos.mjs';
@@ -406,11 +406,7 @@ export class Session {
         stderrTail: state.errTail,
       });
       if (end.error) {
-        const { error } = end;
-        this.#fail(id, error.code, error.message, {
-          ...(error.exitCode !== null ? { exitCode: error.exitCode } : {}),
-          ...(error.stderr ? { stderr: error.stderr } : {}),
-        });
+        this.#failWith(id, end.error);
         // Its connection is gone and it may run on. A command that never started is not
         // asked after: that is one more login on a host that just refused one.
         if (end.lost) void this.#reap(state);
@@ -570,16 +566,18 @@ export class Session {
     }
     // Not consulted for an op WE killed: that failure is ours, and reading it
     // through the transport's vocabulary could only mislabel it.
-    const verdict = res.code !== 0 && !state.terminated
-      ? this.#transport.classifyFailure?.(state.config, {
-          code: res.code, stdout: state.head, stderr: state.errHead, stderrTail: state.errTail,
-        })
-      : null;
-    if (verdict) {
-      this.#fail(id, verdict.code, verdict.message, {
-        exitCode: res.code,
-        ...(verdict.stderr ? { stderr: verdict.stderr } : {}),
-      });
+    const end = state.terminated ? { code: res.code } : verdict({
+      marks: res.unsent ? unsent(res.stderr) : null,
+      client: false,
+      classify: (r) => this.#transport.classifyFailure?.(state.config, r),
+      code: res.code,
+      signal: null,
+      stdout: state.head,
+      stderr: state.errHead,
+      stderrTail: state.errTail,
+    });
+    if (end.error) {
+      this.#failWith(id, end.error);
     } else {
       this.#write({
         type: 'exit',
@@ -590,6 +588,13 @@ export class Session {
         ...(state.orphaned ? { descendantsMaySurvive: true } : {}),
       });
     }
+  }
+
+  #failWith(id, error) {
+    this.#fail(id, error.code, error.message, {
+      ...(error.exitCode !== null ? { exitCode: error.exitCode } : {}),
+      ...(error.stderr ? { stderr: error.stderr } : {}),
+    });
   }
 
   // A listing's stdout as cc knows it, or null when it has to be asked again. One that

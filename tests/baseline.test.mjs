@@ -13,6 +13,8 @@ import path from 'node:path';
 import {
   PROBE_SCRIPT, needsProbe, parseProbeOutput, probeBaseline, refreshBaseline, unknownBaseline,
 } from '../src/baseline.mjs';
+import { NOT_STARTED } from '../src/launcher/completion.mjs';
+import { ProtocolError } from '../src/launcher/protocol.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import { createHostTransport } from '../src/launcher/kinds/host.mjs';
 import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
@@ -364,6 +366,23 @@ test('PowerShell as the login shell is named on the card', async () => {
   assert.match(b.missing[0].detail, /PowerShell.*not support/);
   const other = await probeBaseline({}, SSH_REC, 'fp', { run });
   assert.deepEqual(other.missing.map(m => m.capability), ['shell']);
+});
+
+// Invariant: a login shell that refused the probe before anything of ours ran is still
+// judged by its own words; a connection that ended first is no answer, so the stored
+// verdict stays, on the first try and on cmd.exe's.
+test('a probe that never started is judged by who ended it', async () => {
+  const never = (code, exitCode, stderr) => new ProtocolError(code, 'x', { exitCode, stderr, reason: NOT_STARTED });
+  const throwing = (...errors) => async () => { throw errors.length > 1 ? errors.shift() : errors[0]; };
+  const of = (...errors) => probeBaseline({ mayBeWindows: true }, SSH_REC, 'fp', { run: throwing(...errors) });
+  assert.deepEqual((await of(never('EUNKNOWN', 1, POWERSHELL_ERR))).missing.map(m => m.probe), ['PowerShell']);
+  const closed = await of(never('EUNKNOWN', 1, 'This account is not available'));
+  assert.deepEqual([closed.state, closed.missing[0].detail], ['unsupported', 'This account is not available']);
+  const cmd = Object.assign(new Error('x'), { reason: 'cmd-shell' });
+  for (const exitCode of [255, null]) {
+    assert.equal(await of(never('ETRANSPORT', exitCode, 'reset')), null);
+    assert.equal(await of(cmd, never('ETRANSPORT', exitCode, 'reset')), null);
+  }
 });
 
 // Invariant: anything on stdout came from a shell that ran the probe, so the word

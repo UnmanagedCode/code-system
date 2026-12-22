@@ -11,7 +11,7 @@
 
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { Completion, SIGNAL_EXIT_BASE, verdict } from './completion.mjs';
+import { Completion, SIGNAL_EXIT_BASE, unsent, verdict } from './completion.mjs';
 import { makeNonce } from './fileops.mjs';
 
 const PLACEHOLDER_CWD = '/';
@@ -106,7 +106,8 @@ export function makeRunner(transport, config, remoteId = null, {
         // A short form's own status, which says nothing of the transport.
         if (short && res.code < SIGNAL_EXIT_BASE) return answer;
         return new Promise((resolve, reject) => {
-          settleResult(transport, config, res, () => resolve(answer), reject);
+          settleResult(transport, config, { ...res, marks: res.unsent ? unsent(res.stderr) : null },
+            () => resolve(answer), reject);
         });
       });
     }

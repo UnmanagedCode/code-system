@@ -239,7 +239,8 @@ function cmdMain(command, { ranLog, gitBash, home }) {
   stop(`'${ran[0] ?? ''}' is not recognized as an internal or external command,`, 1);
 }
 
+// A shell killed by a signal is exit 0, as from the real server.
 function follow(child) {
   child.on('error', (e) => { process.stderr.write(`${e.message}\n`); process.exitCode = 255; });
-  child.on('close', (code) => { process.exitCode = code ?? 255; });
+  child.on('close', (code) => { process.exitCode = code ?? 0; });
 }

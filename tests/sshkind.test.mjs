@@ -22,7 +22,8 @@ import {
   sshCliArgv,
 } from '../src/launcher/kinds/ssh.mjs';
 import { shellQuote } from '../src/launcher/fileops.mjs';
-import { safeKill, stubSshCli as stubSsh } from './helpers.mjs';
+import { safeKill, stubSshCli as stubSsh, unmarked } from './helpers.mjs';
+import { stubWindowsSsh } from './windowsSsh.mjs';
 import { PROBE_SCRIPT, probeBaseline } from '../src/baseline.mjs';
 import { readFileOp, writeFileOp } from '../src/launcher/fileops.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
@@ -44,6 +45,7 @@ function req(over = {}) {
     stdinMode: 'ignore',
     remoteId: 'r1',
     token: 'tok',
+    nonce: 'ab12',
     loginShell: 'posix',
     ...over,
   };
@@ -64,7 +66,14 @@ function runIndex(hay, needle) {
 // destination is ONE argv element, so this is `args.at(-1)`.
 const remoteOf = (p) => p.args.at(-1);
 
-// The cwd trampoline's script, byte for byte. Hard-coded rather than imported so
+// The script an exec runs in, byte for byte, and hard-coded for the reason below.
+const RUN_SCRIPT = 'trap : HUP INT QUIT TERM; printf "\\001CC%s+" "$1" >&2; { if [ -n "$2" ] && command cd -P'
+  + ' -- "$2" 2>/dev/null; then (shift 2; exec /usr/bin/env "$@") 2>&3 3>&-; else printf "code-system: cannot'
+  + ' change directory to %s: %s\\n" "$2" "$(command cd -P -- "$2" 2>&1)" >&3; (exit 125); fi; set -- "$1" "$?"; }'
+  + ' 3>&2 2>/dev/null; printf "\\001CC%s-%s;" "$1" "$2" 2>/dev/null; printf "\\001CC%s-%s;" "$1" "$2" >&2; exit "$2"';
+const runWire = (dir, rest) => ` ${['/bin/sh', '-c', RUN_SCRIPT, 'sh', 'ab12', dir, ...rest].map(shellQuote).join(' ')}`;
+
+// The held channel's cwd trampoline, byte for byte. Hard-coded rather than imported so
 // any drift in the shipped script reds the whole-argv test.
 const CHDIR_SCRIPT = '[ -n "$1" ] && cd -P -- "$1" 2>/dev/null || { printf "code-system: cannot change'
   + ' directory to %s: %s\\n" "$1" "$(cd -P -- "$1" 2>&1)" >&2; exit 125; }; shift; exec /usr/bin/env "$@"';
@@ -206,7 +215,7 @@ test('spawnPlan: the whole argv, with the remote command as ONE element', async 
     '-o', 'ControlMaster=no',
     '-o', 'ControlPersist=600',
     '--', DEST,
-    ` '/bin/sh' '-c' '${CHDIR_SCRIPT}' 'sh' '/w' '--' 'CC_REMOTE=r1' 'CC_EXEC_TOKEN=tok' 'git' 'status'`,
+    ` '/bin/sh' '-c' '${RUN_SCRIPT}' 'sh' 'ab12' '/w' '--' 'CC_REMOTE=r1' 'CC_EXEC_TOKEN=tok' 'git' 'status'`,
   ]);
   assert.equal(p.cwd, undefined, "the frame's cwd rides in the remote command, never as the host child's cwd");
   assert.equal(p.env, undefined, 'the host-side ssh client gets no env of its own');
@@ -329,7 +338,7 @@ test('spawnPlan: `env --` closes the option-injection window, in BOTH env branch
     const words = shellWords(remoteOf(plan(over)));
     const boundary = words.indexOf('--');
     assert.notEqual(boundary, -1, `expected a -- after env's options: ${words}`);
-    assert.deepEqual(words.slice(5, boundary), over.env === undefined || over.env === null ? [] : ['-i'],
+    assert.deepEqual(words.slice(6, boundary), over.env === undefined || over.env === null ? [] : ['-i'],
       `only our own -i may precede the boundary: ${JSON.stringify(over)}`);
     for (const needle of ['--chdir=/evil=', '-evilcmd']) {
       const at = words.indexOf(needle);
@@ -350,7 +359,7 @@ test('spawnPlan: a frame env REPLACES via `env -i`, with CC_REMOTE overlaid last
   await withTmpdir(t);
   const remote = remoteOf(plan({ env: { PATH: '/p', CC_REMOTE: 'frame-supplied' } }));
   assert.equal(remote,
-    wire('/w', ['-i', '--', 'PATH=/p', 'CC_REMOTE=r1', 'CC_EXEC_TOKEN=tok', 'git', 'status']));
+    runWire('/w', ['-i', '--', 'PATH=/p', 'CC_REMOTE=r1', 'CC_EXEC_TOKEN=tok', 'git', 'status']));
   assert.equal(remote.includes('frame-supplied'), false,
     'a frame-supplied CC_REMOTE must not survive — that is the routing lie CC_REMOTE exists to prevent');
 });
@@ -383,7 +392,7 @@ test('spawnPlan: an absent frame env never ships the LAUNCHER\'s environment', a
   const remote = remoteOf(p);
   assert.equal(remote.includes("'-i'"), false, 'no `env -i` on the inherit branch');
   assert.equal(remote,
-    wire('/w', ['--', 'CC_REMOTE=r1', 'CC_EXEC_TOKEN=tok', 'git', 'status']));
+    runWire('/w', ['--', 'CC_REMOTE=r1', 'CC_EXEC_TOKEN=tok', 'git', 'status']));
 });
 
 test('spawnPlan: an unrouted exec carries the token but no CC_REMOTE', async (t) => {
@@ -398,15 +407,15 @@ test('spawnPlan: an unrouted exec carries the token but no CC_REMOTE', async (t)
 // PINS criterion 7: every interpreter is named ABSOLUTELY, so neither side's
 // PATH resolves anything. ONE layer of resolution is unavoidable — ssh hands our
 // single string to the remote user's LOGIN shell — and everything after it is
-// absolute: `/bin/sh` enters the cwd, then `exec`s `/usr/bin/env`, which composes
-// the environment. A bare `sh`/`env`/`bash` as the program word reds (the recorded
+// absolute: `/bin/sh` enters the cwd and starts `/usr/bin/env`, which composes the
+// environment. A bare `sh`/`env`/`bash` as the program word reds (the recorded
 // `host.mjs` defect is a bare `bash`).
 test('spawnPlan: every interpreter is named ABSOLUTELY, in either env branch', async (t) => {
   await withTmpdir(t);
   for (const over of [{ shell: 'echo hi', argv: null }, { shell: 'echo hi', argv: null, env: { PATH: '/nowhere' } }, {}]) {
     const words = shellWords(remoteOf(plan(over)));
     assert.equal(words[0], '/bin/sh', JSON.stringify(over));
-    assert.ok(words[2].endsWith('exec /usr/bin/env "$@"'), words[2]);
+    assert.equal(words[2], RUN_SCRIPT);
   }
   const shellForm = shellWords(remoteOf(plan({ shell: 'echo hi', argv: null })));
   assert.deepEqual(shellForm.slice(-3), ['/bin/bash', '-lc', 'echo hi']);
@@ -432,7 +441,7 @@ test('spawnPlan: the login shell\'s one tokenization round-trips every cwd', asy
     const p = plan({ cwd });
     assert.equal(p.args.at(-2), DEST);
     assert.deepEqual(shellWords(remoteOf(p)), [
-      '/bin/sh', '-c', CHDIR_SCRIPT, 'sh', operand, '--', 'CC_REMOTE=r1', 'CC_EXEC_TOKEN=tok', 'git', 'status',
+      '/bin/sh', '-c', RUN_SCRIPT, 'sh', 'ab12', operand, '--', 'CC_REMOTE=r1', 'CC_EXEC_TOKEN=tok', 'git', 'status',
     ], `cwd ${JSON.stringify(cwd)}`);
   }
 });
@@ -446,7 +455,7 @@ test('spawnPlan: the login shell\'s one tokenization round-trips every cwd', asy
 // and in the real-shell test.
 test('spawnPlan: `<dir>` is verbatim when absolute, `./`-anchored when relative, empty stays empty', async (t) => {
   await withTmpdir(t);
-  const dirOf = (cwd) => shellWords(remoteOf(plan({ cwd })))[4];
+  const dirOf = (cwd) => shellWords(remoteOf(plan({ cwd })))[5];
   assert.equal(dirOf('/'), '/');
   assert.equal(dirOf('/tmp/x'), '/tmp/x');
   assert.equal(dirOf('-'), './-');
@@ -494,9 +503,10 @@ test('the trampoline, run through a real /bin/sh: physical cwd, no OLDPWD/CDPATH
   await fs.writeFile(path.join(root, 'afile'), '');
 
   const exec = (cwd, { argv = ['/bin/pwd'], env = {} } = {}) => {
-    const r = spawnSync('/bin/sh', ['-c', remoteOf(plan({ cwd, argv }))], {
+    const r = unmarked(spawnSync('/bin/sh', ['-c', remoteOf(plan({ cwd, argv }))], {
       cwd: home, env: { PATH: '/usr/bin:/bin', ...env }, encoding: 'utf8',
-    });
+    }), 'ab12');
+    assert.equal(r.own, r.status, 'the marks and the exit status agree');
     return { code: r.status, stdout: r.stdout, stderr: r.stderr };
   };
 
@@ -528,6 +538,128 @@ test('the trampoline, run through a real /bin/sh: physical cwd, no OLDPWD/CDPATH
   const missing = exec('/', { argv: ['/nonexistent-bin-xyz'] });
   assert.equal(missing.code, 127);
   assert.equal(classify(missing)?.code, 'ENOENT', JSON.stringify(missing));
+});
+
+// ── the script an exec runs in, for real ─────────────────────────────
+
+// Each shell a far `/bin/sh` may be, and the Git Bash that runs the script itself on a
+// host that answers with cmd.exe.
+const RUNS = {
+  dash: (over, opts) => spawnSync('/bin/dash', shellWords(remoteOf(plan(over))).slice(1), opts),
+  bash: (over, opts) => spawnSync('/bin/bash', shellWords(remoteOf(plan(over))).slice(1), opts),
+  'in place': (over, opts) => {
+    const p = plan({ ...over, loginShell: 'cmd' });
+    return spawnSync('/bin/bash', [], { ...opts, input: p.stdinHead });
+  },
+};
+const FAR = { encoding: 'utf8', env: { PATH: '/usr/bin:/bin', HOME: '/nonexistent' }, timeout: 20_000 };
+const script = (text) => ({ argv: ['/bin/sh', '-c', text], cwd: '/' });
+
+for (const [name, run] of Object.entries(RUNS)) {
+  // PINS: whatever way a command ends, its own code is reported on both streams, its
+  // output is exactly its own, and no shell adds a word (a `Killed` line shows the token).
+  test(`RUN_SCRIPT (${name}): each way to end gives the command's code and only its output`, () => {
+    const rows = [
+      ['echo out; echo err >&2', 0, 'out\n', 'err\n'],
+      ['printf no-newline; exit 255', 255, 'no-newline', ''],
+      ['echo x; kill -9 $$', 137, 'x\n', ''],
+      ['kill -TERM $$', 143, '', ''],
+      ['exec /bin/sh -c "echo y; exit 7"', 7, 'y\n', ''],
+      ['trap "echo bye" EXIT; exit 4', 4, 'bye\n', ''],
+      ['exec >&- 2>&-; exit 5', 5, '', ''],
+      ['(sleep 0.2; echo late; echo later >&2) & echo now; exit 6', 6, 'now\nlate\n', 'later\n'],
+    ];
+    for (const [text, code, stdout, stderr] of rows) {
+      const r = unmarked(run(script(text), FAR), 'ab12');
+      assert.deepEqual([r.own, r.status, r.stdout, r.stderr, r.before], [code, code, stdout, stderr, ''], text);
+    }
+    const missing = unmarked(run({ argv: ['/no/such/bin'], cwd: '/' }, FAR), 'ab12');
+    assert.deepEqual([missing.own, missing.stdout], [127, '']);
+    assert.match(missing.stderr, /^env: /);
+    const nowhere = unmarked(run({ argv: ['true'], cwd: '/no/such/dir' }, FAR), 'ab12');
+    assert.deepEqual([nowhere.own, nowhere.stdout], [125, '']);
+    assert.match(nowhere.stderr, /^code-system: cannot change directory to \/no\/such\/dir: /);
+  });
+
+  // PINS: a command that signals its whole process group is still reported. In a group of
+  // its own here, as under sshd, so this process is not in it.
+  test(`RUN_SCRIPT (${name}): a command that kills its own group is reported`, () => {
+    const r = unmarked(run(script('echo x; kill 0; sleep 5'), { ...FAR, detached: true }), 'ab12');
+    assert.deepEqual([r.own, r.stdout, r.stderr], [143, 'x\n', '']);
+  });
+
+  // PINS: the command cannot tell that the script is there: signals, umask, open files
+  // and environment are the ones a plain `exec env` gives it. SHLVL alone may differ.
+  test(`RUN_SCRIPT (${name}): the command sees what it would without it`, () => {
+    const see = script('grep -E "Sig(Blk|Ign)" /proc/self/status; umask; (: >&3) 2>/dev/null && echo open; env | sort | grep -v ^SHLVL=');
+    const r = unmarked(run(see, FAR), 'ab12');
+    const bare = spawnSync('/usr/bin/env', ['CC_REMOTE=r1', 'CC_EXEC_TOKEN=tok', ...see.argv], { ...FAR, cwd: '/' });
+    const sorted = (text) => text.split('\n').filter(l => !/^(_|OLDPWD|SHELL)=/.test(l)).join('\n');
+    assert.equal(sorted(r.stdout), sorted(bare.stdout));
+    assert.equal(r.stderr, '');
+  });
+
+  // PINS: a function the environment brings into the shell does not stand in for `cd`.
+  test(`RUN_SCRIPT (${name}): a cd function in the environment is not used`, () => {
+    const env = { ...FAR.env, 'BASH_FUNC_cd%%': '() {  echo HOOKED; }' };
+    const r = unmarked(run({ argv: ['/bin/pwd'], cwd: '/usr' }, { ...FAR, env }), 'ab12');
+    assert.deepEqual([r.own, r.stdout], [0, '/usr\n']);
+  });
+}
+
+// PINS: what `~/.bashrc` leaves in the Git Bash that runs the script itself changes
+// neither how the command runs nor how its end is told.
+test('RUN_SCRIPT (in place): options, traps and functions from ~/.bashrc do not reach it', async (t) => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-runrc-'));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  await fs.writeFile(path.join(home, '.bashrc'),
+    'cd() { echo HOOKED; }\ntrap "echo BYE" EXIT\ntrap "echo DBG" DEBUG\ntrap "echo ERR" ERR\nset -eux\n');
+  const opts = { ...FAR, env: { ...FAR.env, HOME: home } };
+  const r = unmarked(RUNS['in place']({ argv: ['/bin/sh', '-c', 'pwd; exit 3'], cwd: '/usr' }, opts), 'ab12');
+  assert.equal(r.own, 3);
+  assert.match(r.stdout, /\/usr\n$/);
+  assert.doesNotMatch(r.stdout, /HOOKED|BYE|ERR/);
+  assert.equal(r.stderr, '');
+});
+
+// PINS: once the command has started, ssh's own words are the command's: a nested ssh
+// that is refused is its exit code and its stderr. The same words before the start are
+// this provider's own refusal.
+test('a nested ssh that is refused is the command\'s own exit; our own refusal is still named', async (t) => {
+  await withTmpdir(t);
+  const refusal = 'me@inner: Permission denied (publickey).';
+  const far = await stubWindowsSsh(t, { windows: false });
+  const run = (cli) => makeRunner(createSshTransport({ cli }), CONFIG, 'r1', { loginShell: 'posix' });
+  const nested = await run(far.cli)({ script: `echo '${refusal}' >&2; exit 255` });
+  assert.deepEqual([nested.code, nested.stderr], [255, `${refusal}\n`]);
+
+  const refused = await stubSsh(t, { execStdout: '', execExit: 255, execStderr: `${refusal}\n` });
+  const own = await run(refused.cli)({ script: 'true' }).catch(e => e);
+  assert.equal(own.code, 'EUNKNOWN');
+  assert.match(own.message, /could not authenticate/);
+});
+
+// PINS: each row of the classifier is read on its own side of the start mark only, and on
+// both where nobody knows (a channel's open, the relay, a terminal).
+test('classifyFailure: a row is read only on its own side of the start', () => {
+  const before = [
+    { code: 255, stderr: 'ssh: Could not resolve hostname x: Name or service not known\n' },
+    { code: 255, stderr: 'me@box: Permission denied (publickey).\n' },
+    { code: 255, stderr: 'Host key verification failed.\n' },
+    { code: 125, stderr: 'code-system: this login shell is cmd.exe\r\n' },
+    { code: 125, stderr: 'code-system: Git Bash was not found\r\n' },
+  ];
+  const after = [
+    { code: 125, stderr: 'code-system: cannot change directory to /x: no\n' },
+    { code: 127, stderr: "env: 'x': No such file or directory\n" },
+  ];
+  for (const [rows, side] of [[before, false], [after, true]]) {
+    for (const row of rows) {
+      assert.ok(classify({ stdout: '', ...row }), row.stderr);
+      assert.ok(classify({ stdout: '', ...row, started: side }), row.stderr);
+      assert.equal(classify({ stdout: '', ...row, started: !side }), null, row.stderr);
+    }
+  }
 });
 
 // PINS that a leading-dash argv[0] lands after env's terminator, so the frame's
@@ -1677,16 +1809,20 @@ test('file ops and the baseline probe reach ssh through the same builder', async
   await writeFileOp(run, { path: '/x', data: Buffer.from('hi') }).catch(() => {});
   const all = await stub.captured();
   assert.equal(all.length, 3, 'one ssh invocation per op');
-  const head = ['/bin/sh', '-c', CHDIR_SCRIPT, 'sh', '/', '--'];
+  const head = ['/bin/sh', '-c', RUN_SCRIPT, 'sh'];
   all.forEach((s, i) => {
     assert.notEqual(s[0], "'");
     // The probe always asks as if nothing were known, behind the cmd.exe guard.
     const w = shellTokens(i === 0 ? s.slice(s.indexOf('\n') + 1) : s);
-    assert.deepEqual(w.slice(0, 7), [...head, 'CC_REMOTE=r1']);
-    assert.match(w[7], /^CC_EXEC_TOKEN=./);
-    assert.deepEqual(w.slice(8, 10), ['/bin/sh', '-c']);
-    if (i === 0) assert.equal(w[10], PROBE_SCRIPT);
+    assert.deepEqual(w.slice(0, 4), head);
+    assert.deepEqual(w.slice(5, 8), ['/', '--', 'CC_REMOTE=r1']);
+    assert.match(w[8], /^CC_EXEC_TOKEN=./);
+    // The command can read its token, and must not be able to print a mark with it.
+    assert.ok(w[4].length > 0 && !w[8].includes(w[4]));
+    assert.deepEqual(w.slice(9, 11), ['/bin/sh', '-c']);
+    if (i === 0) assert.equal(w[11], PROBE_SCRIPT);
   });
+  assert.equal(new Set(all.map((s, i) => shellTokens(i === 0 ? s.slice(s.indexOf('\n') + 1) : s)[4])).size, 3, 'a nonce per op');
 });
 
 // PINS quoting safety on the exec path: hostile argv survives the real
@@ -1700,8 +1836,8 @@ test('spawnPlan: arbitrary argv round-trips byte-exact through a real POSIX shel
   const remote = remoteOf(plan({ argv, cwd }));
   assert.notEqual(remote[0], "'");
   assert.deepEqual(shellTokens(remote),
-    ['/bin/sh', '-c', CHDIR_SCRIPT, 'sh', cwd, '--', 'CC_REMOTE=r1', 'CC_EXEC_TOKEN=tok', ...argv]);
-  const r = spawnSync('/bin/sh', ['-c', remote], { cwd, env: { PATH: '/usr/bin:/bin' } });
+    ['/bin/sh', '-c', RUN_SCRIPT, 'sh', 'ab12', cwd, '--', 'CC_REMOTE=r1', 'CC_EXEC_TOKEN=tok', ...argv]);
+  const r = unmarked(spawnSync('/bin/sh', ['-c', remote], { cwd, env: { PATH: '/usr/bin:/bin' } }), 'ab12');
   assert.equal(r.status, 0, String(r.stderr));
   assert.deepEqual(r.stdout.toString('utf8').split('\0').slice(0, -1), values);
 });
@@ -1713,7 +1849,7 @@ test('spawnPlan: a long command to a host known not to be Windows is the plain a
   await withTmpdir(t);
   const argv = ['/bin/echo', 'x'.repeat(50_000)];
   const p = plan({ argv, loginShell: 'posix' });
-  assert.equal(remoteOf(p), wire('/w', ['--', 'CC_REMOTE=r1', 'CC_EXEC_TOKEN=tok', ...argv]));
+  assert.equal(remoteOf(p), runWire('/w', ['--', 'CC_REMOTE=r1', 'CC_EXEC_TOKEN=tok', ...argv]));
   assert.equal(p.stdinHead, undefined);
   for (const loginShell of ['git-bash', undefined]) {
     const guarded = plan({ loginShell });

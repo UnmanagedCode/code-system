@@ -137,16 +137,17 @@ test('a burst behind a refused login costs one login, and every op answers with 
   assert.deepEqual(await r.logins(), ['own']);
 });
 
-// PINS that a refusal the per-op path reports as the command's own exit is one
-// login too, answered the same way, and held.
+// PINS that a refusal in words no row of the classifier knows is one login too, answered
+// the same way as the per-op path does, with ssh's last line and no exit code, and held.
 test('too many authentication failures: one login, the per-op answer, and no other channel', async (t) => {
   const r = await rig(t);
   await r.set('fail', TOO_MANY);
   const expected = await perOp(r);
-  assert.equal(expected.res.code, 255);
-  assert.deepEqual(await r.run('true'), expected.res);
+  assert.equal(expected.code, 'ETRANSPORT');
+  assert.match(expected.message, /before the command started: Disconnected from 10\.0\.0\.1/);
+  assert.deepEqual(await r.run('true').catch(failure), expected);
   assert.deepEqual(await r.logins(), ['own']);
-  assert.equal((await r.run('true')).code, 255);
+  assert.equal((await r.run('true').catch(failure)).code, 'ETRANSPORT');
   assert.deepEqual(await r.logins(), ['own', 'op'], 'the next op logs in itself, and opens no channel');
 });
 
@@ -238,13 +239,13 @@ test('a hanging open blocks growth no longer than its time limit', async (t) => 
 });
 
 // PINS that a client which exits 255 without opening failed to connect whatever
-// it says: with no master its failure answers the ops, which dial no second time,
-// and nothing is held.
+// it says: with no master its failure answers the ops, never as an exit code of theirs;
+// they dial no second time, and nothing is held.
 test('a dropped handshake answers the waiting ops with one login, and is not held', async (t) => {
   const r = await rig(t);
   await r.set('fail', DROPPED);
-  const answers = await Promise.all(Array.from({ length: 5 }, () => r.run('true')));
-  for (const a of answers) assert.deepEqual([a.code, a.stderr], [255, DROPPED]);
+  const answers = await Promise.all(Array.from({ length: 5 }, () => r.run('true').catch(e => e)));
+  for (const a of answers) assert.deepEqual([a.code, a.stderr], ['ETRANSPORT', DROPPED]);
   assert.deepEqual(await r.logins(), ['own']);
   await r.clear('fail');
   r.step(MINUTE);

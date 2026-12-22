@@ -122,6 +122,9 @@ export class Completion {
   }
 }
 
+/** Stands in for the marks of a command whose connection failed before it was sent. */
+export const unsent = (stderr) => ({ started: false, sawStdout: false, code: null, before: stderr });
+
 const lastLine = (text) => text.replace(/\r/g, '').trim().split('\n').at(-1).trim();
 
 const lost = () => ({
@@ -135,7 +138,7 @@ const lost = () => ({
  * (session.mjs) and for a file operation (run.mjs).
  *
  * @param {object} o
- * @param {Completion|null} o.marks  null when the far side prints none
+ * @param {Completion|ReturnType<typeof unsent>|null} o.marks  null when the far side prints none
  * @param {boolean} o.client  the child is a transport's client, so a signal that killed
  *   it says nothing about the command
  * @param {((res:object) => {code:string, message:string, stderr?:string, reason?:string}|null)|undefined} o.classify
@@ -177,6 +180,6 @@ export function verdict({ marks, client, classify, code, signal, stdout, stderr,
     error: new ProtocolError(cut ? 'ETRANSPORT' : 'EUNKNOWN', cut
       ? `the connection to the target ended before the command started: ${said}`
       : `the target's login shell never started the command: ${said}`,
-    { exitCode: code ?? 1, stderr: before, reason: NOT_STARTED }),
+    { exitCode: code, stderr: before, reason: NOT_STARTED }),
   };
 }
