@@ -1010,14 +1010,18 @@ against that.
 
 **A plain write needs a writable `/tmp` with room for the payload**, and fails
 with the target untouched otherwise. It stages there and not beside the target,
-whose directory may be unwritable. An entry already at the staging path, of any
-kind, is refused `EUNKNOWN` and neither written to nor deleted.
+whose directory may be unwritable. An entry at the staging path when the write
+starts, of any kind, is refused `EUNKNOWN` and neither written to nor deleted.
+One swapped in between that test and the open is refused if it is a regular file
+or a link to one, but not if it is a link to a device or a FIFO; the random name
+is what protects against that.
 
 **A write succeeds only when the script reports completion**: exit status 0 AND
 the line `CCDONE-<nonce>`, which the script prints after its last step, matched
 anywhere in stdout (a login shell may print a banner). The exit status alone is
 not enough, because some ssh servers report 0 for a script killed by SIGKILL.
-Exit 0 without the line is `ETRANSPORT`: the write did not report completion,
+Exit 0 without the line answers the script's own tagged refusal if stderr
+carries one, and otherwise `ETRANSPORT`: the write did not report completion,
 and the target may or may not have been written.
 
 ### How a failure becomes a code

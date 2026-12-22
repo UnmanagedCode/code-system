@@ -221,12 +221,16 @@ export function buildWriteScript({ path, bytes, mode = null, atomic = false, exc
       // which keeps an existing file's mode, inode and symlink, as
       // fs.writeFile does.
       `t=${shellQuote(tmpPath)}`,
-      // The staging path is in a shared directory, so nothing already there is
-      // written to: the existence test covers every kind of entry, `set -C`
-      // makes the open itself exclusive. Status 100 is reached only when
-      // nothing was opened (the redirect on a group, unlike one on `exec`,
-      // does not end the shell), which separates an entry that is not ours
-      // from our own partial file. The subshell confines `umask` so a new
+      // The staging path is in a shared directory, so an entry present when the
+      // write starts is never written to: the existence test covers every kind.
+      // For one swapped in between the test and the open, `set -C` refuses a
+      // regular file or a link to one, but not a link to a device or a FIFO;
+      // the random name is what protects against that.
+      //
+      // Status 100 is reached only when nothing was opened (the redirect on a
+      // group, unlike one on `exec`, does not end the shell), which separates an
+      // entry that is not ours from our own partial file. It also assumes
+      // `base64` never exits 100 itself. The subshell confines `umask` so a new
       // target gets its normal mode; `exec` saves a process on bash.
       `( umask 077; set -C; [ ! -e "$t" ] && [ ! -L "$t" ] && { exec base64 -d >&3; } 3> "$t"; exit 100 )`
         + ` || { rc=$?; if [ "$rc" -ne 100 ]; then ${rmTmp}; exit $rc; fi;`
@@ -340,6 +344,8 @@ export async function writeFileOp(runExec, { path, data, mode = null, atomic = f
   if (code !== 0) throw refuse(stderr, code, nonce, `write to '${path}' failed with exit ${code}`);
   // Matched anywhere in stdout: a login shell may print a banner ahead of it.
   if (!String(stdout).includes(`${DONE_TAG}-${nonce}`)) {
+    // A refusal of our own that arrived with exit 0 still says what happened.
+    if (readTag(stderr, nonce).code) throw refuse(stderr, code, nonce);
     throw new ProtocolError('ETRANSPORT',
       `write to '${path}' did not report completion; the target may or may not have been written`,
       { exitCode: code, stderr: String(stderr ?? '') });

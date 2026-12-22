@@ -542,3 +542,80 @@ test('a plain write honours an explicit mode', async (t) => {
     assert.equal((await fs.stat(p)).mode & 0o7777, mode & 0o7777);
   }
 });
+
+// ── the completion line comes last ───────────────────────────────────
+
+const LATE_STEPS = [
+  ['atomic', 'chmod', { mode: 0o100644 }],
+  ['atomic', 'mv', {}],
+  ['plain', 'cat', {}],
+  ['plain', 'chmod', { mode: 0o100644 }],
+  ['exclusive', 'stat', {}],
+  ['exclusive', 'chmod', { mode: 0o100644 }],
+];
+
+// INVARIANT: the completion line is printed after the last step, so a script
+// killed at any late one is not a success.
+for (const [mode, tool, opts] of LATE_STEPS) {
+  test(`${mode} write killed at ${tool} and reported as exit 0 is refused`, async (t) => {
+    const shims = await freshDir(t);
+    const ran = path.join(shims, 'ran');
+    const status = path.join(shims, 'status');
+    await fs.writeFile(path.join(shims, tool), `#!/bin/sh\n: > '${ran}'\nkill -9 $PPID\n`, { mode: 0o755 });
+    // `$?` here is the script's own shell's: 137 only if that was what died.
+    const run = makeRunner(around(`"$@"; echo $? > '${status}'; exit 0`,
+      { ...process.env, PATH: `${shims}:${process.env.PATH}` }), {}, null);
+    const { target } = await targetFor(t, mode);
+    const rec = recording(run);
+    t.after(async () => { for (const s of rec.staged) await fs.rm(s, { force: true }); });
+    await assert.rejects(writeFileOp(rec.run, { path: target, data: PAYLOAD, ...MODES[mode], ...opts }), (e) => {
+      assert.equal(e.code, 'ETRANSPORT', e.message);
+      assert.match(e.message, /did not report completion/);
+      return true;
+    });
+    assert.equal(await exists(ran), true, 'the shim ran');
+    assert.equal((await fs.readFile(status, 'utf8')).trim(), '137', "it killed the script's own shell");
+    if (mode === 'atomic') {
+      assert.equal(await fs.readFile(target, 'utf8'), ORIGINAL);
+      assert.equal((await fs.stat(target)).mode & 0o7777, ORIGINAL_MODE);
+    }
+  });
+}
+
+// INVARIANT: a `chmod` that fails refuses the write in every mode, and a plain
+// write has removed its staging file by then.
+for (const mode of ['exclusive', 'plain']) {
+  test(`${mode} write is refused when chmod fails`, async (t) => {
+    const rec = recording(await shimmed(t, 'chmod', 'exit 1'));
+    const { target } = await targetFor(t, mode);
+    await assert.rejects(writeFileOp(rec.run, { path: target, data: PAYLOAD, mode: 0o100644, ...MODES[mode] }));
+    assert.equal(rec.staged.length, mode === 'plain' ? 1 : 0);
+    for (const s of rec.staged) assert.equal(await exists(s), false, `${s} was left behind`);
+  });
+}
+
+// ── exit 0 without the completion line ───────────────────────────────
+
+// INVARIANT: our own refusal keeps its code when the transport reports exit 0
+// for it, and the tag that carried it never reaches the caller.
+test('a tagged refusal reported as exit 0 keeps its code and loses its tag', async (t) => {
+  const { target } = await targetFor(t, 'plain');
+  const run = makeRunner(around('"$@"; exit 0'), {}, null);
+  await assert.rejects(writeFileOp(run, { path: target, data: PAYLOAD, exclusive: true }), (e) => {
+    assert.equal(e.code, 'EEXIST', e.message);
+    assert.match(e.message, /File exists/);
+    assert.doesNotMatch(`${e.message}\n${e.stderr}`, /CCERR/);
+    return true;
+  });
+});
+
+// INVARIANT: with no refusal of ours on stderr, a missing completion line is
+// `ETRANSPORT`, whatever else the far side printed there.
+test('exit 0 with untagged stderr and no completion line is ETRANSPORT', async () => {
+  const noisy = async () => ({ code: 0, stdout: Buffer.alloc(0), stderr: 'x: File exists\n' });
+  await assert.rejects(writeFileOp(noisy, { path: '/x', data: Buffer.from('x') }), (e) => {
+    assert.equal(e.code, 'ETRANSPORT', e.message);
+    assert.doesNotMatch(`${e.message}\n${e.stderr}`, /CCERR/);
+    return true;
+  });
+});
