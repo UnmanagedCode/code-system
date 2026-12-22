@@ -11,10 +11,12 @@
 # card 2026-0006). The authorized key is therefore injected at RUN time through
 # $AUTHORIZED_KEY, never baked in: the suite generates a throwaway keypair per
 # run and must never offer the operator's real agent keys.
+#
+# fish and tcsh are login shells a test can give root: neither is a POSIX shell.
 FROM debian:13-slim
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends openssh-server \
+ && apt-get install -y --no-install-recommends openssh-server fish tcsh \
  && rm -rf /var/lib/apt/lists/* \
  && mkdir -p /run/sshd /root/.ssh \
  && chmod 700 /root/.ssh \

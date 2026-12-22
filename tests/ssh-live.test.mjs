@@ -1334,6 +1334,44 @@ live('a long command arrives whole on a host with no windowsHost verdict', async
   assert.deepEqual(textOf(l.frames, 'n').split('\0').slice(0, -1), words);
 });
 
+// PINS that a long command asks no more of the login shell than a short one: under
+// real fish and tcsh, which are not POSIX shells, it arrives whole with no stored
+// verdict, sits in the process tree where a short one does, and the kill relay
+// still finds and ends it. bash is the control.
+for (const shell of ['/bin/bash', '/usr/bin/fish', '/bin/tcsh']) {
+  live(`a long command works, and is reaped, under the login shell ${shell}`, async (t, g) => {
+    const target = await withSshTarget(t, g);
+    const set = await inTarget(g.cli, target.name, `usermod -s ${shell} root && getent passwd root`);
+    assert.ok(set.stdout.trim().endsWith(`:${shell}`), `${set.stdout}${set.stderr}`);
+    const l = launcherFor(t, await storeFor(t, target), target.sshEnv);
+    await l.hello();
+    const words = Array.from({ length: 20 }, (_, i) => `${i}:\\\\\r`.padEnd(1_000, 'x'));
+    const send = (id, script, rest) => l.send({
+      type: 'exec', id, remoteId: 'alpha', cwd: '/', stdin: 'ignore', argv: ['/bin/sh', '-c', script, 'sh', ...rest],
+    });
+    const done = async (id) => {
+      const end = await l.waitFor(f => f.id === id && (f.type === 'exit' || f.type === 'error'));
+      assert.equal(end.code, 0, `${JSON.stringify(end)} ${textOf(l.frames, id, 'stderr')}`);
+      return textOf(l.frames, id);
+    };
+    send('n', 'cat; printf "%s\\0" "$@"', words);
+    assert.deepEqual((await done('n')).split('\0').slice(0, -1), words);
+
+    const parent = 'cat "/proc/$PPID/comm"; :';
+    send('short', parent, []);
+    send('long', parent, words);
+    assert.equal(await done('long'), await done('short'), 'the same parent as a short command has');
+
+    const marker = newMarker();
+    cleanMarkers(t, g.cli, target.name, [marker]);
+    send('s', `sleep ${marker}; :`, words);
+    assert.ok(await settle(async () => (await markerCount(g.cli, target.name, marker)) > 0), 'it runs');
+    l.send({ type: 'signal', id: 's', signal: 'SIGKILL', processGroup: true });
+    await l.waitFor(f => f.id === 's' && f.type === 'exit');
+    assert.ok(await settle(async () => (await markerCount(g.cli, target.name, marker)) === 0), l.stderr);
+  });
+}
+
 // ── registration, and the count proof ────────────────────────────────
 
 let ran = 0;

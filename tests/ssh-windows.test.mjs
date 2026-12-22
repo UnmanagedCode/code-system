@@ -334,6 +334,31 @@ test('a long command that arrives cut runs nothing and exits 125', async (t) => 
   await fs.stat(made);
 });
 
+// PINS that the login shell is asked for nothing but single quotes, as for every
+// other command: fish and csh are login shells too. Nothing inside the quotes is
+// a character one of them treats as special there.
+test('the fixed command in front of a long one needs only single quotes of the login shell', () => {
+  const plan = planOf({ argv: argvOfLength(20_000, 'r1') });
+  assert.ok(plan.stdinHead);
+  const m = /^ '\/bin\/sh' '-c' '([^']*)'$/.exec(plan.args.at(-1));
+  assert.ok(m, plan.args.at(-1));
+  assert.doesNotMatch(m[1], /[\\!\n\r]/);
+});
+
+test('a long command on a host with no `head` on PATH says so, and runs nothing', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-winhead-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const made = path.join(dir, 'ran');
+  const plan = planOf({ argv: argvOfLength(20_000, 'r1', ['/usr/bin/touch', made]) });
+  for (const shell of ['/bin/bash', '/bin/sh']) {
+    const r = spawnSync(shell, ['-c', plan.args.at(-1)], { input: plan.stdinHead, env: { PATH: dir } });
+    assert.equal(r.status, 125, String(r.stderr));
+    assert.match(r.stderr.toString(), /code-system: .*\bhead\b.*PATH/);
+    assert.doesNotMatch(r.stderr.toString(), /arrive whole/);
+  }
+  await assert.rejects(fs.stat(made), { code: 'ENOENT' });
+});
+
 // ── refusals ─────────────────────────────────────────────────────────
 
 const ERRNO = new RegExp(`\\b(${FS_ERROR_CODES.filter(c => c !== 'EUNKNOWN').join('|')})\\b`);
