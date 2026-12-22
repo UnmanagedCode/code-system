@@ -13,6 +13,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -25,6 +26,7 @@ import { safeKill, stubSshCli as stubSsh } from './helpers.mjs';
 import { PROBE_SCRIPT, probeBaseline } from '../src/baseline.mjs';
 import { readFileOp, writeFileOp } from '../src/launcher/fileops.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
+import { ptyTrampolineArgv } from '../src/launcher/kinds/ptyscript.mjs';
 import { reapScriptFor } from '../src/launcher/kinds/reapscript.mjs';
 
 const CONFIG = { host: 'box', user: 'me' };
@@ -1495,6 +1497,22 @@ test('ptyPlan: -tt not -T, LogLevel=ERROR, no escape char, plumbing on the tramp
   assert.equal(p.env, undefined, 'no credential, no client env of its own');
   const pw = transport().ptyPlan({ ...CONFIG, password: 'pw' }, PTY_REQ);
   assert.equal(pw.env?.CODE_SYSTEM_SSH_PASSWORD, 'pw', 'a password remote still carries it in the client env');
+});
+
+// PINS THE WIRE STRING of a terminal, whole, for a host known not to be Windows and
+// for one with no stored fact: a deliberate change of it changes these values, and
+// nothing else may. Neither has anything typed into it but the environment.
+test('ptyPlan: a Linux host, and one not checked yet, are sent exactly this string and nothing more', async (t) => {
+  await withTmpdir(t);
+  const command = ptyTrampolineArgv({ nonce: 'n', cwd: '/w', cols: 80, rows: 24, mode: 'child', blobBytes: 3, argv: ['x'] });
+  for (const [loginShell, sum] of [
+    ['posix', '0caded876baa0c9b994d8cb844b68e4ddd6d37f5479c0a69fea50fd5861b4bcd'],
+    [undefined, '7477ef53f54dc6f0aaf8e97a2d1690ffd8d4f16794e252f377e8d714a5ba84d3'],
+  ]) {
+    const p = transport().ptyPlan(CONFIG, { command, nonce: 'n', token: 'tok', remoteId: 'r1', loginShell });
+    assert.equal(createHash('sha256').update(p.args.at(-1)).digest('hex'), sum, String(loginShell));
+    assert.equal(p.typed, undefined, String(loginShell));
+  }
 });
 
 test('ptyMode is child and the resize relay is on: a far signal reads 255 under exec, and the mux loses resizes', () => {

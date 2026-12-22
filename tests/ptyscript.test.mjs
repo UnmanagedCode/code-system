@@ -9,7 +9,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { promises as fs, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -70,6 +70,13 @@ function runTrampoline({ cwd, argv = null, env = [], mode = 'exec', cols = 80, r
 }
 
 const tail = (r) => r.out.slice(r.marker.end);
+
+// PINS THE BYTES every target that is not a Windows console is sent: a deliberate
+// change of the script changes this value, and nothing else may.
+test('the script a Linux target runs is exactly this one', () => {
+  const [, , script] = ptyTrampolineArgv({ nonce: 'n', cwd: '/w', cols: 80, rows: 24, mode: 'child', blobBytes: 3, argv: ['x'] });
+  assert.equal(createHash('sha256').update(script).digest('hex'), 'e4c18307f6ce23e11d85b7c4af28dc66377acf4f376d5af6c76b2b491b9d8b05');
+});
 
 test('a cwd that is not there is ENOENT, and nothing is started', { skip: SKIP }, async (t) => {
   const dir = await scratch(t);
