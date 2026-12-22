@@ -177,14 +177,6 @@ test('free operands accept anything, including shell metacharacters and newlines
   }
 });
 
-// PINS that only `readDirs` asks for its channel to be retired when it fails:
-// every other row's ordinary non-zero exit must cost no reopen.
-test('only `readDirs` is marked to retire its channel on failure', () => {
-  for (const [what, argv] of ROWS) {
-    assert.equal(admits(derivation(argv)).retireOnFailure === true, what.startsWith('readDirs'), what);
-  }
-});
-
 // PINS that the variadic row is still an exact match: fixed head byte for byte,
 // at least one operand, every operand a mode letter and an absolute path.
 test('a `readDirs` that differs from cc\'s in head or operand shape is refused as drift', () => {

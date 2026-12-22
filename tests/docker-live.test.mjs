@@ -836,52 +836,52 @@ async function blockingFifo(t, cli, box, marker) {
   return p;
 }
 
-// PINS THE SINGLE MEASUREMENT THE WHOLE DESIGN RESTS ON: per-op reap
-// granularity survives a SHARED channel. The token rides as the far-side
+// PINS TOKEN GRANULARITY on a SHARED channel: the token rides as the far-side
 // command's environment prefix, so `buildReapScript` — unmodified — kills that
-// op's whole process tree and nothing else. A channel-wide token would instead
-// kill the channel and every other op on it, and the design would be rejected.
-live('an op on a shared channel is reaped by its own token, and the channel survives', async (t, d) => {
+// op's process tree and nothing else. An op on another channel runs on and
+// answers, and so does the next one.
+live('an op on a shared channel is reaped by its own token, and no other op is touched', async (t, d) => {
   const box = await withContainer(t, d.cli);
   const store = await tempStore();
   t.after(() => store.cleanup());
-  await writeRecord(store.dir, dockerRecord('alpha', box));
+  await writeRecord(store.dir, dockerRecord('alpha', box, { maxChannels: 2 }));
   const dir = await tempDir(t);
   const shim = await countingShim(dir, d.cli);
-  const marker = newMarker();
-  const fifo = await blockingFifo(t, d.cli, box, marker);
+  const markers = [newMarker(), newMarker()];
+  const fifos = [];
+  for (const m of markers) fifos.push(await blockingFifo(t, d.cli, box, m));
 
   const l = launcherFor(t, store, shim.argv);
   await l.hello();
-  const afterWarm = await warmChannel(l, shim);
-  assert.equal(await bareShellCount(d.cli, box), 1, 'exactly one channel is held open');
+  await warmChannel(l, shim);
 
-  // A `readFile` of a FIFO with an explicit length: the far side blocks in
-  // `tail | head` until a writer appears, which never happens. It rides the
-  // channel (its script comes from fileops.mjs, admitted by provenance) and it
-  // is the only op on it.
-  l.send({ type: 'readFile', id: 'blocked', remoteId: 'alpha', path: fifo, length: 1_000_000 });
-  assert.equal(await settle(async () => (await markerCount(d.cli, box, marker)) > 0), true,
-    'the blocked op must really be running in the container before the reap is asserted');
-  assert.equal(await shim.calls().then(c => c.length), afterWarm,
-    'and it cost NO docker invocation of its own — it rode the channel');
+  // Each `readFile` of a FIFO blocks on the far side until a writer appears, so
+  // the two hold a channel each.
+  for (const [n, fifo] of fifos.entries()) {
+    l.send({ type: 'readFile', id: `blocked${n}`, remoteId: 'alpha', path: fifo, length: 1 });
+    assert.equal(await settle(async () => (await markerCount(d.cli, box, markers[n])) > 0), true,
+      'the blocked op must really be running in the container before the reap is asserted');
+  }
+  assert.equal(await bareShellCount(d.cli, box), 2, 'on two channels');
 
-  l.send({ type: 'close', id: 'blocked' });
-  assert.equal(await settle(async () => (await markerCount(d.cli, box, marker)) === 0), true,
+  l.send({ type: 'close', id: 'blocked0' });
+  assert.equal(await settle(async () => (await markerCount(d.cli, box, markers[0])) === 0), true,
     "the op's own container-side tree is reaped");
-  assert.equal(await bareShellCount(d.cli, box), 1,
-    'and the CHANNEL SHELL IS UNTOUCHED — the whole point of the per-op env prefix');
-
-  // The reaped op settles with its sentinel, so the slot goes back to the pool
-  // and the next op rides the SAME channel rather than a replacement — at a cost
-  // of ZERO further docker invocations. (`before` is taken after the reap, whose
-  // own relay is a `docker exec` this provider legitimately makes.)
+  assert.ok(await markerCount(d.cli, box, markers[1]) > 0, 'and the other op is untouched');
   const before = await shim.calls().then(c => c.length);
+
+  const fed = await inContainer(d.cli, box, `printf x > ${fifos[1]}`);
+  assert.equal(fed.code, 0, fed.stderr);
+  await l.waitFor(f => f.type === 'end' && f.id === 'blocked1');
+  assert.equal(bytesOf(l.frames, 'blocked1').toString(), 'x', 'the other read answers');
+
   l.send(LSTAT('after', '/tmp'));
   const exit = await l.waitFor(f => f.type === 'exit' && f.id === 'after');
-  assert.equal(exit.code, 0, 'the channel still serves ops after a reap');
-  assert.equal(await shim.calls().then(c => c.length), before,
-    'and it cost nothing: the same channel served it');
+  assert.equal(exit.code, 0);
+  assert.match(textOf(l.frames, 'after'), /^d\t\d+\t\d+\t[\d.]+\t\n$/, 'exactly its own line');
+  const calls = (await shim.calls()).slice(before);
+  assert.ok(calls.length <= 1 && calls.every(isChannelCall),
+    `at most a replacement channel was opened: ${JSON.stringify(calls)}`);
 });
 
 // PINS cc's real overflow path for `readDirs`: cc signals the op past its 4 MiB

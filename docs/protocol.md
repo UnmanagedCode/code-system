@@ -526,7 +526,7 @@ the architecture doc for raising, lowering and an out-of-range value.
 | `-w /` | cc's placeholder cwd, the only one an admitted frame may carry |
 | `-u <user>` | the remote's `config.user`, exactly as `spawnPlan` emits it; absent entirely when unset |
 | `-e CC_REMOTE` | on the **channel**, not per op: ops inherit it from the shell. Absent entirely when the channel is unrouted |
-| `CC_EXEC_TOKEN` | **never here.** It rides as each op's own command prefix (below), or reaping one op would kill the channel and every other op on it |
+| `CC_EXEC_TOKEN` | **never here.** It rides as each op's own command prefix (below): a channel-wide token would let a late reap kill the op now running on the channel |
 
 The argv is **invariant across every op that may ride it**, which is what makes a
 channel possible: a running shell has no per-op command line. That is also the
@@ -571,8 +571,9 @@ payload op provably drained, so exit 0 is the whole condition; no byte threshold
 is involved. A payload that arrives short is caught by the write script's own
 size check ("`readFile` / `writeFile`" below).
 
-**A `readDirs` that exits non-zero retires its channel too**: a `find` it forked
-may still be writing into the shell's output, and only exit 0 proves none is.
+**A channel whose op exits 128 or more is retired too**, whatever the op: it, or
+a child whose status it passed on, died by signal, and may have left a writer on
+the channel's output. A lower status keeps the channel.
 `docs/architecture.md` → "The held-open channel" has both reasonings.
 
 #### Which frames ride it

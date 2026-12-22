@@ -465,7 +465,6 @@ export class Session {
       maxChannels: remote?.maxChannels,
       script,
       token: req.token,
-      retireOnFailure: verdict.retireOnFailure === true,
       // STREAMED, not collected: the frames go out as the bytes arrive, exactly
       // as the spawn path's stream handlers do, so a large `readDir` is not
       // materialised here.
@@ -568,10 +567,10 @@ export class Session {
     // A CHANNEL OP HAS NO HOST-SIDE CHILD AT ALL. It is a command inside a shell
     // that is already running, so there is nothing here to signal and the kill
     // has to go the only way it can: the kind's reap relay, by this op's own
-    // token. That relay reaches the op's whole process tree and NOT the channel
-    // — which is the whole reason the token rides as the command's env prefix —
-    // so the channel survives, the op settles with its sentinel, and the slot is
-    // returned to the pool.
+    // token. That relay reaches the op's process tree and spares the channel
+    // shell — which is the whole reason the token rides as the command's env
+    // prefix — so the op settles with its sentinel, and the pool retires the
+    // channel if the op ended by signal.
     //
     // A QUEUED channel op has not run at all: it is withdrawn, and nothing is
     // reaped. A DISPATCHED one is never aborted.
