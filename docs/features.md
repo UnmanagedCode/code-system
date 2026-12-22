@@ -179,7 +179,7 @@ sshd needs no setting. Its default shell (registry
 | Default shell | Works |
 |---|---|
 | none set, which is `cmd.exe` | yes: code-system starts Git Bash through it |
-| Git's `bin\bash.exe` | yes |
+| Git's `bin\bash.exe` | yes. Not `usr\bin\bash.exe`: it sets no `PATH`, so every command there misses its tools |
 | PowerShell | no. The card says that the default ssh shell is PowerShell and how to change it |
 
 - **Where Git Bash is looked for**, when the shell is `cmd.exe`: `bin\bash.exe` in
@@ -215,7 +215,28 @@ Known limits, found live:
 - Git Bash ignores a literal CR in **script text** (a shell command), as it does locally. Arguments, environment values, paths and file contents keep theirs.
 - Git Bash rewrites POSIX paths in the arguments of a **native Windows program** it starts (`git.exe` sees `/usr/bin` as `C:/…/Git/usr/bin`), as it does locally.
 - A command over 1 MiB is refused with an error that says so. The same limit holds for any ssh host until its card has been checked once. Put the data in a file or on stdin. A Linux host takes less, and nothing runs past its limit: about 128 KiB for any command once the card has been checked, and before that for a shell command or one with a CR in an argument. The errors are in `docs/protocol.md` → "`ssh` — what goes on the wire".
-- Terminals do not work when the default shell is `cmd.exe`, and are refused with a message that says so. Under Git Bash they are untested, and a terminal's command line is limited to about 8,000 characters there. That limit also holds for any ssh host until its card has been checked.
+- A terminal's command line is limited to about 8,000 characters on any ssh host until its card has been checked. On a checked Windows host the limit is `PTY_INPUT_WINDOW_BYTES` once encoded, about 190 KB of text.
+
+**Terminals on a Windows host** work with either default shell, with the program's
+own exit code and with resizes. What differs from Linux:
+
+- **Closing the terminal ends everything started in it**, `nohup` and `start /b` jobs
+  too. Git Bash has no `setsid` to keep one.
+- **You get what the screen shows**, not the program's exact bytes, because Windows
+  draws a screen and sends that. Unusual escape sequences may be lost.
+- **Large pastes go in at about 16 KB a second.** A very large environment slows the
+  start the same way, and so do several terminals opened at the same moment.
+- **A Windows program's exit code above 255** shows only its low 8 bits.
+- **A lost connection is reported as a lost terminal**, with no exit code.
+- **A command typed in the very moment you resize** may still see the old size. The
+  next one sees the new size.
+- **Text sent in the same instant as `^C`** is dropped with it.
+- **After changing the default ssh shell to PowerShell**, a terminal is refused with a
+  message that says to Disconnect and Connect.
+- **When many commands and terminals share one connection**, a new terminal may log in
+  again. If that login fails, the error says so, and what is already open goes on.
+- **On a WSL machine that runs its own ssh server**, terminals do not start when the
+  user's login shell is fish. Use bash or dash there.
 
 A **Docker** target specifically needs GNU coreutils and findutils, a POSIX
 `/bin/sh`, an executable **`/bin/bash`** (the `shell` exec form is a login
@@ -401,6 +422,8 @@ as a terminal on a project whose *Remote* is one of these runs there.
   terminal on a key sequence it cannot be told to ignore, so the provider sets
   one no paste produces — eight control keys starting with `ctrl-\` — and docker
   holds that first key until it sees whether the rest follows.
+- **A Windows ssh host** has limits of its own: see "Terminals on a Windows host" under
+  "A card tells you when a target cannot work".
 - **ssh has no `~` escape** inside these terminals, so `~.` in a paste is just
   text.
 

@@ -127,7 +127,7 @@ frame. `docker`, `ssh` and `agent` implement it (for `agent` the saved cost is a
 bridge's node startup); `host` does not, and every call site treats its absence
 as "no channel offered". See "The held-open channel" below.
 
-`classifyFailure(config, {code, stdout, stderr, stderrTail})` is **optional** and reads the
+`classifyFailure(config, {code, stdout, stderr, stderrTail, terminal})` is **optional** and reads the
 *transport's* own error vocabulary — a docker daemon response — turning a
 non-zero exit into a named protocol failure instead of an `exit` frame. Only the
 kind can own it: for a stopped container the store record exists, so
@@ -137,13 +137,17 @@ implementation covers `exec`, `readFile`/`writeFile` and the baseline probe:
 `session.mjs`'s child-`close` handler (which keeps a bounded 512-byte head of
 each stream for it, and a bounded 512-byte TAIL of stderr), and `run.mjs`'s
 single funnel. The tail exists for `agent`, whose own diagnostic (a session lost
-mid-command) comes AFTER the command's output; the other kinds ignore it. Returning `null` — the common
+mid-command) comes AFTER the command's output; the other kinds ignore it, except that
+`src/launcher/terminal.mjs` passes ssh `terminal: true` and a tail for a terminal that
+ended before any marker on a host that may be Windows. Returning `null` — the common
 case, and every kind without the member — leaves behaviour exactly as it was.
 
-`ptyPlan(config, {command, token, remoteId, loginShell})` is **optional** and **pure**, with
+`ptyPlan(config, {command, token, remoteId, nonce, loginShell})` is **optional** and **pure**, with
 `ptyMode` (`'exec'`/`'child'`) and `ptyResizeRelay`. It wraps the far-side
 command `src/launcher/terminal.mjs` hands it — the shared trampoline — in the
-kind's client, which the pty helper then runs under a host pty. A kind without
+kind's client, which the pty helper then runs under a host pty. `nonce` is the
+terminal's marker secret. A plan with `typed` (ssh to a Windows host) has the core type
+those bytes when the far side prints `<nonce> COMMAND`. A kind without
 it never advertises `pty`. See "Terminals" below.
 
 **`ExecRequest.env` is THE FRAME'S OWN `env`**, with `null` meaning "inherit the
@@ -1518,7 +1522,7 @@ how it is built. Measurements: `.wiki/gotchas/pty-transport.md`.
 | Module | Owns | Does not |
 |---|---|---|
 | `src/launcher/ptyhost.mjs` | the probe, and driving `ptyHelper.py` over its stdio protocol: `v` first (always `{}`), `d`/`r` in, `S`/`o`/`w`/`x`/`e` out, with `pause`/`resume`/`close` | know about frames, kinds or the far side |
-| `src/launcher/kinds/ptyscript.mjs` | the far-side trampoline, its markers (`findMarker`), the in-band environment it reads (`overlayBlob` — never argv), and the resize relay's script | spawn anything |
+| `src/launcher/kinds/ptyscript.mjs` | the far-side trampoline, its console form for a Windows host, its markers (`findMarker`, `ExitTitle`), the in-band environment it reads (`overlayBlob`, `typedBlob` — never argv), and the resize relay's script | spawn anything |
 | `src/launcher/terminal.mjs` | `Terminals`: validation, the plan, the marker, credit, held input, the relay, close/shutdown | build argv (the kind does) |
 
 `Session` only routes: an `exec` with `pty` to `Terminals.open` (after the
@@ -1929,7 +1933,11 @@ global.
   string, and `stubWindowsSsh` is an `ssh` that applies it and runs the result in
   a local bash. With `cmd: true` it is a host whose shell is `cmd.exe`: `cmdReads`
   stops at the first newline and accepts only the two fixed lines, spelled out
-  there and not imported, and `gitBash: false` leaves none to find. `tests/ssh-windows.test.mjs` drives the builders and the real
+  there and not imported, and `gitBash: false` leaves none to find. Under `-tt` it has a
+  console: `conhostLine` is the measured rule for what a console host does to the line,
+  the terminal's starter is the one line accepted, spelled out as well, the far tty is
+  `/dev/cons0`, and the client always exits 0, once nothing of its session is left.
+  `sessions` makes the shared connection full. `tests/ssh-windows.test.mjs` drives the builders and the real
   launcher through it. A change to the rule starts with a measurement on a real
   host; `tests/ssh-windows-live.test.mjs` runs there, gated by
   `CODE_SYSTEM_WINDOWS_SSH`. **Give it a private, short `TMPDIR`**
