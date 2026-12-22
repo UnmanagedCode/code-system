@@ -236,14 +236,15 @@ test('a read past one chunk is delivered as multiple data frames', async (t) => 
 // checked without flake: that the generated script really is guarded, and that
 // the guard really works on the shell we run it with.
 test('the exclusive write is guarded by set -C, not only by the pre-check', () => {
-  const script = buildWriteScript({ path: '/tmp/x', exclusive: true, nonce: 'n0' });
+  const script = buildWriteScript({ bytes: 1, path: '/tmp/x', exclusive: true, nonce: 'n0' });
   const guard = script.indexOf('set -C');
-  const redirect = script.indexOf('base64 -d > "$p"');
+  const redirect = script.indexOf('} > "$p"');
   assert.notEqual(guard, -1, 'the exclusive branch must set noclobber');
   assert.ok(guard < redirect, 'and must set it BEFORE the redirect it protects');
   // The plain branch must NOT be guarded — a plain write overwrites by design.
-  const plain = buildWriteScript({ path: '/tmp/x', nonce: 'n0' });
-  assert.equal(plain.includes('set -C'), false);
+  // Its own `set -C` is confined to the subshell that opens the staging file.
+  const plain = buildWriteScript({ bytes: 1, path: '/tmp/x', nonce: 'n0' });
+  assert.doesNotMatch(plain, /^set -C$/m);
 });
 
 test('the shell we run scripts with really honours noclobber', async (t) => {
@@ -334,10 +335,10 @@ test('no generated script puts a raw newline inside a printf format', () => {
   const scripts = [
     ['read', buildReadScript({ path: '/tmp/x', nonce: 'n1' })],
     ['read-ranged', buildReadScript({ path: '/tmp/x', offset: 4, length: 9, nonce: 'n1' })],
-    ['write-plain', buildWriteScript({ path: '/tmp/x', nonce: 'n1' })],
-    ['write-mode', buildWriteScript({ path: '/tmp/x', mode: 0o100644, nonce: 'n1' })],
-    ['write-atomic', buildWriteScript({ path: '/tmp/x', atomic: true, mode: 0o100755, tmpPath: '/tmp/x.tmp', nonce: 'n1' })],
-    ['write-exclusive', buildWriteScript({ path: '/tmp/x', exclusive: true, nonce: 'n1' })],
+    ['write-plain', buildWriteScript({ bytes: 1, path: '/tmp/x', nonce: 'n1' })],
+    ['write-mode', buildWriteScript({ bytes: 1, path: '/tmp/x', mode: 0o100644, nonce: 'n1' })],
+    ['write-atomic', buildWriteScript({ bytes: 1, path: '/tmp/x', atomic: true, mode: 0o100755, tmpPath: '/tmp/x.tmp', nonce: 'n1' })],
+    ['write-exclusive', buildWriteScript({ bytes: 1, path: '/tmp/x', exclusive: true, nonce: 'n1' })],
     ['probe', PROBE_SCRIPT],
   ];
   for (const [name, script] of scripts) {

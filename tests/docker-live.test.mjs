@@ -20,12 +20,17 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { PROBE_SCRIPT, parseProbeOutput } from '../src/baseline.mjs';
+import { ChannelPool } from '../src/launcher/channel.mjs';
 import { createDockerTransport } from '../src/launcher/kinds/docker.mjs';
 import { buildReapScript } from '../src/launcher/kinds/reapscript.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import { SCHEMA } from '../src/store.mjs';
 import { readDirsArgv } from './ccReadDirs.mjs';
+import { assertCutWritesLeaveTarget } from './cutRows.mjs';
+import { cutTransport } from './cutTransport.mjs';
 import { Launcher, tempStore, writeRecord } from './helpers.mjs';
 import { PTY_LIVE_ROWS, framesOf, openTerminal } from './ptyLiveRows.mjs';
 import {
@@ -1109,6 +1114,40 @@ live('a container stopped under an open channel still answers ENOREMOTE', async 
   const err = await l.waitFor(f => f.type === 'error' && f.id === 'afterstop');
   assert.equal(err.code, 'ENOREMOTE', `got ${JSON.stringify(err)}`);
   assert.match(err.message, /ATTACH-ONLY/);
+});
+
+// ── a payload cut mid-transfer ───────────────────────────────────────
+
+// PINS that the real `docker exec` passes an early end of input through to the
+// far side, and that the write then leaves the target alone.
+live('a write whose payload is cut leaves the target alone, one exec per op', async (t, d) => {
+  const box = await withContainer(t, d.cli);
+  const tr = createDockerTransport({ cli: d.cli });
+  const runner = (transport) => makeRunner(transport, { container: box }, 'alpha');
+  await assertCutWritesLeaveTarget(runner(tr), (n) => runner(cutTransport(tr, n)));
+});
+
+// PINS the same on the held-open channel, the client losing the payload.
+live('a write whose payload is cut leaves the target alone, on the channel', async (t, d) => {
+  const box = await withContainer(t, d.cli);
+  const tr = createDockerTransport({ cli: d.cli });
+  const relay = path.join(path.dirname(fileURLToPath(import.meta.url)), 'cutRelay.mjs');
+  const pools = [];
+  t.after(() => { for (const p of pools) p.close(); });
+  const cut = (n) => {
+    const transport = {
+      ...tr,
+      channelPlan(config, opts) {
+        const plan = tr.channelPlan(config, opts);
+        return { ...plan, file: process.execPath, args: [relay, String(n), plan.file, ...plan.args] };
+      },
+    };
+    const pool = new ChannelPool({ transport });
+    pools.push(pool);
+    return makeRunner(cutTransport(transport, n), { container: box }, 'alpha', { channels: pool });
+  };
+  await assertCutWritesLeaveTarget(makeRunner(tr, { container: box }, 'alpha'), cut);
+  for (const p of pools) assert.equal(p.stats().carried, 1, 'the write rode the channel');
 });
 
 // ── terminals ────────────────────────────────────────────────────────

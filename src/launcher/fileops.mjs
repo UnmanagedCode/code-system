@@ -75,10 +75,23 @@ function refuseLine(nonce, code, fmt, arg) {
   return `printf '${ERR_TAG}-${nonce} ${code}\\n${fmt}\\n' ${arg} >&2; exit 2`;
 }
 
+// The last thing a write script prints, carrying the call's nonce: the write's
+// only proof that the script reached its end. Exit status 0 is not proof,
+// because some ssh servers (Win32-OpenSSH) report it for a script killed by
+// SIGKILL.
+const DONE_TAG = 'CCDONE';
+
 let tmpSeq = 0;
 
 export function tempNameFor(targetPath) {
   return `${targetPath}.${process.pid}.${tmpSeq++}.tmp`;
+}
+
+// Where a plain write receives its payload: `/tmp` and not beside the target,
+// whose directory may be unwritable and whose name may already be too long to
+// extend.
+function stagingName() {
+  return `/tmp/cc-write-${randomBytes(16).toString('hex')}`;
 }
 
 export function buildReadScript({ path, offset = 0, length = null, maxBytes = MAX_FILE_BYTES, nonce = makeNonce() }) {
@@ -111,7 +124,14 @@ export function buildReadScript({ path, offset = 0, length = null, maxBytes = MA
   ].join('\n');
 }
 
-export function buildWriteScript({ path, mode = null, atomic = false, exclusive = false, tmpPath, nonce = makeNonce() }) {
+// `bytes` is the DECODED size of the payload, and every mode checks it: a
+// transfer cut mid-way is an ordinary end of input on the far side, and
+// `base64 -d` exits 0 when it falls on a 4-character boundary. A cut stream is
+// always a prefix, so the size is enough.
+export function buildWriteScript({ path, bytes, mode = null, atomic = false, exclusive = false, tmpPath, nonce = makeNonce() }) {
+  if (!Number.isSafeInteger(bytes) || bytes < 0) {
+    throw new TypeError(`buildWriteScript needs the payload's size in bytes; got ${bytes}`);
+  }
   const p = shellQuote(path);
   const refuse = (code, fmt, arg) => refuseLine(nonce, code, fmt, arg);
   const lines = ['LC_ALL=C; export LC_ALL', `p=${p}`, `d=$(dirname -- "$p")`];
@@ -119,11 +139,12 @@ export function buildWriteScript({ path, mode = null, atomic = false, exclusive 
   if (exclusive) {
     // A cheap pre-check for the common case. It is NOT the guarantee — see the
     // `set -C` below, which is.
-    lines.push(`if [ -e "$p" ]; then ${refuse('EEXIST', '%s: File exists', '"$p"')}; fi`);
+    // `-L` too: a dangling symlink exists, and `-e` follows it.
+    lines.push(`if [ -e "$p" ] || [ -L "$p" ]; then ${refuse('EEXIST', '%s: File exists', '"$p"')}; fi`);
   }
   if (atomic) {
     // An atomic write CREATES THE PARENT DIRECTORY (systems-protocol.md §6).
-    lines.push(`mkdir -p -- "$d" 2>/dev/null`);
+    lines.push(`[ -d "$d" ] || mkdir -p -- "$d" 2>/dev/null`);
   }
   lines.push(
     `if [ ! -d "$d" ]; then`,
@@ -137,18 +158,26 @@ export function buildWriteScript({ path, mode = null, atomic = false, exclusive 
     ? null
     : (mode & 0o7777).toString(8).padStart(4, '0');
 
+  const rmTmp = `rm -f -- "$t"`;
+  const orUndo = (undo) => `|| { rc=$?; ${undo}; exit $rc; }`;
+  // Undo BEFORE printing the refusal: with the connection gone, writing to
+  // stderr can kill the shell.
+  const verify = (v, undo, outcome) => `[ "$(stat -c %s -- "$${v}")" = ${bytes} ]`
+    + ` || { ${undo}; ${refuse('ETRANSPORT', `%s: the payload did not fully arrive; ${outcome}`, '"$p"')}; }`;
+  const needDir = `if [ ! -w "$d" ]; then ${refuse('EACCES', '%s: Permission denied', '"$d"')}; fi`;
+
   if (atomic) {
     // Temp-then-rename, so a reader never sees a torn write — and the rename is
     // what makes `mode` PRESERVING: chmod lands on the temp before it is
     // installed, so an edited script does not come back 0644 and silently stop
     // being executable.
-    const t = shellQuote(tmpPath);
     lines.push(
-      `if [ ! -w "$d" ]; then ${refuse('EACCES', '%s: Permission denied', '"$d"')}; fi`,
-      `t=${t}`,
-      `base64 -d > "$t" || { rc=$?; rm -f -- "$t"; exit $rc; }`,
-      ...(chmod ? [`chmod ${chmod} -- "$t" || { rc=$?; rm -f -- "$t"; exit $rc; }`] : []),
-      `mv -f -- "$t" "$p" || { rc=$?; rm -f -- "$t"; exit $rc; }`,
+      needDir,
+      `t=${shellQuote(tmpPath)}`,
+      `base64 -d > "$t" ${orUndo(rmTmp)}`,
+      verify('t', rmTmp, 'the file was not changed'),
+      ...(chmod ? [`chmod ${chmod} -- "$t" ${orUndo(rmTmp)}`] : []),
+      `mv -f -- "$t" "$p" ${orUndo(rmTmp)}`,
     );
   } else if (exclusive) {
     // THE ACTUAL GUARANTEE, and the reason the pre-check above is not enough.
@@ -162,13 +191,23 @@ export function buildWriteScript({ path, mode = null, atomic = false, exclusive 
     // `set -C` (noclobber) is the shell's O_EXCL and was measured honoured by
     // both dash and bash on this host. The two disagree on the message AND on
     // the exit code, which is exactly why the tag above carries the verdict.
+    const rmTarget = `rm -f -- "$p"`;
     lines.push(
-      `if [ ! -w "$d" ]; then ${refuse('EACCES', '%s: Permission denied', '"$d"')}; fi`,
+      needDir,
+      `made=`,
       `set -C`,
-      `base64 -d > "$p" || { rc=$?; set +C;`,
-      `  if [ -e "$p" ]; then ${refuse('EEXIST', '%s: File exists', '"$p"')}; fi`,
-      `  exit $rc; }`,
+      // `made` is set INSIDE the redirected group, so it is empty only when
+      // noclobber refused the redirect: that separates someone else's file
+      // (EEXIST, never delete) from our own partial one (delete).
+      `{ made=1; base64 -d; } > "$p"`,
+      `rc=$?`,
       `set +C`,
+      `if [ -z "$made" ]; then`,
+      `  if [ -e "$p" ] || [ -L "$p" ]; then ${refuse('EEXIST', '%s: File exists', '"$p"')}; fi`,
+      `  exit $rc`,
+      `fi`,
+      `if [ "$rc" -ne 0 ]; then ${rmTarget}; exit $rc; fi`,
+      verify('p', rmTarget, 'the file was not created'),
       ...(chmod ? [`chmod ${chmod} -- "$p" || exit $?`] : []),
     );
   } else {
@@ -176,15 +215,36 @@ export function buildWriteScript({ path, mode = null, atomic = false, exclusive 
       `if [ -e "$p" ]; then`,
       `  if [ ! -w "$p" ]; then ${refuse('EACCES', '%s: Permission denied', '"$p"')}; fi`,
       `else`,
-      `  if [ ! -w "$d" ]; then ${refuse('EACCES', '%s: Permission denied', '"$d"')}; fi`,
+      `  ${needDir}`,
       `fi`,
-      // A direct truncating redirect, matching fs.writeFile — which PRESERVES
-      // an existing file's mode. Routing this through temp-then-rename would
-      // silently reset the mode of every plain write.
-      `base64 -d > "$p" || { rc=$?; exit $rc; }`,
+      // Received aside, then copied OVER the target rather than renamed onto it,
+      // which keeps an existing file's mode, inode and symlink, as
+      // fs.writeFile does.
+      `t=${shellQuote(tmpPath)}`,
+      // The staging path is in a shared directory, so an entry present when the
+      // write starts is never written to: the existence test covers every kind.
+      // For one swapped in between the test and the open, `set -C` refuses a
+      // regular file or a link to one, but not a link to a device or a FIFO;
+      // the random name is what protects against that.
+      //
+      // Status 100 is reached only when nothing was opened (the redirect on a
+      // group, unlike one on `exec`, does not end the shell), which separates an
+      // entry that is not ours from our own partial file. It also assumes
+      // `base64` never exits 100 itself. The subshell confines `umask` so a new
+      // target gets its normal mode; `exec` saves a process on bash.
+      `( umask 077; set -C; [ ! -e "$t" ] && [ ! -L "$t" ] && { exec base64 -d >&3; } 3> "$t"; exit 100 )`
+        + ` || { rc=$?; if [ "$rc" -ne 100 ]; then ${rmTmp}; exit $rc; fi;`
+        + ` if [ -e "$t" ] || [ -L "$t" ]; then`
+        + ` ${refuse('EUNKNOWN', '%s: the staging path already exists; the file was not changed', '"$t"')}; fi;`
+        + ` exit $rc; }`,
+      verify('t', rmTmp, 'the file was not changed'),
+      `cat -- "$t" > "$p" ${orUndo(rmTmp)}`,
+      rmTmp,
       ...(chmod ? [`chmod ${chmod} -- "$p" || exit $?`] : []),
     );
   }
+  // Reached only past every step above, each of which exits on failure.
+  lines.push(`printf '${DONE_TAG}-${nonce}\\n'`);
   return lines.join('\n');
 }
 
@@ -206,7 +266,7 @@ function readTag(stderr, nonce) {
       // a `refuseLine` call with an unlisted code leak the CCERR marker into
       // the stderr cc shows a user. The `refuse(...)` call sites above own the
       // emitting set.
-      if (FS_ERROR_CODES.includes(c) || c === 'EFBIG') { code = c; continue; }
+      if (FS_ERROR_CODES.includes(c) || c === 'EFBIG' || c === 'ETRANSPORT') { code = c; continue; }
     }
     kept.push(line);
   }
@@ -271,11 +331,23 @@ export async function writeFileOp(runExec, { path, data, mode = null, atomic = f
     throw new ProtocolError('EFBIG', `write to '${path}' exceeds the ${MAX_FILE_BYTES}-byte protocol cap`);
   }
   const nonce = makeNonce();
-  const script = buildWriteScript({ path, mode, atomic, exclusive, tmpPath: tempNameFor(path), nonce });
+  const script = buildWriteScript({
+    path, mode, atomic, exclusive, nonce,
+    bytes: data.length,
+    tmpPath: atomic ? tempNameFor(path) : stagingName(),
+  });
   // The payload rides to the far side as base64 on the command's stdin — never
   // through argv, which has a length limit and would put file bytes into a
   // process listing.
   const stdinData = Buffer.from(data.toString('base64'), 'utf8');
-  const { code, stderr } = await runExec({ script, stdinData, signal });
+  const { code, stdout, stderr } = await runExec({ script, stdinData, signal });
   if (code !== 0) throw refuse(stderr, code, nonce, `write to '${path}' failed with exit ${code}`);
+  // Matched anywhere in stdout: a login shell may print a banner ahead of it.
+  if (!String(stdout).includes(`${DONE_TAG}-${nonce}`)) {
+    // A refusal of our own that arrived with exit 0 still says what happened.
+    if (readTag(stderr, nonce).code) throw refuse(stderr, code, nonce, `write to '${path}' did not report completion`);
+    throw new ProtocolError('ETRANSPORT',
+      `write to '${path}' did not report completion; the target may or may not have been written`,
+      { exitCode: code, stderr: String(stderr ?? '') });
+  }
 }

@@ -25,6 +25,8 @@ import { buildReapScript } from '../src/launcher/kinds/reapscript.mjs';
 import { PROBE_SCRIPT, parseProbeOutput } from '../src/baseline.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import { SCHEMA } from '../src/store.mjs';
+import { assertCutWritesLeaveTarget } from './cutRows.mjs';
+import { cutTransport } from './cutTransport.mjs';
 import { Launcher, tempStore, writeRecord } from './helpers.mjs';
 import { PTY_INPUT_WINDOW_BYTES } from '../src/launcher/protocol.mjs';
 import { PTY_LIVE_ROWS, creditedOf, framesOf, openTerminal, until } from './ptyLiveRows.mjs';
@@ -809,6 +811,16 @@ live('the reap script reports `blind` instead of success when it cannot read /pr
 // PINS the tooling baseline against this image, which is the reason the fixture
 // is debian-slim and not Alpine: `fileops` and every cc derivation are gated on
 // this verdict, so a target that failed it could not exercise the tests above.
+// PINS that the real ssh client, riding its master, passes an early end of
+// input through to the far side, and that the write then leaves the target alone.
+live('a write whose payload is cut leaves the target alone', async (t, g) => {
+  const target = await withSshTarget(t, g);
+  const tr = target.transport();
+  await tr.connect(target.config);
+  const runner = (transport) => makeRunner(transport, target.config, 'alpha');
+  await assertCutWritesLeaveTarget(runner(tr), (n) => runner(cutTransport(tr, n)));
+});
+
 live('the fixture image PASSES the tooling baseline, so the suite above is not vacuous', async (t, g) => {
   const target = await withSshTarget(t, g);
   const runner = makeRunner(target.transport(), target.config, 'alpha');
