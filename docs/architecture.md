@@ -93,6 +93,15 @@ It is in the `ExecRequest`, in `channelPlan`'s and `ptyPlan`'s request and in
 Wire form: `docs/protocol.md` →
 "`ssh` — what goes on the wire".
 
+Two more `SpawnPlan` fields say what the child's end proves:
+
+| Field | Meaning | Effect |
+|---|---|---|
+| `client` | the child is a transport's client, not the command (`docker`, `ssh`, `agent`) | killed by a signal the launcher did not send: a lost connection |
+| `marked` | the far side prints the completion marks with `ExecRequest.nonce` | the marks give the answer, not the child's exit status |
+
+See "How a spawned command's end is known" below.
+
 `mayBeWindows` (ssh only) has the baseline probe record `loginShell`, and has the
 session complete cc's listing of `/` unless that is `posix`
 (`src/launcher/rootlisting.mjs`).
@@ -127,7 +136,7 @@ frame. `docker`, `ssh` and `agent` implement it (for `agent` the saved cost is a
 bridge's node startup); `host` does not, and every call site treats its absence
 as "no channel offered". See "The held-open channel" below.
 
-`classifyFailure(config, {code, stdout, stderr, stderrTail, terminal})` is **optional** and reads the
+`classifyFailure(config, {code, stdout, stderr, stderrTail, terminal, started})` is **optional** and reads the
 *transport's* own error vocabulary — a docker daemon response — turning a
 non-zero exit into a named protocol failure instead of an `exit` frame. Only the
 kind can own it: for a stopped container the store record exists, so
@@ -893,7 +902,7 @@ surfaces.
 | `CODE_SYSTEM_FAKE_REAP_LOG` | `tests/fakeTransport.mjs` | file the fake transport appends each `reap` to, so the shutdown tests can prove the relay ran. Tests only |
 | `CODE_SYSTEM_CHANNEL` | `launcher/channel.mjs` → `channelEnabled`, read in `main.mjs` | `=0` removes the held-open channel pool **entirely** — the operator's escape hatch, and the arm `tests/conformance-docker.mjs` runs second. Any other value (including unset) is the shipped behaviour |
 | `CODE_SYSTEM_FAKE_PTY` | `tests/fakeTransport.mjs` | `=1` gives `--kind fake` a `ptyPlan`, so terminals are drivable with no docker. Tests only |
-| `CODE_SYSTEM_FAKE_PTY_GATE` / `CODE_SYSTEM_FAKE_PTY_RELAY` / `CODE_SYSTEM_FAKE_RELAY_GATE` | `tests/fakeTransport.mjs` | the fake terminal's seams: hold the trampoline until a file exists; turn on the resize relay; hold the relay's `stty` until a file exists. Tests only |
+| `CODE_SYSTEM_FAKE_PTY_MODE` / `CODE_SYSTEM_FAKE_PTY_GATE` / `CODE_SYSTEM_FAKE_PTY_RELAY` / `CODE_SYSTEM_FAKE_RELAY_GATE` | `tests/fakeTransport.mjs` | the fake terminal's seams: its `ptyMode`; hold the trampoline until a file exists; turn on the resize relay; hold the relay's `stty` until a file exists. Tests only |
 | `CODE_SYSTEM_FAKE_CHANNEL` | `tests/fakeTransport.mjs` | `=1` gives `--kind fake` a `channelPlan` over the local `/bin/sh`, so the channel's wiring is drivable with no docker. Tests only; without it every existing fake-kind test is byte-identical |
 | `CODE_SYSTEM_FAKE_STDIN_CUT` | `tests/fakeTransport.mjs` | `=<n>` ends every piped payload after `n` bytes (`tests/cutTransport.mjs`), so a transfer cut mid-way is drivable through the launcher. Tests only |
 | `CODE_SYSTEM_FAKE_CHANNEL_OPENS` | `tests/fakeTransport.mjs` | with `CODE_SYSTEM_FAKE_CHANNEL=1`: a directory each fake channel drops one file in as it starts, so `tests/channel-cap.test.mjs` counts opens live; also makes the bucket key per remote. Tests only |
@@ -1139,8 +1148,8 @@ each bucket holds at most the remote's cap: the record's `maxChannels`, else
   that exited by itself). For `ssh`, exit 255 is a failure to connect, whatever
   stderr says. With **no live master** (checked only now) it is the answer of
   every op then waiting on a bucket with no channel, in every bucket of that
-  login: the client's exit status and stderr, classified by the caller as a
-  per-op exec's are, so no op dials twice to learn the same thing. With a live
+  login: the client's exit status and stderr, marked `unsent` and classified by the caller
+  as a per-op exec that never started, so no op dials twice to learn the same thing. With a live
   master they are released to run over it, and so they are when the check does
   not answer. A bucket with a live channel keeps its waiters for it either way.
 - **A refused login is held** for `CHANNEL_AUTH_HOLD_MS` in place of the
@@ -1265,7 +1274,7 @@ channel, which reads the end of its input when the drive answers, and ends. An o
 one line it is sent is always read.
 
 **A channel whose op ended by signal is retired too**: an exit status of
-`SIGNAL_EXIT_BASE` or more (`src/launcher/run.mjs`), for every op. The reap
+`SIGNAL_EXIT_BASE` or more (`src/launcher/completion.mjs`), for every op. The reap
 kills from one snapshot of `/proc`, so it can kill the op's shell while a child
 it has not reached, or one forked afterwards, goes on to write into the next op's
 output. The rule reads how the op ended, not whether a reap was sent, so a kill
@@ -1642,6 +1651,32 @@ let a late reap kill the op now running on that channel. Pinned by
 `tests/docker-live.test.mjs` → *"an op on a shared channel is reaped by its own
 token, and no other op is touched"*.
 
+**How a spawned command's end is known** (`src/launcher/completion.mjs`). A client's
+exit status can be the command's or the client's own. `verdict` decides, for an `exec`
+frame (`session.mjs`) and for a file operation (`run.mjs`) alike:
+
+| What arrived | Answer | Reaped |
+|---|---|---|
+| unmarked, the child ended by itself | `classifyFailure`, else its code | no |
+| unmarked `client`, killed by a signal the launcher did not send | lost | once |
+| marked, an end mark on **both** streams | `classifyFailure` with `started: true`, else the mark's code | no |
+| marked, started, not both ends | lost | once |
+| marked, no start mark, a wording `classifyFailure` knows (`started: false`) | its code | no |
+| marked, no start mark, but stdout arrived; the client ended 0, 255 or by a signal | lost | once |
+| marked, no start mark, no stdout; the client ended 0, 255 or by a signal | `ETRANSPORT` with the client's last line, reason `NOT_STARTED` | no |
+| marked, no start mark, any other end | `EUNKNOWN` with that line, reason `NOT_STARTED` | no |
+
+- **Lost** is `ETRANSPORT` with no `exitCode`: the command may have run in part and may
+  still run.
+- A command that never started is not reaped: that is one more login on a host that just
+  refused one.
+- An exec the launcher timed out or terminated never gets here, nor does one that was
+  detached or closed.
+- `Completion` takes the marks out of the output. It holds back only bytes that may still
+  become a mark, keeps stderr from before the start mark apart (never forwarded), and lets
+  everything after an end mark through: a background child may still write.
+- Pinned by `tests/completion.test.mjs` and `tests/exec-termination.test.mjs`.
+
 **An op whose channel dies under it is reaped too.** The watchdog, a dropped
 connection and a killed client end the channel without ending the command on the
 target. `ChannelPool` calls the op's `onLost` once, and `Session` reaps by that
@@ -1933,7 +1968,8 @@ global.
   string, and `stubWindowsSsh` is an `ssh` that applies it and runs the result in
   a local bash. With `cmd: true` it is a host whose shell is `cmd.exe`: `cmdReads`
   stops at the first newline and accepts only the guard, the starter and the terminal's
-  starter, spelled out there and not imported, and `gitBash: false` leaves none to find. Under `-tt` it has a
+  starter, spelled out there and not imported, and `gitBash: false` leaves none to find. A shell killed by a signal makes the client
+  exit 0, as the real server does, and 255 with `windows: false`. Under `-tt` it has a
   console: `conhostLine` is the measured rule for what a console host does to the line,
   the far tty is `/dev/cons0` unless `tty` names another, and the client exits 0 for
   any command that ran, once nothing of its session is left; a login that fails gives 255. `relays: false` runs nothing but terminals.
@@ -1946,6 +1982,9 @@ global.
   remote with the same ones, and closes it. Short, because `controlPathFor`
   refuses a long path. It writes only in a folder of its own that it
   removes.
+- **To cut a live connection from the test's side, kill its `ProxyCommand`**
+  (`tests/cutProxy.mjs`, with `ControlPath=none`): the server is not touched, so it
+  also works against a host whose sshd a test may not kill.
 - **The answers-file stub mode** (`answers: {...}` on either stub) models an
   **out-of-band change** deterministically: the reachability branch reads its
   stdout/stderr/exit from files a test rewrites BETWEEN two calls to the same

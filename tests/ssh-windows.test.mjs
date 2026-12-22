@@ -12,7 +12,7 @@ import { promises as fs, readFileSync, readdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PROBE_SCRIPT } from '../src/baseline.mjs';
-import { shellQuote } from '../src/launcher/fileops.mjs';
+import { makeNonce, shellQuote } from '../src/launcher/fileops.mjs';
 import { ptyTrampolineArgv } from '../src/launcher/kinds/ptyscript.mjs';
 import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
 import { FS_ERROR_CODES, PTY_INPUT_WINDOW_BYTES, PTY_WINDOW_BYTES } from '../src/launcher/protocol.mjs';
@@ -21,7 +21,7 @@ import { FIND_FUNCTION } from '../src/launcher/rootlisting.mjs';
 import { readDirsArgv } from './ccReadDirs.mjs';
 import { settle } from './dockerFixture.mjs';
 import { creditedOf, framesOf, until } from './ptyLiveRows.mjs';
-import { Launcher, record, safeKill, tempStore, writeRecord } from './helpers.mjs';
+import { Launcher, record, safeKill, tempStore, unmarked, writeRecord } from './helpers.mjs';
 import { HOSTILE, batches, randomWords, tracingWords } from './hostileWords.mjs';
 import {
   CMD_GUARD_LINE, CMD_STARTER_LINE, WINDOWS_KEEPS, cmdPieces, cmdReads, cmdTerminalLine, conhostArgs, conhostLine,
@@ -30,10 +30,12 @@ import {
 
 const CONFIG = { host: 'box', user: 'me' };
 const TOKEN = 'a'.repeat(24);
+// As long as a real one: some lengths below are of a whole command string.
+const NONCE = 'b'.repeat(makeNonce().length);
 const PRINTF = ['/usr/bin/printf', '%s\\0'];
 
 const planOf = (over = {}, cli = ['ssh']) => createSshTransport({ cli }).spawnPlan(CONFIG, {
-  argv: ['true'], shell: null, cwd: '/', env: null, stdinMode: 'ignore', remoteId: 'r1', token: TOKEN, ...over,
+  argv: ['true'], shell: null, cwd: '/', env: null, stdinMode: 'ignore', remoteId: 'r1', token: TOKEN, nonce: NONCE, ...over,
 });
 
 // How each kind of host runs a command string. The first three are sent what a host
@@ -49,7 +51,7 @@ const planFor = (host, over = {}) => planOf({ ...(host === 'cmd' ? { loginShell:
 function runOn(host, plan, input = plan.stdinHead ?? '', env = { ...process.env, HOME: '/nonexistent' }) {
   const [shell, ...args] = HOSTS[host](plan.args.at(-1));
   assert.ok(shell !== null && !args.includes(null), 'the host refused the command');
-  return spawnSync(shell, args, { input, maxBuffer: 1 << 28, env });
+  return unmarked(spawnSync(shell, args, { input, maxBuffer: 1 << 28, env }), NONCE);
 }
 
 // A short command travels on the command line, except where cmd.exe would read it.
@@ -58,6 +60,19 @@ const assertDelivery = (host, plan) => assert.equal(plan.stdinHead !== undefined
 const nulls = (buf) => buf.toString('utf8').split('\0').slice(0, -1);
 
 // ── the stand-in ─────────────────────────────────────────────────────
+
+// Invariant: a login shell that is itself killed gives what each kind of server gives.
+test('the stand-in answers 0 for a killed login shell on Windows, and 255 on Linux', async (t) => {
+  for (const [over, command, input, code] of [
+    [{}, 'kill -9 $$', '', 0],
+    [{ cmd: true }, CMD_STARTER_LINE, 'kill -9 $$\n', 0],
+    [{ windows: false }, 'kill -9 $$', '', 255],
+  ]) {
+    const stub = await stubWindowsSsh(t, over);
+    const res = spawnSync(stub.cli[0], ['me@box', command], { input });
+    assert.deepEqual([res.status, res.signal], [code, null], JSON.stringify(over));
+  }
+});
 
 test('the stand-in reproduces each measured row', () => {
   const rows = [
@@ -261,7 +276,7 @@ test('the guard is silent and leaves no trace in bash and dash', () => {
   const plain = { loginShell: 'posix' };
   const see = ['/bin/sh', '-c', 'cat "/proc/$PPID/comm"; env | cut -d= -f1 | sort', 'sh'];
   for (const shell of ['/bin/bash', '/bin/dash', '/bin/sh']) {
-    const run = (over) => spawnSync(shell, ['-c', planOf(over).args.at(-1)], { encoding: 'utf8' });
+    const run = (over) => unmarked(spawnSync(shell, ['-c', planOf(over).args.at(-1)], { encoding: 'utf8' }), NONCE);
     const guarded = run({ argv: see });
     const bare = run({ argv: see, ...plain });
     assert.equal(guarded.stderr, '', shell);
@@ -437,7 +452,7 @@ test('a long command that arrives cut runs nothing and exits 125', async (t) => 
   for (const n of [0, 1, 200, head.length - 30, head.length - 25, head.length - 1]) {
     const r = runOn('windows', plan, head.subarray(0, n));
     assert.equal(r.status, 125, `${n} of ${head.length}: ${r.stderr}`);
-    assert.match(r.stderr.toString(), /did not arrive whole/);
+    assert.match(r.before, /did not arrive whole/);
     await assert.rejects(fs.stat(made), { code: 'ENOENT' }, `${n} of ${head.length} ran the command`);
   }
   assert.equal(runOn('windows', plan).status, 0);
@@ -1133,6 +1148,55 @@ test('a command that prints a marker itself keeps its own result', () => {
       { code: 125, stdout: '', stderr: `x\n${marker}` },
     ]) assert.equal(tr.classifyFailure(CONFIG, res), null, JSON.stringify(res));
   }
+});
+
+// ── how a command ended, on a server that says 0 for a killed one ────
+
+for (const [remoteId, cmd] of [['cmd', true], ['yes', false]]) {
+  // PINS: the command's own end, though this server answers 0 for a killed shell.
+  test(`a killed command is 137 and never a success (remote ${remoteId})`, async (t) => {
+    const { l } = await rig(t, { cmd });
+    for (const [id, text, code] of [['k', 'echo x; kill -9 $$', 137], ['own', 'echo x; exit 255', 255]]) {
+      l.send({ type: 'exec', id, remoteId, cwd: '/', argv: ['/bin/sh', '-c', text], stdin: 'ignore' });
+      const end = await ended(l, id);
+      assert.deepEqual([end.type, end.code], ['exit', code]);
+      assert.deepEqual([outOf(l, id).toString(), outOf(l, id, 'stderr').toString()], ['x\n', '']);
+    }
+  });
+
+  // PINS: a file operation killed on such a server is refused and says neither "absent"
+  // nor "done", over a held channel and without one.
+  for (const channel of ['1', '0']) {
+    test(`a killed read and write are refused (remote ${remoteId}, channel ${channel === '1' ? 'on' : 'off'})`, async (t) => {
+      const bin = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-winkill-'));
+      t.after(() => fs.rm(bin, { recursive: true, force: true }));
+      for (const tool of ['tar', 'tail', 'base64']) {
+        await fs.writeFile(path.join(bin, tool), '#!/bin/sh\nkill -9 $PPID\n', { mode: 0o755 });
+      }
+      const { l, store } = await rig(t, { cmd, env: { CODE_SYSTEM_CHANNEL: channel, PATH: `${bin}:${process.env.PATH}` } });
+      const file = path.join(store.dir, 'f');
+      await fs.writeFile(file, 'original');
+      l.send({ type: 'readFile', id: 'r', remoteId, path: file });
+      l.send({ type: 'writeFile', id: 'w', remoteId, path: file, atomic: true });
+      l.send({ type: 'data', id: 'w', seq: 0, dataB64: Buffer.from('new').toString('base64') });
+      l.send({ type: 'end', id: 'w' });
+      for (const id of ['r', 'w']) {
+        const end = await l.waitFor(f => f.id === id && ['error', 'end', 'writeFileResult'].includes(f.type), { timeoutMs: 20_000 });
+        assert.equal(end.type, 'error', id);
+        assert.ok(['ETRANSPORT', 'EUNKNOWN'].includes(end.code), JSON.stringify(end));
+      }
+      assert.equal(await fs.readFile(file, 'utf8'), 'original');
+    });
+  }
+}
+
+// PINS: on a host that answers with cmd.exe no shell is started besides the Git Bash that
+// is there already; a word that bash would lose a CR of keeps the way round.
+test('a cmd.exe host runs a command from the Git Bash itself, with no second shell', () => {
+  const see = (argv) => runOn('cmd', planFor('cmd', { argv }));
+  const ppid = ['/bin/sh', '-c', 'cat "/proc/$PPID/comm"', 'sh'];
+  assert.equal(see(ppid).stdout.toString(), 'bash\n');
+  assert.equal(see([...ppid, 'a\rb']).own, 0);
 });
 
 test('a stored cmd still works when the host is back on Git Bash', async (t) => {

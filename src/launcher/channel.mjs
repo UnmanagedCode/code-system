@@ -23,7 +23,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { makeNonce, shellQuote } from './fileops.mjs';
 import { TOKEN_VAR } from './kinds/reapscript.mjs';
 import { ProtocolError } from './protocol.mjs';
-import { SIGNAL_EXIT_BASE } from './run.mjs';
+import { SIGNAL_EXIT_BASE } from './completion.mjs';
 
 // THE OPERATOR'S ESCAPE HATCH AND THE CONFORMANCE SUITE'S OFF ARM. `=0` removes
 // the pool entirely rather than discouraging it, so the off arm really is
@@ -459,7 +459,8 @@ export class ChannelPool {
    * frame, so a change applies from the next op with no relaunch. Sanitised by
    * `channelCapOf`; the constructor's `maxPerTarget` is the fallback.
    *
-   * @returns {Promise<{code:number, stdout:Buffer, stderr:string}|null>|null}
+   * @returns {Promise<{code:number, stdout:Buffer, stderr:string, unsent?:true}|null>|null}
+   *   `unsent`: the op never left, and `code` and `stderr` are the failed client's.
    */
   tryRun({
     config, remoteId = null, script = null, argv = null, steps = null, stdinData = null, token,
@@ -777,17 +778,14 @@ export class ChannelPool {
     this.#sweep(bucket);
   }
 
-  // THE OPEN'S FAILURE IS EVERY WAITER'S ANSWER, shaped as the result of an exec
-  // that could not dial, so its caller classifies it as it does that one and
-  // nobody logs in again to learn the same thing.
+  // THE OPEN'S FAILURE IS EVERY WAITER'S ANSWER, marked `unsent`, so its caller
+  // classifies it as it does an exec that could not dial and nobody logs in again to
+  // learn the same thing.
   #answer(bucket, { code, stderr }) {
     for (const w of bucket.waiters.splice(0)) {
       this.#unhook(w);
       this.#n.released += 1;
-      w.opts.onStderr?.(stderr);
-      w.resolve({
-        code, stdout: Buffer.alloc(0), stderr: w.opts.collect ? stderr.toString('utf8') : '',
-      });
+      w.resolve({ code, stdout: Buffer.alloc(0), stderr: stderr.toString('utf8'), unsent: true });
     }
     this.#sweep(bucket);
   }

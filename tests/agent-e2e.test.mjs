@@ -174,6 +174,25 @@ test('a card over a connected agent reads connected, and its baseline probes ok'
 // bridge's death doing the work.
 test('SIGKILL on a bridge alone leaves the far process running', { skip }, async (t) => {
   const w = await agentWorld(t);
+  // No launcher: it reaps after a bridge that somebody else killed.
+  const bridge = execFile(process.execPath, [BRIDGE, '--socket', w.broker.sock, '--remote', w.remoteId, '--key',
+    keyIdOf(w.secret), '--cwd', '/', '--', '/bin/sh', '-c', 'echo $$; exec sleep 30'], { env: agentEnv(w.store) }, () => {});
+  t.after(() => bridge.kill('SIGKILL'));
+  let out = '';
+  bridge.stdout.on('data', b => { out += b; });
+  const pid = Number(await waitFor(() => /^(\d+)\n/.exec(out)?.[1], { what: 'the far pid' }));
+  killLater(t, pid);
+  const closed = new Promise(r => bridge.once('close', r));
+  bridge.kill('SIGKILL');
+  await closed;
+  await new Promise(r => setTimeout(r, 300));
+  assert.equal(alive(pid), true, 'the far process outlived its bridge');
+});
+
+// PINS: a bridge killed under a running command is a lost connection and not an exit
+// code, and what it left behind is reaped.
+test('a bridge killed under an exec is ETRANSPORT, and the far process is reaped', { skip }, async (t) => {
+  const w = await agentWorld(t);
   const l = await launcher(t, w.store);
   exec(l, 'k', w.remoteId, { argv: ['/bin/sh', '-c', 'echo $$; exec sleep 30'] });
   const pid = await farPid(l, 'k');
@@ -181,9 +200,33 @@ test('SIGKILL on a bridge alone leaves the far process running', { skip }, async
   const [bridge] = bridgesOf(l.pid);
   assert.ok(bridge, 'the launcher spawned a bridge');
   process.kill(bridge, 'SIGKILL');
-  await settled(l, 'k');
-  await new Promise(r => setTimeout(r, 300));
-  assert.equal(alive(pid), true, 'the far process outlived its bridge');
+  const end = await settled(l, 'k');
+  assert.deepEqual([end.type, end.code], ['error', 'ETRANSPORT']);
+  await waitFor(() => !alive(pid), { what: 'the far process to be reaped' });
+});
+
+// PINS the same for a file operation: a write whose bridge is killed is not the far
+// tools' failure.
+test('a bridge killed mid-write is ETRANSPORT', { skip }, async (t) => {
+  const w = await agentWorld(t);
+  const l = await launcher(t, w.store);
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-e2e-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  // Nobody reads the FIFO, so the write stops in the middle.
+  const fifo = path.join(dir, 'fifo');
+  await new Promise((resolve, reject) => { execFile('mkfifo', [fifo], e => (e ? reject(e) : resolve())); });
+  l.send({ type: 'writeFile', id: 'w', remoteId: w.remoteId, path: fifo });
+  l.send({ type: 'data', id: 'w', seq: 0, dataB64: Buffer.from('payload').toString('base64') });
+  l.send({ type: 'end', id: 'w' });
+  const bridge = await waitFor(() => bridgesOf(l.pid)[0], { what: 'the bridge' });
+  const far = () => readdirSync('/proc').filter(p => /^\d+$/.test(p) && Number(p) !== bridge).some((p) => {
+    try { return readFileSync(`/proc/${p}/cmdline`, 'latin1').startsWith('/bin/sh\0-c\0') && readFileSync(`/proc/${p}/cmdline`, 'latin1').includes(fifo); } catch { return false; }
+  });
+  await waitFor(far, { what: 'the far script' });
+  process.kill(bridge, 'SIGKILL');
+  const end = await l.waitFor(f => f.id === 'w' && ['error', 'writeFileResult'].includes(f.type), { timeoutMs: 15_000 });
+  assert.deepEqual([end.type, end.code], ['error', 'ETRANSPORT']);
+  await waitFor(() => !far(), { what: 'the far script to be reaped' });
 });
 
 test('close reaps the far process', { skip }, async (t) => {

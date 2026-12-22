@@ -185,7 +185,7 @@ export function sshMain(argv, { log, ranLog, windows, cmd, gitBash, ownConnectio
     process.exitCode = 1;
     return;
   }
-  follow(spawn(shell, ['-c', command], { stdio: 'inherit' }));
+  follow(spawn(shell, ['-c', command], { stdio: 'inherit' }), windows ? 0 : 255);
 }
 
 function consoleMain(command, { ranLog, cmd, gitBash, sessions, home, farBin }) {
@@ -232,14 +232,16 @@ function cmdMain(command, { ranLog, gitBash, home }) {
   if (starter) {
     follow(spawn('/bin/bash', [], {
       stdio: 'inherit', env: { ...process.env, HOME: home, SHELL: 'C:\\WINDOWS\\system32\\cmd.exe' },
-    }));
+    }), 0);
     return;
   }
   for (const piece of ran) appendFileSync(ranLog, `${JSON.stringify(piece)}\n`);
   stop(`'${ran[0] ?? ''}' is not recognized as an internal or external command,`, 1);
 }
 
-function follow(child) {
+// `killed` is the client's exit for a login shell that a signal killed: 0 from a Windows
+// server, 255 from a Linux one.
+function follow(child, killed) {
   child.on('error', (e) => { process.stderr.write(`${e.message}\n`); process.exitCode = 255; });
-  child.on('close', (code) => { process.exitCode = code ?? 255; });
+  child.on('close', (code) => { process.exitCode = code ?? killed; });
 }

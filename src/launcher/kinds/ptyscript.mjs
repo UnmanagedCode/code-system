@@ -35,6 +35,11 @@
 //     and the program EXEC'D AS GIVEN (`exec "$@"`): no `env(1)`, so an
 //     `argv[0]` containing `=` is a program, never an assignment.
 //
+// THE EXIT CODE IS THE LAST THING PRINTED in `child` mode, as a window title,
+// `ESC ] 0 ; <nonce> EXIT <code> BEL`: the client's own exit status can be its own (ssh's
+// 255) or 0 for whatever ran (a Windows host). A client that ends without it was cut off.
+// The `exec` mode has nothing left to print it, and its client is the program's parent.
+//
 // Every refusal is ONE LINE, `<nonce> <CODE>`, so the nonce — the launcher's
 // per-terminal secret — is what makes a marker ours and not something a login
 // profile printed.
@@ -48,8 +53,6 @@
 //  - THE PROGRAM WAITS FOR ONE BYTE after `STARTED`, so one that clears the screen
 //    cannot take the marker with it. The terminal stays raw until then.
 //  - NO SIZE IS SET: ssh has set it.
-//  - THE EXIT CODE IS THE LAST TITLE, `<nonce> EXIT <code>`, in `child` mode. The
-//    `exec` mode has nothing left to print it.
 
 import { shellQuote } from '../fileops.mjs';
 import { cdOperand } from './config.mjs';
@@ -80,12 +83,13 @@ const BEL = '\x07';
 // pre-check (a subshell, which runs nothing under the overlay), and right before the exec —
 // in the program's own subshell in `child` mode, where the trampoline stays
 // as its parent: `trap :` (a no-op handler, not `''`, which a child would
-// inherit as an IGNORED signal) keeps ^C from ending it, and its own exit hands
-// back the program's status — 128+n for a signal, which is all a shell can
-// report.
+// inherit as an IGNORED signal) keeps ^C and the program's own `kill 0` from ending
+// it, and it reports the program's status — 128+n for a signal, which is all a shell
+// can report.
 function trampoline(viaConsole) {
   // One marker: `text` is a printf format whose first `%s` is the nonce.
-  const mark = (text, args = '') => `printf '${viaConsole ? `\\033]0;${text}\\007` : `${text}\\n`}' "$_ccp_n"${args}`;
+  const title = (text, args = '') => `printf '\\033]0;${text}\\007' "$_ccp_n"${args}`;
+  const mark = (text, args = '') => (viaConsole ? title(text, args) : `printf '${text}\\n' "$_ccp_n"${args}`);
   const forConsole = (...lines) => (viaConsole ? lines : []);
   const forOthers = (...lines) => (viaConsole ? [] : lines);
   return [
@@ -142,10 +146,11 @@ function trampoline(viaConsole) {
     // The launcher's go, then a clean screen.
     ...forConsole('head -c 1 >/dev/null', 'stty "$_ccp_g"', "printf '\\033[H\\033[2J\\033[3J'"),
     'if [ "$_ccp_m" = child ]; then',
-    '  trap : INT QUIT',
+    '  trap : INT QUIT TERM',
     '  ( eval "$_ccp_b"; exec "$@" )',
-    ...forConsole('  _ccp_e=$?', `  ${mark('%s EXIT %s', ' "$_ccp_e"')}`, '  exit "$_ccp_e"'),
-    ...forOthers('  exit $?'),
+    '  _ccp_e=$?',
+    `  ${title('%s EXIT %s', ' "$_ccp_e"')}`,
+    '  exit "$_ccp_e"',
     'fi',
     'eval "$_ccp_b"',
     'exec "$@"',
@@ -225,9 +230,9 @@ export function findMarker(text, nonce) {
 }
 
 /**
- * TAKES THE EXIT TITLE OUT OF ONE CONSOLE TERMINAL'S OUTPUT, wherever its bytes are
+ * TAKES THE EXIT TITLE OUT OF A `child` TERMINAL'S OUTPUT, wherever its bytes are
  * split. What could still become the title is held back until more arrives, and what
- * follows it is dropped: the console host's own farewell, never the program's.
+ * follows it is dropped: the client's or the console host's own farewell.
  */
 export class ExitTitle {
   #open;

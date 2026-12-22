@@ -27,6 +27,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { probeBaseline } from '../src/baseline.mjs';
 import { shortRead, shortWrite } from '../src/launcher/fileforms.mjs';
 import { readFileOp, shellQuote, writeFileOp } from '../src/launcher/fileops.mjs';
@@ -369,6 +370,93 @@ test('commands reach a Windows host byte for byte', { skip: SKIP || (EXPECT === 
     const end = await l.waitFor(f => f.id === id && f.type === 'exit', { timeoutMs: 30_000 });
     assert.equal(end.timedOut, true);
     assert.ok(await settle(async () => (await listed()) === '0', 10_000), l.stderr);
+  });
+});
+
+// ── how a command ended ──────────────────────────────────────────────
+
+// That server answers 0 for a shell that was killed, so only what the far side says counts.
+test('a kill, an own 255 and a cut connection are told apart on a Windows host', { skip: SKIP || (EXPECT === 'none' && NOT('cmd')), timeout: 120_000 }, async (t) => {
+  const rig = await probed(t);
+  const { loginShell } = rig.baseline;
+  await writeRecord(rig.store.dir, record('known', { kind: 'ssh', config: CONFIG, baseline: rig.baseline }));
+  const seen = looker(rig);
+  const home = (await seen('cd && pwd')).trim();
+  const scratch = `${home}/cc-ssh-baseline/end-${randomBytes(6).toString('hex')}`;
+  t.after(() => removed(seen, scratch));
+  await seen(`mkdir -p -- ${shellQuote(scratch)} && printf original > ${shellQuote(`${scratch}/f`)}`);
+  const exec = async (l, id, script) => {
+    l.send({ type: 'exec', id, remoteId: 'known', cwd: '/', argv: ['/bin/sh', '-c', script], stdin: 'ignore' });
+    const end = await l.waitFor(f => f.id === id && ['exit', 'error'].includes(f.type), { timeoutMs: 30_000 });
+    const of = (type) => Buffer.concat(l.frames.filter(f => f.id === id && f.type === type).map(f => Buffer.from(f.dataB64, 'base64'))).toString();
+    return { end, out: of('stdout'), err: of('stderr') };
+  };
+
+  await t.test('a command\'s own end is its exit code', async () => {
+    const l = launch(t, rig, '0');
+    await l.hello();
+    for (const [script, code] of [['echo x; kill -9 $$', 137], ['echo x; exit 255', 255], ['echo x; kill 0; sleep 5', 143]]) {
+      const r = await exec(l, `e${code}`, script);
+      assert.deepEqual([r.end.type, r.end.code, r.out, r.err], ['exit', code, 'x\n', ''], script);
+    }
+  });
+
+  await t.test('a payload behind the script arrives exact', async () => {
+    const data = randomBytes(300_000);
+    const res = await makeRunner(rig.tr, CONFIG, 'known', { loginShell })({ script: 'sha256sum | cut -c1-64', stdinData: data });
+    assert.equal(res.stdout.toString(), `${sha(data)}\n`);
+  });
+
+  for (const channel of [true, false]) {
+    await t.test(`a read and a write killed on the way are refused, channel ${channel ? 'on' : 'off'}`, async () => {
+      const pool = channel ? new ChannelPool({ transport: rig.tr }) : null;
+      try {
+        const run = makeRunner(rig.tr, CONFIG, 'known', { channels: pool, loginShell });
+        // The far shell dies where it would encode what it read, or check what it received.
+        // A shell killed there cannot remove its staging file, so the test does.
+        const dying = (tool) => (req) => {
+          for (const [staged] of req.script.matchAll(/\/tmp\/cc-write-[0-9a-f]+/g)) t.after(() => seen(`rm -f -- ${staged}`));
+          return run({ ...req, script: `${tool}() { kill -9 $$; }\n${req.script}` });
+        };
+        const file = `${scratch}/f`;
+        for (const op of [() => readFileOp(dying('base64'), { path: file }),
+          ...[{}, { atomic: true }].map(mode => () => writeFileOp(dying('stat'), { path: file, data: Buffer.from('new'), ...mode }))]) {
+          await assert.rejects(op(), (e) => { assert.ok(['ETRANSPORT', 'EUNKNOWN'].includes(e.code), `${e.code}: ${e.message}`); return true; });
+        }
+        assert.equal((await readFileOp(run, { path: file })).data.toString(), 'original');
+      } finally { pool?.close(); }
+    });
+  }
+
+  await t.test('a connection cut under a command is ETRANSPORT, and the command goes', async () => {
+    const dir = await tempDir(t);
+    const throughProxy = (name) => [...rig.cli, '-o', 'ControlPath=none', '-o',
+      `ProxyCommand=${process.execPath} ${fileURLToPath(new URL('./cutProxy.mjs', import.meta.url))} %h %p ${path.join(dir, name)}`];
+    const cut = (name) => assert.ok(safeKill(Number(readFileSync(path.join(dir, name), 'utf8')), 'SIGKILL', { expect: 'cutProxy' }));
+    const [secs, control] = [`7${Date.now() % 1e8}`, `8${Date.now() % 1e8}`];
+    // The far pids of a sleep of that length, and with `then` also something done to each.
+    const sleeps = async (n, then = ':') => (await seen(`for d in /proc/[0-9]*; do c=$(tr "\\0" " " < "$d/cmdline" 2>/dev/null);`
+      + ` case "\${c% }" in *"sleep ${n}") case "$c" in *sh*) ;; *) echo "\${d#/proc/}"; ${then} ;; esac ;; esac; done`)).split('\n').filter(Boolean);
+    const running = async (n = secs) => String((await sleeps(n)).length);
+
+    // The control: the same cut of an operation whose loss nobody acts on.
+    t.after(() => sleeps(control, 'kill -9 "${d#/proc/}"'));
+    const unreaped = makeRunner(createSshTransport({ cli: throughProxy('control') }), CONFIG, 'known', { loginShell })({ script: `sleep ${control}; :` })
+      .then(() => null, e => e);
+    assert.ok(await settle(async () => (await running(control)) === '1', 15_000), 'the control runs');
+    cut('control');
+    assert.equal((await unreaped)?.code, 'ETRANSPORT');
+
+    const l = launch(t, { ...rig, cli: throughProxy('proxy') }, '0');
+    await l.hello();
+    const ending = exec(l, 'cut', `echo up; sleep ${secs}; :`);
+    await l.waitFor(f => f.id === 'cut' && f.type === 'stdout', { timeoutMs: 30_000 });
+    assert.ok(await settle(async () => (await running()) === '1', 15_000), 'it runs');
+    cut('proxy');
+    const { end, out } = await ending;
+    assert.deepEqual([end.type, end.code, out], ['error', 'ETRANSPORT', 'up\n'], JSON.stringify(end));
+    assert.ok(await settle(async () => (await running()) === '0', 15_000), l.stderr);
+    assert.equal(await running(control), '1', 'the control: a cut alone does not end it');
   });
 });
 

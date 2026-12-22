@@ -69,6 +69,11 @@ test('spawnPlan: the whole argv, the container as an operand, and cwd in argv no
   assert.equal(p.env, undefined, 'the host-side docker client gets no env of its own');
 });
 
+// PINS: the child is a client, so one that somebody else killed is a lost connection.
+test('spawnPlan: the child is a transport\'s client', () => {
+  assert.equal(plan().client, true);
+});
+
 // PINS acceptance 5: `cwd: '/'` is passed straight through. Every cc derivation
 // carries it as a placeholder with its real target in argv, so a fence here
 // would refuse all seven while `exec` and the file primitives kept working.

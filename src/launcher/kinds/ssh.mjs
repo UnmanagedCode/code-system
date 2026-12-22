@@ -133,7 +133,12 @@ const CMD_STARTER = `${CMD_ONLY}(for %I in ("%LOCALAPPDATA%\\Programs\\Git\\bin\
 // - `~/.bashrc`, because bash reads it for a command it is given as an argument
 //   under sshd, so a PATH set there works whichever shell answers.
 // - `SHELL` names cmd.exe there, and a program that starts it would get that.
-const starterHead = (remote) => `{ [ -r ~/.bashrc ] && . ~/.bashrc </dev/null\nexport SHELL="$BASH"\nexec${remote}\n}\n`;
+const starterHead = (run) => `{ [ -r ~/.bashrc ] && . ~/.bashrc </dev/null\nexport SHELL="$BASH"\n${run}\n}\n`;
+
+// `RUN_SCRIPT` IN THAT GIT BASH ITSELF: another shell in between would cost a process,
+// which is slow there. What `~/.bashrc` left in this shell is undone where it would
+// change how the script runs or ends; none of it reaches the command either way.
+const runInPlace = (words) => `trap - EXIT ERR DEBUG; set +euxv -- ${words.map(wireQuote).join(' ')}\n${RUN_SCRIPT}`;
 
 // THE WHOLE COMMAND STRING OF A TERMINAL ON A WINDOWS HOST. It finds a Git Bash as
 // `CMD_STARTER` does, which says it is there with a title (`findMarker`'s `command`)
@@ -206,7 +211,7 @@ function onStdin(text) {
  * | `loginShell` | sent |
  * |---|---|
  * | `posix` | `remote` as it is |
- * | `cmd` | the starter, `remote` on stdin |
+ * | `cmd` | the starter, `remote` on stdin (an exec's: `execDelivery`) |
  * | any other, or none | the guard and `remote`; when it could be cut there, the guard and a short fixed command that reads `remote` from stdin |
  *
  * That fixed command reads exactly its bytes and leaves the rest of stdin to it:
@@ -228,7 +233,7 @@ function onStdin(text) {
  */
 function commandDelivery(remote, { loginShell, token }) {
   if (notWindows(loginShell)) return { command: remote };
-  if (loginShell === 'cmd') return { command: CMD_STARTER, stdinHead: onStdin(starterHead(remote)) };
+  if (loginShell === 'cmd') return { command: CMD_STARTER, stdinHead: onStdin(starterHead(`exec${remote}`)) };
   if (fitsCommandLine(remote)) return { command: CMD_GUARD + remote };
   const stdinHead = onStdin(`${remote} #${token}`);
   return {
@@ -239,6 +244,14 @@ function commandDelivery(remote, { loginShell, token }) {
       + ` exit ${COMMAND_CUT_EXIT}`]),
     stdinHead,
   };
+}
+
+/** The same for `RUN_SCRIPT` with these parameters. Git Bash ignores a CR in a script. */
+function execDelivery(words, req) {
+  if (req.loginShell === 'cmd' && !words.some(w => String(w).includes('\r'))) {
+    return { command: CMD_STARTER, stdinHead: onStdin(starterHead(runInPlace(words))) };
+  }
+  return commandDelivery(remoteCommand([CHDIR_SHELL, '-c', RUN_SCRIPT, 'sh', ...words]), req);
 }
 
 // THE OPERATOR SEAM for a host where the ssh invocation needs to differ (a
@@ -383,8 +396,8 @@ export const CONTROL_PATH_MAX = 100;
 //
 // `/bin/sh` ENTERS THE CWD and `env` COMPOSES THE ENVIRONMENT. `env --chdir` is
 // GNU coreutils >= 8.28 only, so BusyBox, BSD and older GNU targets would fail
-// every exec; `CHDIR_SCRIPT` needs only a POSIX `/bin/sh` and an `env` that
-// honours `-i` and `--`.
+// every exec; `RUN_SCRIPT` and `CHDIR_SCRIPT` need only a POSIX `/bin/sh` and an
+// `env` that honours `-i` and `--`.
 const SHELL_INTERPRETER = '/bin/bash';
 const ENV_BIN = '/usr/bin/env';
 // `/bin/sh` (not the login shell) for the reason fileops uses it: no profile
@@ -411,7 +424,8 @@ const CHANNEL_SHELL = '/bin/sh';
 // write is killed. This much stays inside the watchdog down to about 26 kB/s.
 const CHANNEL_MAX_PAYLOAD_BYTES = 256 * 1024;
 
-// The positional parameters are `<dir> [-i] -- <assignments…> <command…>`.
+// ENTERS THE HELD CHANNEL'S CWD and becomes its shell, which frames every operation
+// itself. The positional parameters are `<dir> [-i] -- <assignments…> <command…>`.
 // - `-P`: physical resolution, as chdir(2) does through `symlink/..`.
 // - The first `cd` has stderr discarded and the marker is printed FIRST. The
 //   second `cd` runs inside `$( )`, so it changes no state; it only borrows the
@@ -424,6 +438,27 @@ const CHANNEL_MAX_PAYLOAD_BYTES = 256 * 1024;
 const CHDIR_SCRIPT = '[ -n "$1" ] && cd -P -- "$1" 2>/dev/null || { printf "'
   + `${CHDIR_REFUSED}%s: %s\\n" "$1" "$(cd -P -- "$1" 2>&1)" >&2; exit ${CHDIR_EXIT}; }; shift; `
   + `exec ${ENV_BIN} "$@"`;
+
+// RUNS AN EXEC'S COMMAND, stays its parent, and prints the marks of completion.mjs
+// round it, because ssh's own exit status does not prove how the command ended: 255 is
+// also ssh's for a connection that is gone, and Win32-OpenSSH answers 0 for a shell that
+// was killed. The positional parameters are `<nonce>` and then `CHDIR_SCRIPT`'s, whose
+// rules for the text and for `cd` hold here too.
+// - The command runs in a SUBSHELL that `exec`s it, so its signals and open files are
+//   what they are without this script. Its stderr goes round the group through fd 3; the
+//   group's own is discarded, as a shell prints `Killed` and the whole command line there,
+//   token included.
+// - `trap :` keeps this shell alive through a command's `kill 0`. A subshell puts a
+//   trapped signal back, so the command inherits nothing.
+// - `command cd`: a function named `cd` that the environment brings is not `cd`.
+// - Each mark is one short write with no newline, so nothing lands inside it. The end
+//   mark on stdout may fail, when that is closed; the client then reports a loss.
+const RUN_SCRIPT = 'trap : HUP INT QUIT TERM; printf "\\001CC%s+" "$1" >&2; '
+  + '{ if [ -n "$2" ] && command cd -P -- "$2" 2>/dev/null; then '
+  + `(shift 2; exec ${ENV_BIN} "$@") 2>&3 3>&-; `
+  + `else printf "${CHDIR_REFUSED}%s: %s\\n" "$2" "$(command cd -P -- "$2" 2>&1)" >&3; (exit ${CHDIR_EXIT}); fi; `
+  + 'set -- "$1" "$?"; } 3>&2 2>/dev/null; '
+  + 'printf "\\001CC%s-%s;" "$1" "$2" 2>/dev/null; printf "\\001CC%s-%s;" "$1" "$2" >&2; exit "$2"';
 
 /**
  * The per-uid directory the ControlPath sockets live in. NOT a bare /tmp entry —
@@ -870,13 +905,10 @@ function failureLine(stderr) {
  * That stops a CHATTY command from reaching these rows, and stops a mid-line or
  * mid-stream occurrence — which was the reachable half of the hazard.
  *
- * WHAT IT DOES NOT GUARANTEE: a nested `ssh`/`scp`/git-over-ssh inside a
- * caller's own command that fails FIRST and prints nothing else emits these
- * exact bytes at position zero, and is classified as ours. Nothing in the three
- * fields this function receives separates the two — the candidates examined,
- * and the one that WOULD work at a cost this card does not pay (`ssh -E`, card
- * 2026-0011), are tabulated in docs/protocol.md → "How an ssh failure becomes a
- * code", which owns the forgeability bound. Do not re-derive them here.
+ * A nested `ssh`/`scp`/git-over-ssh inside a caller's own command prints these exact
+ * bytes too. For an exec, `started` keeps it out: the rows below read only what came
+ * before the command. A held channel has no such mark, but no caller's command has run
+ * when its open fails.
  *
  * @returns {string|null} the matched line, normalised (no CR)
  */
@@ -1039,22 +1071,19 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
       // inherit branch the assignments are ours, but `command[0]` is the
       // FRAME's argv[0] and may start with `-`.
       //
-      // `<dir>` is a positional parameter of the trampoline and never begins
-      // with `-` (see `cdOperand`), and the script `shift`s it off before
-      // `env` sees its arguments, so `<dir>` is no part of `env`'s option
-      // section. The trampoline replaces docker's `-w`, which has no ssh
+      // The nonce and `<dir>` are positional parameters of the script and never
+      // begin with `-` (see `cdOperand`), and it `shift`s them off before
+      // `env` sees its arguments, so neither is part of `env`'s option
+      // section. The script's `cd` replaces docker's `-w`, which has no ssh
       // equivalent.
-      const { command: remote, stdinHead } = commandDelivery(remoteCommand([
-        CHDIR_SHELL,
-        '-c',
-        CHDIR_SCRIPT,
-        'sh',
+      const { command: remote, stdinHead } = execDelivery([
+        req.nonce,
         cdOperand(req.cwd),
         ...(req.env === null ? [] : ['-i']),
         '--',
         ...assignments,
         ...command,
-      ]), req);
+      ], req);
 
       return {
         file: argv0[0],
@@ -1084,6 +1113,8 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
         // our OS descendant at all — so claiming it would make every terminated
         // exec falsely omit `descendantsMaySurvive`.
         detached: false,
+        client: true,
+        marked: true,
         ...(stdinHead ? { stdinHead } : {}),
       };
       // `stdinMode` needs nothing here: the core opens ssh's stdin. With no
@@ -1474,7 +1505,7 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
     // for what that guarantees and what it cannot. The measurements live in
     // .wiki/gotchas/ssh-controlmaster-transport.md, the contract and the
     // residual limitation in docs/protocol.md.
-    classifyFailure(config, { code, stdout = '', stderr = '', stderrTail = '', terminal = false }) {
+    classifyFailure(config, { code, stdout = '', stderr = '', stderrTail = '', terminal = false, started }) {
       const host = String(config?.host ?? '');
       const dest = destFor(config);
 
@@ -1494,7 +1525,8 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
         }
       }
 
-      if (code === 255 && stdout === '') {
+      // `started`: a refusal of ssh's own comes before the command, never from it.
+      if (code === 255 && stdout === '' && started !== true) {
         // THE HOST IS NOT THERE. All three measured, all opening stderr.
         if (stderr.startsWith(CONNECT_FAILED) || stderr.startsWith(NO_RESOLVE)) {
           return {
@@ -1563,23 +1595,24 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
       //  - `env` failing to exec: exit 127 and a stderr opening `env: ` that is
       //    a SINGLE line (plus GNU's whitespace hint), so a chatty command's
       //    own 127 cannot.
+      // Both are printed behind the start mark, and what cmd.exe says never is.
       // What stays unseparable is a command whose only act is a nested failing
       // `env`: it prints those same bytes at 127 (docs/protocol.md).
       if (stdout === '') {
         // THE LOGIN SHELL IS cmd.exe and ran nothing of ours: the guard's answer, and
         // the starter's when there is no Git Bash to run. `reason` is for the
         // baseline probe, which acts on both.
-        if (code === LOGIN_SHELL_EXIT && stderr.startsWith(CMD_MARKER)) {
+        if (started !== true && code === LOGIN_SHELL_EXIT && stderr.startsWith(CMD_MARKER)) {
           return { code: 'EUNKNOWN', reason: CMD_SHELL, message: cmdShellText(dest), stderr: allOf(stderr) };
         }
-        if (code === LOGIN_SHELL_EXIT && stderr.startsWith(NO_GIT_BASH_MARKER)) {
+        if (started !== true && code === LOGIN_SHELL_EXIT && stderr.startsWith(NO_GIT_BASH_MARKER)) {
           return { code: 'EUNKNOWN', reason: NO_GIT_BASH, message: NO_GIT_BASH_TEXT, stderr: allOf(stderr) };
         }
         const refused = code === CHDIR_EXIT && stderr.startsWith(CHDIR_REFUSED);
         const [, ...rest] = allOf(stderr).split('\n');
         const unexecable = code === ENV_EXEC_EXIT && stderr.startsWith(ENV_PREFIX)
           && (rest.length === 0 || (rest.length === 1 && rest[0] === ENV_SHEBANG_HINT));
-        if (refused || unexecable) {
+        if (started !== false && (refused || unexecable)) {
           return { code: 'ENOENT', message: first(stderr), stderr: allOf(stderr) };
         }
       }

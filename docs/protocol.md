@@ -367,10 +367,17 @@ launcher ─ python3 ptyHelper.py (host pty) ─ client ─▶ far side:
   an `argv[0]` containing `=` is a program, never an assignment.
 - **`ptyMode`.** `exec`: the trampoline `exec`s the program, which leads the
   session. `child`: the trampoline stays as its parent and session leader, with
-  `trap : INT QUIT`, and exits with its status. Docker needs it because the
-  exec'd process's `$PPID` reads 0; ssh because a far signal death otherwise
-  reads 255. **A signal death is reported as `code: 128+n, signal: null` on
+  `trap : INT QUIT TERM`, and reports its status (next item). Docker needs it because the
+  exec'd process's `$PPID` reads 0; ssh because its own exit status proves nothing. **A signal death is reported as `code: 128+n, signal: null` on
   both** — a shell cannot tell the two apart.
+- **`EXIT` is the end of a `child` terminal.** After the program the trampoline prints a
+  window title, `ESC ] 0 ; <nonce> EXIT <code> BEL`. `ExitTitle` takes it out of the
+  output, wherever its bytes are split, and drops what follows. The `exit` frame goes out
+  once every byte before it is acked for, and then this terminal's own client is hung up,
+  never the master.
+- **The client ends after `STARTED` with no `EXIT`**: `error` `ETRANSPORT`, never an
+  `exit`; the far side is reaped. An `exec` terminal (`host`, `agent`) takes its client's
+  exit status and signal.
 - **No other operation asks for a tty.** `spawnPlan`, `channelPlan`, `reap`,
   `connect`, `disconnect` and the checks keep docker's no-`-t` and ssh's `-T`.
 
@@ -425,15 +432,9 @@ and ssh's exit status is 0 for any command that ran; a login that fails still gi
 | the environment | on `OVERLAY`, one line of ASCII, `eval "$(echo <base64>\|base64 -d)"` (`typedBlob`), of which `<N>` is the length. A CR in a value is spelled as `$1` of a function, because Git Bash ignores a literal one in script text and a variable could be one the environment sets |
 | the size | not set by the trampoline: ssh has set it |
 | the start | after `STARTED` the trampoline waits for one byte. The launcher sends `\n`, ahead of any held input; then the terminal's settings come back, the screen is cleared and the program starts |
-| the exit code | a last title, `<nonce> EXIT <code>` |
 
-- **`EXIT` is the end of the terminal.** `ExitTitle` takes it out of the output,
-  wherever its bytes are split, and drops what follows. The `exit` frame goes out once
-  every byte before it is acked for, and then the client is hung up. ssh is not waited
-  for: it stays while a job the program left holds the console.
-- **The hang-up reaches this terminal's own client only**, never the master.
-- **The client ends after `STARTED` with no `EXIT`**: `error` `ETRANSPORT`, never an
-  `exit`.
+- ssh is not waited for after `EXIT`: it stays while a job the program left holds the
+  console.
 - What the launcher types earns no `inputAck`, and nothing is quoted from `COMMAND` on.
 - **The client ends before any marker**, on a remote whose `loginShell` is not
   `posix`: `classifyFailure` also gets `terminal: true` and `stderrTail`, the end of
@@ -888,6 +889,17 @@ exec /bin/bash
   `~/.bashrc` is read because bash also reads it when sshd starts it directly.
   `SHELL` would otherwise name `cmd.exe`. What follows the `}` line is the
   command's own stdin.
+- **An exec runs in that bash itself** (`runInPlace`), which saves a process start. In
+  place of the `exec` line:
+
+  ```
+  trap - EXIT ERR DEBUG; set +euxv -- <RUN_SCRIPT's parameters, quoted as above>
+  <RUN_SCRIPT>
+  ```
+
+  The first line undoes what `~/.bashrc` may have left that would change how the script
+  ends. An exec with a CR in any word goes as the `exec` line, like the kill relay and
+  the held channel.
 
 **A terminal on a Windows host** (`terminalStarter`) is given one string, whichever of
 the two shells answers. Only the nonce and a byte count change in it:
@@ -939,7 +951,8 @@ this fixed command:
 
 - `<bytes>` is the byte length of the command string plus ` #<token>`, and stdin
   opens with exactly that. The token is `CC_EXEC_TOKEN`'s value.
-- A command that arrives cut has no token at its end: nothing runs, exit 125.
+- A command that arrives cut has no token at its end: nothing runs, and the answer is
+  `EUNKNOWN` with this text (exit 125 before the start mark).
 - After it the command's stdin is as asked: end of input for `ignore`, the
   payload or the open pipe for `pipe`.
 - `/bin/sh` parses the script, so the login shell needs no more than for every
@@ -951,8 +964,8 @@ this fixed command:
   runs: exit 126, `Argument list too long`. An `argv` exec with no CR has the limit
   per word only. With a stored `posix` the command is ssh's own argument, so cc's
   host refuses it first, in every form: `error` `EUNKNOWN`, `spawn E2BIG`.
-- **`head` must be on the login shell's `PATH`.** Without it nothing runs, and
-  exit 125 comes with a message that names `head`.
+- **`head` must be on the login shell's `PATH`.** Without it nothing runs, and the
+  `EUNKNOWN` names `head`.
 - It costs a `/bin/sh`, a subshell and a `head` on the target, for these
   commands only. On a Windows host the `/bin/sh` is one process start more than
   the login shell parsing the script itself (inferred, not measured).
@@ -966,10 +979,38 @@ The words, in order (each quoted, then joined; the wire string has the one
 leading space in front of the first):
 
 ```
-/bin/sh -c <CHDIR_SCRIPT> sh <dir> [-i] -- [CC_REMOTE=<id>] CC_EXEC_TOKEN=<tok> <command…>
+/bin/sh -c <RUN_SCRIPT> sh <nonce> <dir> [-i] -- [CC_REMOTE=<id>] CC_EXEC_TOKEN=<tok> <command…>
 ```
 
-`CHDIR_SCRIPT` (owned by `kinds/ssh.mjs`) is, byte for byte:
+`RUN_SCRIPT` (owned by `kinds/ssh.mjs`) enters the cwd, runs the command as its child and
+prints the **completion marks** round it. It is one line; wrapped here for reading:
+
+```
+trap : HUP INT QUIT TERM; printf "\001CC%s+" "$1" >&2;
+{ if [ -n "$2" ] && command cd -P -- "$2" 2>/dev/null; then (shift 2; exec /usr/bin/env "$@") 2>&3 3>&-;
+  else printf "code-system: cannot change directory to %s: %s\n" "$2" "$(command cd -P -- "$2" 2>&1)" >&3; (exit 125); fi;
+  set -- "$1" "$?"; } 3>&2 2>/dev/null;
+printf "\001CC%s-%s;" "$1" "$2" 2>/dev/null; printf "\001CC%s-%s;" "$1" "$2" >&2; exit "$2"
+```
+
+| Mark | Bytes | Stream | Proves |
+|---|---|---|---|
+| start | `\x01CC<nonce>+` | stderr | the script runs; all stderr ahead of it is ssh's or the login shell's |
+| end | `\x01CC<nonce>-<code>;` | stdout **and** stderr | the command ended by itself with `<code>`, and that stream is whole |
+
+- `<nonce>` is `ExecRequest.nonce`, fresh per exec, so a mark cannot appear in the output
+  by accident. A command that reads the nonce in its parent's command line can print one;
+  it only chooses its own exit code that way. The nonce is not `CC_EXEC_TOKEN`.
+- The launcher takes the marks out (`Completion`, `src/launcher/completion.mjs`). What a
+  background child writes after them is passed on.
+- The command's signals, umask, open files and environment are those of a plain
+  `exec env`. `SHLVL` may differ where `/bin/sh` is bash.
+- **The command does not lead a process group**: it is a child of the script's shell and in
+  that shell's group, whoever leads it. `kill 0` works, and still gives 143; `kill -- -$$` finds no group.
+- A command that kills its parent shell is reported as a lost connection.
+
+`CHDIR_SCRIPT`, for the held channel only, which frames each operation itself, is byte for
+byte:
 
 ```
 [ -n "$1" ] && cd -P -- "$1" 2>/dev/null || { printf "code-system: cannot change directory to %s: %s\n" "$1" "$(cd -P -- "$1" 2>&1)" >&2; exit 125; }; shift; exec /usr/bin/env "$@"
@@ -984,7 +1025,7 @@ quotes, so the baseline probe and the kill relay fail there. On a Windows host t
 string is rewritten and cut before that shell sees it, which the spelling and the
 stdin form above work around. Everything past the login shell is named
 **absolutely**:
-`/bin/sh` enters the working directory and `exec`s `/usr/bin/env`, which
+`/bin/sh` enters the working directory and starts `/usr/bin/env`, which
 composes the environment, and the `shell` form's interpreter is `/bin/bash -lc`.
 **Neither side's `PATH` resolves anything on the way to the command,** with one
 exception: a long command sent over stdin needs `head` on the login shell's
@@ -1003,8 +1044,8 @@ elements losing its quoting and running as two commands — is in
 
 Terminator 2 is emitted in **both** env branches, not just `REPLACE`: on the
 inherit branch the assignments are ours, but `<command…>[0]` is the frame's own
-`argv[0]` and may start with `-`. `<dir>` is a positional parameter of the
-trampoline, which `shift`s it off before `env` runs, and never begins with `-`.
+`argv[0]` and may start with `-`. The nonce and `<dir>` are positional parameters of the
+script, which `shift`s them off before `env` runs, and never begin with `-`.
 
 | Element | Rule |
 |---|---|
@@ -1018,8 +1059,8 @@ trampoline, which `shift`s it off before `env` runs, and never begins with `-`.
 | `-o ControlPersist=600` | finite, so a master orphaned by a crashed launcher reaps itself |
 | `-p <port>` | only when the card sets a `port`, as two argv elements right after `ControlPersist` and before any credential options. Part of the shared option block, so every dial carries it (exec, `-O check`, connect's master, `-O exit`, the kill relay); the `-V` probe does not dial and has none. Unset emits nothing, so ssh's own default (22, or the config's `Port`) applies. Under an explicit `ControlPath`, `-O check`, `-O exit` and a multiplexed exec ignore `-p` (measured); the port separates masters only through the ControlPath |
 | `UserKnownHostsFile` | **never set**: keys are recorded in, and checked against, the operator's own `known_hosts`. See below |
-| `/bin/sh -c <CHDIR_SCRIPT> sh` | the cwd trampoline, run on **every** exec with no capability probe. Stands in for docker's `-w`, which has no ssh equivalent; `env --chdir` is never sent (GNU-only). `cd -P` resolves physically, as `chdir(2)` does through `symlink/..` |
-| `<dir>` | `dirOperand` in `kinds/ssh.mjs`. An absolute `cwd` verbatim, **including `/`**; a relative one as `./<cwd>` (so `cd -` cannot mean `$OLDPWD` and `$CDPATH` cannot take over — either would relocate the command silently and print on **stdout**); an empty one stays empty and is refused. A relative `cwd` resolves against the login directory. A `cwd` that cannot be entered exits **125** with our marker first on stderr |
+| `/bin/sh -c <RUN_SCRIPT> sh` | enters the cwd and reports the command's end, run on **every** exec with no capability probe. Stands in for docker's `-w`, which has no ssh equivalent; `env --chdir` is never sent (GNU-only). `cd -P` resolves physically, as `chdir(2)` does through `symlink/..` |
+| `<dir>` | `cdOperand` in `kinds/config.mjs`. An absolute `cwd` verbatim, **including `/`**; a relative one as `./<cwd>` (so `cd -` cannot mean `$OLDPWD` and `$CDPATH` cannot take over — either would relocate the command silently and print on **stdout**); an empty one stays empty and is refused. A relative `cwd` resolves against the login directory. A `cwd` that cannot be entered exits **125** with our marker first on stderr |
 | `env` absent (`null`) | no `-i`: the target keeps its own PATH/HOME/toolchain, except that `cd` updates `PWD`/`OLDPWD` and a non-dash `/bin/sh` may change `SHLVL`. The two plumbing variables ride as `env` operands |
 | `env` supplied | `-i` — a **replacement**, as §5 requires. `CC_REMOTE` and `CC_EXEC_TOKEN` are the last entries, so the provider's binding beats a frame-supplied one |
 | `<command…>` | `argv` form: the argv verbatim. `shell` form: `/bin/bash -lc <shell>` — the same interpreter the baseline probe requires |
@@ -1058,7 +1099,7 @@ credential, waiting ops are served by it. With none:
 | Master (`-O check`, asked only now) | Waiting ops |
 |---|---|
 | live | run over the master |
-| none | get this failure: the client's exit status and stderr, classified as a per-op exec's are, so the same code and message |
+| none | get this failure, classified as a per-op exec's that never started: the same code and message, and no exit code |
 | the check does not answer in `CHECK_TIMEOUT_MS` | take the per-op path |
 
 - **Held**, in addition, when stderr has a refusal on **any** line:
@@ -1109,10 +1150,10 @@ constant or the provider-computed ControlPath.
 | **changed** | refused with no prompt, on both credential paths; `known_hosts` is left untouched. Exec: id-addressed `EUNKNOWN` naming the change; `connect`: a throw saying the same. Repairing it (`ssh-keygen -R`, after verifying the new key) is the operator's own out-of-band action |
 
 - **The recording dial writes one line to stderr first**: `Warning: Permanently
-  added '<host>' (<TYPE>) to the list of known hosts.` (CRLF). `connect`
-  discards it; an exec that dials without a master (an enabled remote never
-  connected) carries it in that one command's stderr. It is a measured lead-in
-  for the classifier, so an auth refusal behind it still classifies.
+  added '<host>' (<TYPE>) to the list of known hosts.` (CRLF). It never reaches a
+  command's stderr: `connect` discards it, and on an exec that dials without a master it
+  comes before the start mark. It is a measured lead-in for the classifier, so an auth
+  refusal behind it still classifies.
 - **Precedence.** A command-line `-o` beats `~/.ssh/config`, so `accept-new`
   overrides a `StrictHostKeyChecking` there. Options in `CODE_SYSTEM_SSH` come
   first and ssh keeps the first value, so
@@ -1127,8 +1168,30 @@ constant or the provider-computed ControlPath.
 
 ### How an ssh failure becomes a code
 
+**The completion marks decide first** (`verdict`, `src/launcher/completion.mjs`; the whole
+table is in `docs/architecture.md` → "How a spawned command's end is known"):
+
+| Marks | Answer |
+|---|---|
+| both ends | `exit` with the command's own code, 255 included, whatever ssh's exit status is (some servers report 0 for a killed command) |
+| start, not both ends | **lost**: `error` `ETRANSPORT`, *the connection to the target ended before the command reported how it ended; it may have run in part*, no `exitCode`; reaped by token, once |
+| no start | a 255 or `cmd.exe` row below; else `ETRANSPORT` with ssh's last line (ssh ended 255, 0 or by a signal), or `EUNKNOWN` with it (the login shell ended otherwise). No reap. With stdout already received and ssh ended 255, 0 or by a signal: lost, as above |
+
+- Text from before the start mark is never forwarded as the command's stderr: ssh's mux
+  warnings, `Permanently added`, a login shell's noise. It is in the error's message or
+  `stderr` when nothing started.
+- When a running command's connection drops, ssh prints its own line (`Connection to …
+  closed by remote host.`) after the start mark. That line is streamed as stderr before the
+  `error` frame.
+- A mux warning in front of a refusal the table knows gives `ETRANSPORT` with ssh's last
+  line and not the named code.
+- An op that waits on a channel whose own login failed is answered as "no start".
+
 **Exit 255 on its own classifies nothing**, so every row below is guarded on
-ssh's own wording **plus an empty stdout**. The measured collision — including
+ssh's own wording **plus an empty stdout**. For an exec, the 255 rows and the two
+`cmd.exe` rows are read only when the command did not start, and the 125 cwd and 127 rows
+only when it did (`classifyFailure`'s `started`). The kill relay, a channel's open and a
+terminal have no such fact, and every row is read. The measured collision — including
 the remote command's own exit status, which ssh forwards verbatim — is tabulated
 once, in `.wiki/gotchas/ssh-controlmaster-transport.md` §1.
 
@@ -1140,7 +1203,7 @@ once, in `.wiki/gotchas/ssh-controlmaster-transport.md` §1.
 | 255 | stderr | `@@@…@` then `@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @` as the **first two lines** — a changed host key. ssh's `Host key verification failed.` closes this ~900-byte banner, past the 512-byte head the classifier receives, so the banner's opening is the anchor | `EUNKNOWN` naming the change and `ssh-keygen -R`, same reason |
 | 255 | stderr | `Host key verification failed` on a line of ssh's own **opening** — either the first line, or the second when ssh prefixes it (with CRLF) with `No <type> host key is known for … strict checking.` Reached only when `CODE_SYSTEM_SSH` forces strict checking | `EUNKNOWN` naming `known_hosts` and `CODE_SYSTEM_SSH`, same reason |
 | **127** | stderr | one line opening `env: ` — GNU `env: '<argv0>': No such file or directory`, BusyBox `env: can't execute '<argv0>': No such file or directory`. GNU adds a hint line, `env: use -[v]S to pass options in shebang lines`, when the command name contains whitespace; that exact line (`ENV_SHEBANG_HINT`) is the only permitted second line | `ENOENT` — §5's "a command that never started is an `error` frame, not an `exit` frame" |
-| **125** | stderr | `code-system: cannot change directory to <dir>: <the login /bin/sh's own cd diagnostic>`, **opening** stderr — our marker, from `CHDIR_SCRIPT` | `ENOENT`, same reason. **Note the different exit code.** `125` + an `env: ` line is the *command's own* failure (a nested `env`), and `127` + our marker is too |
+| **125** | stderr | `code-system: cannot change directory to <dir>: <the login /bin/sh's own cd diagnostic>`, **opening** stderr — our marker, from `RUN_SCRIPT` | `ENOENT`, same reason. **Note the different exit code.** `125` + an `env: ` line is the *command's own* failure (a nested `env`), and `127` + our marker is too |
 | **125** | stderr | `code-system: this login shell is cmd.exe`, **opening** stderr: the guard's answer | `EUNKNOWN` (`cmdShellText`, `src/launcher/hostos.mjs`): the shell is not the one last recorded, nothing was run, Disconnect and Connect |
 | **125** | stderr | `code-system: Git Bash was not found`, **opening** stderr: the starter's answer | `EUNKNOWN` (`NO_GIT_BASH_TEXT`): the places looked in, and to install Git for Windows |
 | anything else | — | — | **not a transport failure**: the command's own `exit` frame |
@@ -1186,24 +1249,20 @@ if no `loginShell` were stored:
 |---|---|
 | the guard's marker | asked again through the starter; `loginShell: 'cmd'` |
 | … and the starter's marker | `unsupported`, the card and every operation say `NO_GIT_BASH_TEXT` |
+| never started, and ssh ended 0, 255 or by a signal (the connection's end, as in the table of marks above) | nothing is stored: nobody answered |
 | nothing on stdout, and PowerShell's `ParserError` on stderr | `unsupported`, both say `POWERSHELL_TEXT`; no `loginShell` |
 | anything else | read as the probe's output |
 
 Only the probe recognises PowerShell. An operation sent to it on an older verdict
-runs nothing and fails with PowerShell's own exit status and error text, as if
-they were the command's; no code or message of ours names PowerShell until the
-card has been reconnected.
+runs nothing and is `EUNKNOWN`, "the target's login shell never started the command",
+with PowerShell's last line; no message of ours names PowerShell until the card has been
+reconnected.
 
-**A KNOWN LIMITATION, stated rather than claimed away.** The bound on forging a row is a
-bound on plausibility, not a proof, and there is one case where it is *not*
-implausible: a caller's own command that runs `ssh`, `scp` or git-over-ssh and
-whose **first** action fails — a submodule fetch, a jump host — prints these
-exact bytes at position zero with an empty stdout and exit 255. That is reported
-as **our** transport failing. The observable consequence: the command's own exit
-status is swallowed into an `EUNKNOWN` that points the operator at *their*
-`~/.ssh/config` or `known_hosts` to fix somebody else's failure.
+**A nested `ssh`, `scp` or git-over-ssh that is refused** prints the same bytes as our own
+refusal, but after the start mark, so it is the command's own exit with its text on stderr.
 
-**The `env` row has the same shape of limit.** A command's own 125 with `env:`
+**The `env` row can be forged by the command.** Its bytes come after the start mark in
+both cases. A command's own 125 with `env:`
 text, or its own 127 followed by other stderr lines, usually gets an `exit` frame,
 but the classifier sees only the stderr head (`HEAD_BYTES` in `session.mjs`,
 `CLASSIFY_HEAD_BYTES` in `run.mjs`), so these residuals remain:
@@ -1224,23 +1283,6 @@ but the classifier sees only the stderr head (`HEAD_BYTES` in `session.mjs`,
   line's length relative to the head.
 - **BusyBox newline.** BusyBox `env` with a newline in the command name prints two
   physical lines for one refusal and is reported as an `exit 127` frame.
-
-**It is ineliminable from the signals this classifier receives** — which is
-`(code, stdout, stderr)` and nothing else. It is *not* a universal
-impossibility, and the difference matters, so the candidates are recorded rather
-than asserted away:
-
-| Candidate signal | Why it does not separate the two arms |
-|---|---|
-| **stdout** | empty in both. Our ssh writes nothing there on these failures, and a command whose first action is a failing ssh has produced no stdout yet |
-| **exit code** | 255 in both. `ssh` itself exits 255 on an auth failure, and ssh forwards the remote command's status verbatim, so a nested client's 255 arrives as ours |
-| **the bytes** | byte-identical. ssh puts no marker on its own diagnostics to distinguish them from a child's |
-| **position in stderr** | **adopted** — it separates a *chatty* command (`sshOwnLine`), which was the reachable half. It cannot separate a nested client that fails first with no prior output |
-| **the `<dest>: ` prefix** on the auth row | rejected on a measurement: ssh names the **resolved** host (`root@172.17.0.5: …`) while the provider knows only the operator's Host **alias**, so this anchor would reject our own genuine refusal on every alias-based remote — the shipped default shape. It is also auth-only |
-| **connection state** (`reachability()`) | consistent with both arms, so it separates nothing: under `ControlMaster=no` an exec against a never-connected remote runs unmultiplexed, so *our own* auth failure also reports `connected: false`. It is also unavailable — this classifier is synchronous and takes no config beyond the record |
-| **`ssh -E <log_file>`** | **it WORKS, and is deferred rather than rejected.** Measured: with `-E`, our own auth failure leaves stderr **empty** and the wording in the log, while a nested client's failure leaves the wording **on stderr** and nothing in the log. Adopting it is a `Transport`-seam and core change this card does not make — a per-exec log path plumbed through `ExecRequest`/`SpawnPlan`, created and unlinked outside a **pure** `spawnPlan`, and read back so cc still sees ssh's own text on stderr (MUST 1), which `-E` otherwise removes. Filed as card **2026-0011** |
-
-So the residual is a **bounded, understood cost of not yet paying for `-E`**, not a wall. What the per-line anchor buys today is the reachable half: a chatty command, a mid-line occurrence and a mid-stream occurrence are all refused.
 
 ## `agent` — what goes on the wire
 
@@ -1426,7 +1468,18 @@ Two sources, and they are read differently:
 | Source | Read by |
 |---|---|
 | **Our own script's refusals** | a **per-call nonce tag**, `CCERR-<nonce> <CODE>`, on stderr |
-| Anything else the far side's tools printed | `classifyStderr`, matching the POSIX `strerror` tail |
+| Anything else the far side's tools printed | `classifyStderr`, matching the POSIX `strerror` tail. `ENOENT`, `ENOTDIR` and `EEXIST` are **not** taken from it (`TAGGED_ONLY`, `src/launcher/fileops.mjs`): the answer is `EUNKNOWN` with the text |
+
+**"Absent" and "already there" come from a tag only.** The scripts test for all three
+conditions and tag them, so the same words without a tag are something else's: a login
+profile's, the transport's, a killed tool's. cc creates a file it is told is absent.
+
+**An operation whose client is killed by a signal the launcher did not send** (`docker`,
+`ssh`, the agent bridge) is `ETRANSPORT`, whatever is on stderr: nobody knows how far the
+script got. An `exec` over such a client (`SpawnPlan.client`) is the same `error` frame,
+without an `exitCode`. Both are then reaped by token, once, unless the marks show that the
+command never started: an `ssh` client killed before the start mark, with nothing on
+stdout, reaps nothing.
 
 **A read that printed its header and then did not finish** is classified by
 what is on stderr:

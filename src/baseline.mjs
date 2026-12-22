@@ -30,6 +30,7 @@
 import {
   CMD_SHELL, HOST_LINE, LOGIN_SHELL_CAPABILITY, NO_GIT_BASH, POWERSHELL_TEXT, loginShellFrom,
 } from './launcher/hostos.mjs';
+import { NOT_STARTED } from './launcher/completion.mjs';
 import { makeRunner } from './launcher/run.mjs';
 
 // The capabilities the probe reports on. A run that does not answer for every
@@ -127,6 +128,12 @@ const wrongShell = (probe, detail) => ({
   state: 'unsupported', missing: [{ capability: LOGIN_SHELL_CAPABILITY, probe, detail }],
 });
 
+// A login shell that ran nothing of ours still answered, with its own words and exit.
+// `verdict` (launcher/completion.mjs) tells that from a connection that ended first,
+// which is no answer, by the code of its error.
+const refusalOf = (e) => (e?.reason === NOT_STARTED && e.code === 'EUNKNOWN'
+  ? { code: e.exitCode, stdout: '', stderr: e.stderr ?? '' } : null);
+
 /**
  * One probe round trip, or two for a host whose login shell is cmd.exe. Returns the
  * new `baseline` object, or null when the probe could not be run at all — in which
@@ -145,12 +152,16 @@ export async function probeBaseline(transport, record, fingerprint, { run = null
   let loginShell;
   try { res = await runner({ script: PROBE_SCRIPT }); }
   catch (e) {
-    if (!transport?.mayBeWindows || e?.reason !== CMD_SHELL) return null;
-    loginShell = 'cmd';
-    try { res = await runner({ script: PROBE_SCRIPT, loginShell }); }
-    catch (again) {
-      if (again?.reason !== NO_GIT_BASH) return null;
-      parsed = wrongShell('cmd.exe', again.message);
+    res = refusalOf(e);
+    if (!res) {
+      if (!transport?.mayBeWindows || e?.reason !== CMD_SHELL) return null;
+      loginShell = 'cmd';
+      try { res = await runner({ script: PROBE_SCRIPT, loginShell }); }
+      catch (again) {
+        res = refusalOf(again);
+        if (!res && again?.reason !== NO_GIT_BASH) return null;
+        if (!res) parsed = wrongShell('cmd.exe', again.message);
+      }
     }
   }
   if (!parsed && transport?.mayBeWindows && String(res.stdout) === '' && POWERSHELL_REFUSED.test(res.stderr)) {

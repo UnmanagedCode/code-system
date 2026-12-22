@@ -1,6 +1,7 @@
 // Shared test fixtures. Nothing here touches docker, ssh or the network, and
 // every store is a fresh mkdtemp so tests pass in any order.
 
+import { Completion } from '../src/launcher/completion.mjs';
 import { spawn } from 'node:child_process';
 import { promises as fs, readFileSync } from 'node:fs';
 import os from 'node:os';
@@ -53,6 +54,22 @@ export function safeKill(target, sig = 'SIGKILL', { expect } = {}) {
     if (!cmd.includes(expect)) return false;
   }
   try { process.kill(target, sig); return true; } catch { return false; }
+}
+
+/**
+ * What `spawnSync` answered for a command string that prints the completion marks, with
+ * them taken out as the launcher takes them out. `own` is the command's code, null when
+ * it did not report one.
+ */
+export function unmarked(r, nonce) {
+  const marks = new Completion(nonce);
+  const text = typeof r.stdout === 'string';
+  const of = (stream) => {
+    const out = Buffer.concat([marks.push(stream, Buffer.from(r[stream] ?? '')), marks.flush(stream)]);
+    return text ? out.toString('utf8') : out;
+  };
+  const [stderr, stdout] = [of('stderr'), of('stdout')];
+  return { ...r, stdout, stderr, own: marks.code, started: marks.started, before: marks.before };
 }
 
 export async function tempStore() {
@@ -433,7 +450,14 @@ export async function stubSshCli(t, {
       // A master start: -N with no remote command.
       `case " $* " in *" -N "*) printf '%b' ${q(connectStderr)} >&2; exit ${connectExit} ;; esac`,
     ]),
-    `printf '%b' ${q(execStdout)}; printf '%b' ${q(execStderr)} >&2; exit ${execExit}`,
+    // An exec carries a nonce, and its far side prints the completion marks with it. 255
+    // stands for ssh's own failure, before the far side ran anything.
+    `n=$(printf '%s' "$prev" | sed -n "s/.*' 'sh' '\\([0-9a-f]\\{12\\}\\)' .*/\\1/p")`,
+    `[ ${execExit} -eq 255 ] && n=`,
+    'if [ -n "$n" ]; then printf "\\001CC%s+" "$n" >&2; fi',
+    `printf '%b' ${q(execStdout)}; printf '%b' ${q(execStderr)} >&2`,
+    `if [ -n "$n" ]; then printf "\\001CC%s-${execExit};" "$n"; printf "\\001CC%s-${execExit};" "$n" >&2; fi`,
+    `exit ${execExit}`,
   ].join('\n'));
   await fs.chmod(bin, 0o755);
   return {

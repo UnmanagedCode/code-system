@@ -20,6 +20,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PROBE_SCRIPT, parseProbeOutput } from '../src/baseline.mjs';
@@ -33,7 +34,7 @@ import { readDirsArgv } from './ccReadDirs.mjs';
 import { assertCutWritesLeaveTarget } from './cutRows.mjs';
 import { DERIVE, LSTAT, bareShellCount, blockingFifo } from './liveChannel.mjs';
 import { cutOutputTransport, cutTransport } from './cutTransport.mjs';
-import { Launcher, tempStore, writeRecord } from './helpers.mjs';
+import { Launcher, safeKill, tempStore, writeRecord } from './helpers.mjs';
 import { assertUnfinishedReadsRefused } from './readRows.mjs';
 import { PTY_LIVE_ROWS, framesOf, openTerminal } from './ptyLiveRows.mjs';
 import {
@@ -1052,6 +1053,57 @@ live('killing the container-side channel shell fails the in-flight op with ETRAN
   l.send(LSTAT('next', '/tmp'));
   assert.equal((await l.waitFor(f => f.type === 'exit' && f.id === 'next')).code, 0,
     'and the very next frame is served, on the spawn path or a fresh channel');
+});
+
+// A docker client that is one process holding the launcher's pipes, whatever `cli` starts:
+// killing it closes them, also where the real client runs under a wrapper.
+async function killableCli(t, cli) {
+  const file = path.join(await tempDir(t), 'client.mjs');
+  await fs.writeFile(file, [
+    `import { spawn } from 'node:child_process';`,
+    `const c = spawn(${JSON.stringify(cli[0])}, [...${JSON.stringify(cli.slice(1))}, ...process.argv.slice(2)]);`,
+    `process.stdin.pipe(c.stdin); c.stdout.pipe(process.stdout); c.stderr.pipe(process.stderr);`,
+    `c.stdin.on('error', () => {});`,
+    `c.on('close', (code) => { process.exitCode = code ?? 1; process.stdin.destroy(); });`,
+  ].join('\n'));
+  return [process.execPath, file];
+}
+
+// The launcher's own children whose command line holds `needle`.
+async function clientsOf(l, needle) {
+  const hits = [];
+  for (const pid of (await fs.readdir('/proc')).filter(p => /^\d+$/.test(p))) {
+    const [stat, cmd] = await Promise.all(['stat', 'cmdline'].map(f => fs.readFile(`/proc/${pid}/${f}`, 'latin1').catch(() => '')));
+    if (Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]) === l.pid && cmd.includes(needle)) hits.push(Number(pid));
+  }
+  return hits;
+}
+
+// PINS that a docker client killed under a write, or under a command, is a lost
+// connection and not the command's own failure, and that the container side is reaped.
+live('a docker client killed mid-write or mid-command is ETRANSPORT, and is reaped', async (t, d) => {
+  const box = await withContainer(t, d.cli);
+  const store = await tempStore();
+  t.after(() => store.cleanup());
+  await writeRecord(store.dir, dockerRecord('alpha', box));
+  const l = launcherFor(t, store, await killableCli(t, d.cli), { CODE_SYSTEM_CHANNEL: '0' });
+  await l.hello();
+  const markers = { w: newMarker(), e: newMarker() };
+  // Nobody reads the FIFO, so the write stops in the middle.
+  const fifo = await blockingFifo(t, d.cli, box, markers.w);
+  l.send({ type: 'writeFile', id: 'w', remoteId: 'alpha', path: fifo });
+  l.send({ type: 'data', id: 'w', seq: 0, dataB64: Buffer.from('payload').toString('base64') });
+  l.send({ type: 'end', id: 'w' });
+  l.send({ type: 'exec', id: 'e', remoteId: 'alpha', cwd: '/tmp', argv: ['/bin/sh', '-c', `sleep ${markers.e}; :`], stdin: 'ignore' });
+  for (const [id, marker] of Object.entries(markers)) {
+    assert.ok(await settle(async () => (await markerCount(d.cli, box, marker)) > 0, 15_000), `${id} runs`);
+    const clients = await clientsOf(l, marker);
+    assert.equal(clients.length, 1, `${id}: ${clients}`);
+    assert.ok(safeKill(clients[0], 'SIGKILL', { expect: marker }), 'the client was killed');
+    const end = await l.waitFor(f => f.id === id && ['error', 'exit', 'writeFileResult'].includes(f.type), { timeoutMs: 15_000 });
+    assert.deepEqual([end.type, end.code], ['error', 'ETRANSPORT'], JSON.stringify(end));
+    assert.equal(await settle(async () => (await markerCount(d.cli, box, marker)) === 0, 15_000), true, `${id} reaped: ${l.stderr}`);
+  }
 });
 
 // PINS THE UNDRAINED-PAYLOAD HAZARD OVER A REAL CONTAINER, at a size that
