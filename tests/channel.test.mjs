@@ -748,6 +748,10 @@ for (const shell of ['/bin/sh', '/bin/bash']) {
     assert.deepEqual(piped.stdout, payload);
     const fd3 = await onChannel(p, { script: '[ -e /proc/$$/fd/3 ] && echo inherited; exec 3>&1; echo via3 >&3' });
     assert.deepEqual([fd3.code, fd3.stdout.toString(), fd3.stderr], [0, 'via3\n', '']);
+    const fd3Payload = await onChannel(p, {
+      script: '[ -e /proc/$$/fd/3 ] && echo inherited; exec 3>&1; cat >&3', stdinData: Buffer.from('via3\n'),
+    });
+    assert.deepEqual([fd3Payload.code, fd3Payload.stdout.toString(), fd3Payload.stderr], [0, 'via3\n', '']);
     const missing = await onChannel(p, { script: '/nonexistent/tool' });
     assert.equal(missing.code, 127);
     assert.match(missing.stderr, /nonexistent\/tool.*not found|nonexistent\/tool: No such file/);

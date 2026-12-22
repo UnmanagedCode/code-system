@@ -482,6 +482,13 @@ writes and code-conductor's own file lookups (`docs/architecture.md` → "The he
 - **On SSH each channel is one login** to the server, separate from the shared
   connection that commands and terminals use. A large file upload takes its own
   session instead of a channel.
+- **A refused login is not repeated.** If the server refuses a channel's login
+  (a wrong or changed password, a second factor, too many keys), no other
+  channel is tried for half an hour, so retries cannot lock the account.
+  Operations go over the shared connection while it is up. Changing the remote's
+  settings or password tries again at once; a fix made elsewhere (your ssh
+  config or agent, or the server) is picked up when the half hour ends or
+  code-conductor reconnects the System.
 - **After Disconnect** a switched-off remote refuses commands at once; an idle
   channel still open to it closes within `CHANNEL_LINGER_MS`.
 - **`CODE_SYSTEM_CHANNEL=0` overrides it**: with the pool switched off for the

@@ -36,7 +36,9 @@ import { CHANNEL_CAP } from '../channel.mjs';
  *                                   makes every kind's argv assertable with no
  *                                   docker and no ssh.
  * @property {(config:object, ctx:{remoteId:string|null})
- *            => (SpawnPlan & {maxPayloadBytes?:number, probeIdle?:boolean})|null} [channelPlan]
+ *            => (SpawnPlan & {maxPayloadBytes?:number, probeIdle?:boolean, serialOpen?:boolean,
+ *                  openFailed?:(end:{code:number, stderr:string})
+ *                    => Promise<{hold:boolean, final:boolean}|null>})|null} [channelPlan]
  *   OPTIONAL, and PURE like `spawnPlan`. The argv of ONE long-lived shell on the
  *   target, which src/launcher/channel.mjs holds open and writes framed commands
  *   into instead of paying a process + daemon + container-exec setup per frame
@@ -46,7 +48,11 @@ import { CHANNEL_CAP } from '../channel.mjs';
  *   command line to put anything on. `env` may change between calls; the next
  *   open takes the latest. `maxPayloadBytes` keeps a larger stdin payload off
  *   the channel; `probeIdle` has a channel that sat idle prove itself before it
- *   is handed an op.
+ *   is handed an op; `serialOpen` opens one channel of a bucket at a time.
+ *   `openFailed` reads the client of an open that exited by itself: `hold` opens
+ *   no other channel with this argv and env for CHANNEL_AUTH_HOLD_MS, `final`
+ *   answers the waiting ops with that exit and stderr instead of releasing them
+ *   to their own exec, and null is an ordinary failed open.
  *
  *   A KIND WITHOUT IT IS UNTOUCHED. Every call site treats an absent member as
  *   "no channel offered" and takes the per-op spawn path, which is why `host`

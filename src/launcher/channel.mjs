@@ -19,7 +19,7 @@
 // FRAMES may ride it is admission.mjs's question, and reaping is the kind's.
 
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { makeNonce, shellQuote } from './fileops.mjs';
 import { TOKEN_VAR } from './kinds/reapscript.mjs';
 import { ProtocolError } from './protocol.mjs';
@@ -93,12 +93,24 @@ export const CHANNEL_LINGER_MS = 60_000;
 // STALE: before it is handed an op it answers one builtin-only round trip, and
 // is closed if it does not within `CHANNEL_PROBE_MS`. An op that finds no fresh
 // idle channel, new or queued, has every stale idle one of its bucket probed AT
-// ONCE and takes the first to answer; if none does, a new one is opened. So dead
-// idle connections cost one probe limit and one open whatever the cap, and never
-// an op. A healthy round trip is around a millisecond, with a worst measured one
-// of 13 ms.
+// ONCE and takes the first to answer; if none does, a new one is opened. So
+// stale dead connections cost an op one probe limit and one open whatever the
+// cap, not a failure. One that died while idle for less than this is not probed,
+// and fails the op it is given. A healthy round trip is around a millisecond,
+// with a worst measured one of 13 ms.
 export const CHANNEL_PROBE_AFTER_MS = 5_000;
 export const CHANNEL_PROBE_MS = 2_000;
+
+// AFTER A LOGIN IS REFUSED, no channel is opened with that argv and environment
+// for this long, so a login that cannot be repeated (a second factor, a one-time
+// code, a changed password) is not tried over and over until the account is
+// locked. A changed connection setting or credential is another login, and is
+// tried at once. Set by a plan's `openFailed`.
+export const CHANNEL_AUTH_HOLD_MS = 30 * 60_000;
+
+// How much of an opening client's stderr is kept to tell why it failed: enough
+// for a long login banner ahead of ssh's own words.
+const OPEN_STDERR_BYTES = 64 * 1024;
 
 // AFTER THE n-TH CONSECUTIVE FAILED OPEN, no open is attempted for
 // `min(firstMs·2^(n-1), maxMs)`; a successful open resets the count.
@@ -120,9 +132,8 @@ export const LATENCY_BUCKETS_MS = Object.freeze([1, 2, 5, 10, 20, 50, 100, 200, 
 // `default`: a single `sh` is strictly sequential, so without growth any
 // concurrency in cc's lookups would queue every op behind one channel. Four
 // idle shells per target is the same order as the transient exec clients the
-// per-op path creates and destroys. On `ssh` each is a login of its own, and a
-// bucket opens at most `cap - 1` at once, inside OpenSSH's default
-// `MaxStartups`.
+// per-op path creates and destroys. On `ssh` each is a login of its own, so its
+// plan opens them one at a time (`serialOpen`).
 //
 // `min` IS 1, NOT 0: `CODE_SYSTEM_CHANNEL=0` is the one off switch, and the
 // conformance suite's off arm rests on it being the only one.
@@ -302,6 +313,11 @@ class Histogram {
 
 const isIdle = (c) => c.ready && !c.busy && !c.dead;
 
+// What a hold is for: the plan's argv and the environment, which carries a
+// password. Hashed, so no password is kept twice.
+const loginOf = (plan) => createHash('sha256')
+  .update(JSON.stringify([plan.file, plan.args, plan.env ?? null])).digest('hex');
+
 export class ChannelPool {
   #transport;
   #idleMs;
@@ -314,6 +330,10 @@ export class ChannelPool {
   #probeMs;
   #now;
   #buckets = new Map();
+  // Clients still in their handshake, in no bucket yet: `close()` kills them too.
+  #opening = new Set();
+  // `loginOf` → when its hold ends. Outside the buckets, which come and go.
+  #holds = new Map();
   #closed = false;
   #n = {
     admitted: 0, carried: 0, channels: 0, released: 0, waited: 0, expired: 0,
@@ -421,7 +441,8 @@ export class ChannelPool {
     // compact, so a surplus channel ages out under steady load.
     const ch = this.#fresh(bucket);
     if (ch) return this.#carry(ch, opts, startedAt);
-    if (bucket.channels.length === 0 && bucket.opening === 0 && this.#now() < bucket.retryAt) {
+    if (bucket.channels.length === 0 && bucket.opening === 0
+      && (this.#now() < bucket.retryAt || this.#held(plan))) {
       this.#n.released += 1;
       return null;
     }
@@ -447,6 +468,7 @@ export class ChannelPool {
       }
       for (const ch of [...bucket.channels]) this.#kill(ch, 'the launcher is shutting down');
     }
+    for (const ch of [...this.#opening]) this.#kill(ch, 'the launcher is shutting down');
     this.#buckets.clear();
   }
 
@@ -596,22 +618,35 @@ export class ChannelPool {
     ch.lingerTimer.unref?.();
   }
 
+  #held(plan) {
+    const login = loginOf(plan);
+    const until = this.#holds.get(login);
+    if (until === undefined) return false;
+    if (this.#now() < until) return true;
+    this.#holds.delete(login);
+    return false;
+  }
+
   // DEMAND-DRIVEN: one open per unserved waiter, up to the cap — but while the
   // bucket is UNPROVEN (no live channel) only one at a time, so a dead target
-  // costs one failed exec rather than `cap` of them. Host processes stay bounded
-  // by the cap either way. Nothing opens while the bucket backs off.
+  // costs one failed exec rather than `cap` of them, and ALWAYS one at a time
+  // for a plan with `serialOpen`, so a login that has stopped working is refused
+  // once. Host processes stay bounded by the cap either way. Nothing opens while
+  // the bucket backs off or its login is held.
   #grow(bucket) {
-    if (this.#closed || this.#now() < bucket.retryAt) return;
-    const limit = bucket.channels.length === 0 ? 1 : bucket.cap - bucket.channels.length;
+    if (this.#closed || this.#now() < bucket.retryAt || this.#held(bucket.plan)) return;
+    const limit = bucket.channels.length === 0 || bucket.plan.serialOpen
+      ? 1 : bucket.cap - bucket.channels.length;
     // A channel being probed will take a waiter, so it asks for no open.
     const probing = bucket.channels.filter(c => c.probing).length;
     while (bucket.opening < Math.min(bucket.waiters.length - probing, limit)
       && bucket.channels.length + bucket.opening < bucket.cap) {
       bucket.opening += 1;
-      void this.#open(bucket).then((ch) => {
+      const { plan } = bucket;
+      void this.#open(bucket, plan).then(({ ch, failure }) => {
         bucket.opening -= 1;
         if (ch) this.#opened(bucket, ch);
-        else this.#openFailed(bucket);
+        else this.#openFailed(bucket, plan, failure);
       });
     }
   }
@@ -630,12 +665,34 @@ export class ChannelPool {
     this.#grow(bucket);
   }
 
-  #openFailed(bucket) {
+  // `failure` is what the plan's `openFailed` made of it, with the client's exit
+  // status and stderr; absent for a failure the plan says nothing about.
+  #openFailed(bucket, plan, failure) {
     this.#n.openFailed += 1;
-    bucket.failures += 1;
-    const { firstMs, maxMs } = this.#backoff;
-    bucket.retryAt = this.#now() + Math.min(firstMs * 2 ** (bucket.failures - 1), maxMs);
-    this.#releaseIfStranded(bucket);
+    if (failure?.hold) {
+      // The hold stands in for the backoff: a changed credential is not delayed.
+      this.#holds.set(loginOf(plan), this.#now() + CHANNEL_AUTH_HOLD_MS);
+    } else {
+      bucket.failures += 1;
+      const { firstMs, maxMs } = this.#backoff;
+      bucket.retryAt = this.#now() + Math.min(firstMs * 2 ** (bucket.failures - 1), maxMs);
+    }
+    if (failure?.final && bucket.channels.length === 0 && bucket.opening === 0) this.#answer(bucket, failure);
+    else this.#releaseIfStranded(bucket);
+  }
+
+  // THE OPEN'S FAILURE IS EVERY WAITER'S ANSWER, shaped as the result of an exec
+  // that could not dial, so its caller classifies it as it does that one and
+  // nobody logs in again to learn the same thing.
+  #answer(bucket, { code, stderr }) {
+    for (const w of bucket.waiters.splice(0)) {
+      this.#unhook(w);
+      this.#n.released += 1;
+      w.opts.onStderr?.(stderr);
+      w.resolve({
+        code, stdout: Buffer.alloc(0), stderr: w.opts.collect ? stderr.toString('utf8') : '',
+      });
+    }
   }
 
   // A LOWERED CAP RETIRES IDLE CHANNELS ABOVE IT, on the remote's next op or the
@@ -649,39 +706,54 @@ export class ChannelPool {
     }
   }
 
-  /** @returns {Promise<object|null>} the proved-alive channel, or null */
-  async #open(bucket) {
+  /** @returns {Promise<{ch?:object, failure?:object|null}>} the proved-alive channel, or why there is none */
+  async #open(bucket, plan) {
     let proc;
     try {
-      proc = spawn(bucket.plan.file, bucket.plan.args, {
+      proc = spawn(plan.file, plan.args, {
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: bucket.plan.env ?? undefined,
+        env: plan.env ?? undefined,
       });
-    } catch { return null; }
+    } catch { return {}; }
     const ch = {
       proc, bucket, ready: false, busy: false, dead: false, op: null, timer: null, lingerTimer: null,
       // When it last went idle, and whether it is answering the probe now.
       idleSince: 0, probing: false,
     };
+    this.#opening.add(ch);
+    let exit = null;
+    const said = [];
+    let saidBytes = 0;
     proc.stdin.on('error', () => { /* a dead far side is reported by the op, not here */ });
     proc.stdout.on('data', b => this.#onData(ch, 'out', b));
-    proc.stderr.on('data', b => this.#onData(ch, 'err', b));
+    proc.stderr.on('data', (b) => {
+      if (!ch.ready && saidBytes < OPEN_STDERR_BYTES) { said.push(b); saidBytes += b.length; }
+      this.#onData(ch, 'err', b);
+    });
     proc.on('error', e => this.#kill(ch, `the channel could not be started: ${e?.message ?? e}`));
-    proc.on('close', () => this.#kill(ch, 'the channel ended'));
+    proc.on('close', (code) => { exit = code; this.#kill(ch, 'the channel ended'); });
 
     // A HANDSHAKE BEFORE THE CHANNEL IS OFFERED, so "ready" means "proved
     // alive". Without it, a channel against a stopped container would be handed
     // an op that then failed `ETRANSPORT` — losing `classifyFailure`'s
     // operator-facing `ENOREMOTE` message, which is the answer that actually
     // tells someone what to do.
+    let proved = false;
     try {
       const res = await this.#dispatch(ch, {
         script: ':', token: randomBytes(12).toString('hex'), collect: false,
       });
-      if (res.code !== 0) { this.#kill(ch, `the channel answered ${res.code} to its handshake`); return null; }
-    } catch { return null; }
-    if (ch.dead || this.#closed) { this.#kill(ch, 'the launcher is shutting down'); return null; }
-    return ch;
+      proved = res.code === 0;
+      if (!proved) this.#kill(ch, `the channel answered ${res.code} to its handshake`);
+    } catch { /* the channel is already down */ }
+    this.#opening.delete(ch);
+    if (proved && !ch.dead && !this.#closed) return { ch };
+    this.#kill(ch, 'the channel was not opened');
+    // A client that ended by itself says why; one we killed says nothing.
+    if (this.#closed || exit === null || !plan.openFailed) return {};
+    const stderr = Buffer.concat(said);
+    const verdict = await plan.openFailed({ code: exit, stderr: stderr.toString('utf8') });
+    return { failure: verdict ? { ...verdict, code: exit, stderr } : null };
   }
 
   #dispatch(ch, {
@@ -824,7 +896,9 @@ export class ChannelPool {
       c = op.out.rest;
     }
     // Everything after the stdout sentinel is the exit code and its newline;
-    // what follows those is a leftover writer's, and is not kept.
+    // what follows those is a leftover writer's, and is not kept. With the code
+    // read, only the stderr sentinel is awaited: parsing again would let those
+    // bytes replace it.
     if (op.code !== null) return;
     op.rcBuf = op.rcBuf.length === 0 ? c : Buffer.concat([op.rcBuf, c]);
     const nl = op.rcBuf.indexOf(0x0a);

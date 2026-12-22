@@ -10,34 +10,59 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { Launcher, record, tempStore, writeRecord } from './helpers.mjs';
+import { Launcher, record, safeKill, tempStore, writeRecord } from './helpers.mjs';
 
-// `$CTL/refuse` makes it refuse a connection of its own, as a server at its
-// login limit does, while a session on the master still works.
+// `$CTL/master` is a live master. `$CTL/refuse` makes it refuse a connection of
+// its own, as a server at its login limit does, while a session on the master
+// still works; `$CTL/hold` holds such a login back, and `$CTL/hang` hangs it.
+// The pid of each such client is added to `$CTL/own`.
 const STAND_IN = `#!/bin/sh
-own=shared
-for a in "$@"; do [ "$a" = ControlPath=none ] && own=own; last=$a; done
+own=shared; check=
+for a in "$@"; do [ "$a" = ControlPath=none ] && own=own; [ "$a" = -O ] && check=1; last=$a; done
+if [ -n "$check" ]; then
+  [ -e "$CTL/master" ] && exit 0
+  echo 'Control socket connect(x): No such file or directory' >&2; exit 255
+fi
 printf '%s\\n' "$own" >> "$CTL/calls"
+if [ "$own" = own ]; then
+  echo $$ >> "$CTL/own"
+  if [ -e "$CTL/hang" ]; then exec sleep 30; fi
+  while [ -e "$CTL/hold" ]; do sleep 0.02; done
+fi
 if [ "$own" = own ] && [ -e "$CTL/refuse" ]; then echo 'ssh: connect to host h port 22: Connection refused' >&2; exit 255; fi
 exec /bin/sh -c "$last"
 `;
 
+// `uname`, which the host check runs, blocks while `$CTL/gate` exists and adds
+// its pid to `$CTL/uname.pids`.
+const UNAME = `#!/bin/sh
+echo $$ >> "$CTL/uname.pids"
+while [ -e "$CTL/gate" ]; do sleep 0.02; done
+exec /bin/uname "$@"
+`;
+
 async function rig(t, env = {}, over = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-sshchan-'));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const lines = async (name) => (await fs.readFile(path.join(dir, name), 'utf8').catch(() => ''))
+    .split('\n').filter(Boolean);
+  t.after(async () => {
+    for (const pid of await lines('own')) safeKill(Number(pid));
+    await fs.rm(dir, { recursive: true, force: true });
+  });
   const ssh = path.join(dir, 'ssh');
   await fs.writeFile(ssh, STAND_IN, { mode: 0o755 });
+  await fs.writeFile(path.join(dir, 'uname'), UNAME, { mode: 0o755 });
   const store = await tempStore();
   t.after(() => store.cleanup());
   await writeRecord(store.dir, record('alpha', { kind: 'ssh', config: { host: 'h' }, enabled: true, ...over }));
   const l = new Launcher(['--kind', 'ssh'], {
-    CODE_SYSTEM_STORE: store.dir, CODE_SYSTEM_SSH: JSON.stringify([ssh]), CTL: dir, ...env,
+    CODE_SYSTEM_STORE: store.dir, CODE_SYSTEM_SSH: JSON.stringify([ssh]), CTL: dir, PATH: `${dir}:${process.env.PATH}`, ...env,
   });
   t.after(() => l.kill());
   await l.hello();
-  const calls = async () => (await fs.readFile(path.join(dir, 'calls'), 'utf8').catch(() => ''))
-    .split('\n').filter(Boolean);
-  return { dir, l, calls };
+  const set = (name) => fs.writeFile(path.join(dir, name), '');
+  const clear = (name) => fs.rm(path.join(dir, name), { force: true });
+  return { dir, l, lines, set, clear, calls: () => lines('calls') };
 }
 
 // Ten derivations, a write and a read of what it wrote, one at a time. Answers
@@ -99,10 +124,11 @@ test('CODE_SYSTEM_CHANNEL=0: one invocation per op, no census line, same answers
 });
 
 // PINS the fallback: a host that takes no further connection still answers every
-// op, on the per-op path.
-test('when no channel can open, ops answer on the per-op path', async (t) => {
+// op, on the per-op path over the live master.
+test('when no channel can open, ops answer over the master', async (t) => {
   const r = await rig(t);
-  await fs.writeFile(path.join(r.dir, 'refuse'), '');
+  await r.set('master');
+  await r.set('refuse');
   expectWork(await work(r));
   const calls = await r.calls();
   assert.ok(calls.includes('own'), 'a channel was tried');
@@ -119,5 +145,102 @@ test('the host check of describeRemote rides the held shell', async (t) => {
     assert.equal((await r.l.waitFor(f => f.id === id)).type, 'remoteDescriptor');
   }
   assert.deepEqual(await r.calls(), ['own']);
+  await finish(r);
+});
+
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+
+async function until(pred, what) {
+  const deadline = Date.now() + 8_000;
+  while (!(await pred())) {
+    if (Date.now() > deadline) assert.fail(`timed out waiting for ${what}`);
+    await new Promise(res => setTimeout(res, 10));
+  }
+}
+
+const readFrame = (id) => ({ type: 'readFile', id, remoteId: 'alpha', path: '/etc/hostname' });
+
+// PINS that a launcher leaves no client behind, one still logging in included.
+for (const [how, stop] of [['stdin ends', (l) => l.closeStdin()], ['it is told to stop', (l) => l.kill('SIGTERM')]]) {
+  test(`an open that hangs is killed when ${how}`, async (t) => {
+    const r = await rig(t);
+    await r.set('hang');
+    r.l.send(readFrame('r'));
+    await until(async () => (await r.lines('own')).length === 1, 'the login to start');
+    const pid = Number((await r.lines('own'))[0]);
+    stop(r.l);
+    await r.l.exited;
+    await until(() => !alive(pid), 'the client to die');
+  });
+}
+
+// PINS that an exec frame a failed login answers says what the per-op path says.
+test('an unreachable host answers an admitted exec as the per-op path does, after one dial', async (t) => {
+  const derivation = { type: 'exec', remoteId: 'alpha', cwd: '/', stdin: 'ignore', argv: ['env', 'LC_ALL=C', 'readlink', '-v', '--', '/etc'] };
+  const answer = async (env) => {
+    const r = await rig(t, env);
+    await fs.writeFile(path.join(r.dir, 'ssh'),
+      `#!/bin/sh\nfor a in "$@"; do [ "$a" = -O ] && exit 255; done\necho dial >> "$CTL/calls"\n`
+      + `echo 'ssh: connect to host h port 22: Connection refused' >&2; exit 255\n`);
+    r.l.send({ ...derivation, id: 'e' });
+    const f = await r.l.waitFor(x => x.id === 'e' && ['exit', 'error'].includes(x.type));
+    return { frame: f, dials: (await r.calls()).length };
+  };
+  const without = await answer({ CODE_SYSTEM_CHANNEL: '0' });
+  assert.equal(without.frame.code, 'ENOREMOTE');
+  assert.deepEqual(await answer({}), without);
+});
+
+// The host check on the held shell. A mirror rooted at `/` with no stored
+// verdict is what asks for it.
+const HOST_CHECK = { mirror: { root: '/', exclude: [] } };
+const ask = (r, id) => r.l.send({ type: 'describeRemote', id, remoteId: 'alpha' });
+const answered = (r, id) => r.l.waitFor(f => f.id === id);
+
+// PINS that a check whose channel dies is an error, and that a later ask answers.
+test('a host check whose channel dies is an error, and the next ask answers', async (t) => {
+  const r = await rig(t, {}, HOST_CHECK);
+  await r.set('gate');
+  ask(r, 'h1');
+  await until(async () => (await r.lines('uname.pids')).length === 1, 'the check to run');
+  process.kill(Number((await r.lines('own'))[0]), 'SIGKILL');
+  const err = await answered(r, 'h1');
+  assert.equal(err.type, 'error');
+  assert.equal(err.code, 'ETRANSPORT');
+  assert.match(err.message, /could not check whether this host runs Windows/);
+  await r.clear('gate');
+  ask(r, 'h2');
+  assert.equal((await answered(r, 'h2')).type, 'remoteDescriptor');
+  await finish(r);
+});
+
+// PINS that `close` on a check running on the channel kills it and silences its id.
+test('close while the host check runs on the channel ends it with no frame', async (t) => {
+  const r = await rig(t, {}, HOST_CHECK);
+  await r.set('gate');
+  ask(r, 'h1');
+  await until(async () => (await r.lines('uname.pids')).length === 1, 'the check to run');
+  const pid = Number((await r.lines('uname.pids'))[0]);
+  r.l.send({ type: 'close', id: 'h1' });
+  await until(() => !alive(pid), 'the check to die');
+  await r.clear('gate');
+  ask(r, 'h2');
+  assert.equal((await answered(r, 'h2')).type, 'remoteDescriptor');
+  assert.deepEqual(r.l.frames.filter(f => f.id === 'h1'), []);
+  await finish(r);
+});
+
+// PINS that `close` on a check still waiting for its channel means it never runs.
+test('close while the host check waits for the open: it never runs and says nothing', async (t) => {
+  const r = await rig(t, {}, HOST_CHECK);
+  await r.set('hold');
+  ask(r, 'h1');
+  await until(async () => (await r.lines('own')).length === 1, 'the open to start');
+  r.l.send({ type: 'close', id: 'h1' });
+  await r.clear('hold');
+  ask(r, 'h2');
+  assert.equal((await answered(r, 'h2')).type, 'remoteDescriptor');
+  assert.equal((await r.lines('uname.pids')).length, 1, 'only the second ask ran it');
+  assert.deepEqual(r.l.frames.filter(f => f.id === 'h1'), []);
   await finish(r);
 });

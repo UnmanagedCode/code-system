@@ -1682,6 +1682,7 @@ test('channelPlan: the whole argv, its own connection, CC_REMOTE and no token', 
   ]);
   assert.equal(p.env, undefined);
   assert.equal(p.probeIdle, true);
+  assert.equal(p.serialOpen, true);
   assert.ok(Number.isInteger(p.maxPayloadBytes) && p.maxPayloadBytes > 0);
   assert.equal(channelPlan(CONFIG, { remoteId: null }).args.at(-1), heldShell(), 'unrouted');
   assert.equal(JSON.stringify(p).includes('CC_EXEC_TOKEN'), false);

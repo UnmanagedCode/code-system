@@ -1056,6 +1056,7 @@ each bucket holds at most the remote's cap: the record's `maxChannels`, else
 |---|---|---|
 | `null`, synchronously | pool off or closed, no plan, **or** the bucket has no live channel, no open in flight, and is backing off | takes its own exec now, with no handshake exec on top |
 | a promise of the result | the op was carried — at once on an idle channel, or after waiting | uses the result |
+| a promise of the failed open's exit status and stderr | a plan's `openFailed` found that an exec of the op's own would fail the same way | reads it as that exec's result |
 | a promise of `null` ("released") | the bucket can no longer serve it: no live channel and no open in flight (its open failed, or the last channel died and none can replace it) | takes its own exec now |
 | a rejection `ETIMEDOUT` | it waited `CHANNEL_WAIT_MS` and no channel came free; the op never ran | fails the op |
 | a rejection with `notStarted` | its `signal` aborted while queued (withdrawal); the op never ran | treats it as cancelled |
@@ -1077,20 +1078,36 @@ each bucket holds at most the remote's cap: the record's `maxChannels`, else
   `CHANNEL_PROBE_MS`. An op that finds no fresh idle channel, new or queued, has
   every stale idle one of its bucket probed **at once** and takes the first to
   answer; if none does, a new one is opened. So dead connections cost about one
-  probe limit and one open, whatever the cap, and never an op. A probe is not a
-  carried op, and an op that waited behind one counts as `waited` in the census.
-  A channel being probed stands for one waiter in `#grow`, so probing opens
-  nothing while the channel may still answer.
+  probe limit and one open, whatever the cap, not a failed op. A channel that
+  died while idle for less than `CHANNEL_PROBE_AFTER_MS` is not probed, and
+  fails the op it is given. A probe is not a carried op, and an op that waited
+  behind one counts as `waited` in the census. Each channel being probed stands
+  for one waiter in `#grow`; only waiters beyond those open new channels.
 - **Demand growth** (`#grow`): one open per unserved waiter, up to the cap, so a
   burst of N reaches `min(N, cap)` channels in about one handshake. While the
   bucket is **unproven** (no live channel) only **one** open is in flight, so a
   dead target costs one failed exec, not `cap` of them. Host processes stay
-  bounded by the cap either way. On `ssh` each open is a login, and at most
-  `cap - 1` are in progress at once for a bucket.
+  bounded by the cap either way. So a bucket has at most one open in progress
+  while it has no live channel, and at most `cap` less its live channels after
+  that. A plan with `serialOpen` (`ssh`, where each open is a login) has at most
+  **one** open in progress per bucket, at any cap: the live channels go on
+  serving the queue, and a hung open holds growth back until its watchdog ends
+  it. An op that is withdrawn does not stop an open already under way; the
+  channel it yields closes after the ordinary linger.
 - **Open backoff** (`CHANNEL_OPEN_BACKOFF`): after the n-th consecutive failed
   open (spawn error, exit or close before ready, non-zero handshake, handshake
   watchdog) no open is attempted for `min(firstMs·2^(n-1), maxMs)`; a successful
   open resets it. A channel *death* sets no backoff.
+- **A failed open the plan can read** (`openFailed`, asked only about a client
+  that exited by itself). For `ssh`: a login **refused** holds that argv and
+  environment for `CHANNEL_AUTH_HOLD_MS` in place of the backoff; no channel is
+  opened for it, ops take the per-op path, and a changed connection setting or
+  card password is another login. The hold is the pool's, so it outlives the
+  bucket. A refusal or an unreachable host with **no live master** (checked only
+  now) is the answer of every op then waiting for the bucket's first channel:
+  the client's exit status and stderr, classified by the caller as a per-op
+  exec's are, so no op dials twice to learn the same thing. With a live master
+  they are released to run over it.
 - **Release keeps `ENOREMOTE`.** A released op's own exec fails through
   `classifyFailure`, the operator-facing message the handshake exists to
   preserve: a channel is offered only after a handshake op has proved it alive,
@@ -1107,7 +1124,8 @@ each bucket holds at most the remote's cap: the record's `maxChannels`, else
   alive for ever.
 - **Ordering** is FIFO per bucket; nothing is promised across buckets.
 - **`close()`** rejects every waiter `ETRANSPORT` (`the launcher is shutting
-  down`), clears every wait and linger timer, and kills the channels.
+  down`), clears every wait and linger timer, and kills the channels, those
+  still in their handshake included.
 
 The constants, each a symbol in `src/launcher/channel.mjs` (the comment beside
 it carries the full reasoning; none is an operator setting):
@@ -1118,6 +1136,7 @@ it carries the full reasoning; none is an operator setting):
 | `CHANNEL_LINGER_MS` | long enough to keep a turn's hot set warm across model gaps; a reopen costs one handshake, about the price of one op on the spawn path |
 | `CHANNEL_PROBE_AFTER_MS` | ops inside a burst skip the probe |
 | `CHANNEL_PROBE_MS` | far above a healthy round trip; it is what dead idle channels add to the op that finds them |
+| `CHANNEL_AUTH_HOLD_MS` | long enough that a login which cannot be repeated does not add up to a lockout; short enough that a fix outside the card (the operator's ssh config or agent, the server) is picked up without a restart |
 | `CHANNEL_OPEN_BACKOFF` | `firstMs` picks a restarting target up at once; `maxMs` caps a down target at one handshake exec per `maxMs` per bucket |
 | `CHANNEL_CENSUS_INTERVAL_MS` (`session.mjs`) | coarse enough to be noise-free; a line goes out only when the counters changed |
 
@@ -1138,14 +1157,14 @@ dispatched later would run a command cc abandoned. `Terminals.#relay`'s
 withdrawn by its own timeout and takes the existing warn-once path.
 
 **What a kind's plan adds.** Beside the argv, `channelPlan` may set
-`maxPayloadBytes` (a longer `writeFile` payload takes its own exec) and
-`probeIdle`. A bucket keeps the plan of its latest op, so a changed credential
+`maxPayloadBytes` (a longer `writeFile` payload takes its own exec),
+`probeIdle`, `serialOpen` and `openFailed`. A bucket keeps the plan of its latest op, so a changed credential
 that rides in `env` reaches the next open.
 
 **The `ssh` channel is a connection of its own**, never a session on the shared
 master: `MaxSessions` counts sessions per connection, so a channel on the master
 would take one from every exec and terminal. It therefore works with no live
-master and keeps none alive, and each channel is one login on the server. The
+master, and each channel is one login on the server. The
 watchdog counts the payload bytes this side has handed over, and an ssh client
 accepts about 2 MiB ahead of the far side, so `CHANNEL_MAX_PAYLOAD_BYTES`
 (`kinds/ssh.mjs`) keeps a large upload on the per-op path, which has no
@@ -1403,7 +1422,7 @@ code-system launcher: channel carried <carried> of <admitted> admitted ops on <c
 | `carried` | `carried` | ops dispatched to a channel (counted at dispatch) |
 | `admitted` | `admitted` | ops offered to the pool with a channel plan |
 | `channels` | `channels` | channels ever opened (handshake passed); 0 means every op took its own exec |
-| `released` | `released` | admitted ops that took their own exec — the overflow metric; only when the bucket had no live channel and could not open one |
+| `released` | `released` | admitted ops the pool gave back — the overflow metric; only when the bucket had no live channel and could not open one. They took their own exec, or were answered with the failed open's failure |
 | `waited` | `waited` | ops that queued before dispatch |
 | `expired` | `expired` | waits that hit `CHANNEL_WAIT_MS` (`ETIMEDOUT`) |
 | `withdrawn` | `withdrawn` | queued ops whose signal aborted (cc's `close`/`signal`, a relay timeout, shutdown) |
@@ -1756,9 +1775,10 @@ launcher's ssh slaves — they are OS descendants, so `Session.shutdown`'s exist
 kill reaches them — and leaves the master running. That is the point of state
 living in the socket: cc restarts launchers, and tearing the connection down on
 every restart would make the multiplexing worthless. `ControlPersist=600` is
-what stops a master orphaned by a crashed launcher living for ever. File
-operations ride channels, which are connections of their own, so they do not
-renew its persist timer. `reap` still
+what stops a master orphaned by a crashed launcher living for ever. An op on a
+channel does not renew its persist timer, the channel being a connection of its
+own; whatever goes over the master does, a reap and a payload too large for a
+channel included. `reap` still
 has work to do, because killing the local slave does **not** kill the remote
 command (measured). The master also keeps a killed slave's stderr open until the
 remote command ends, so node's `close` on that child waits that long, while

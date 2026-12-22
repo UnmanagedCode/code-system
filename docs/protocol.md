@@ -99,7 +99,8 @@ with `Transport.mayBeWindows`, a mirror that passes `rootHidesDrives`
 connection generation once answered (a failed check is not memoised, so each
 later ask checks again), run detached so no other frame waits on it, and ended by
 `close` like a file operation. Like one, it rides the held-open channel. An
-unreachable host costs up to ssh's `ConnectTimeout`.
+unreachable host costs it one ssh `ConnectTimeout`, plus `CHANNEL_PROBE_MS`
+when an idle channel has first to be found dead.
 
 **Cost of the always-`true` capability:** one extra request/response pair per
 target per connection generation for a remote that advertises nothing. Nothing
@@ -784,7 +785,26 @@ The remote command is built as above, from the words
 | `CC_REMOTE` | on the channel, not per op; absent when the channel is unrouted |
 | `CC_EXEC_TOKEN` | never here; each op carries its own |
 | payload | a `writeFile` payload over `CHANNEL_MAX_PAYLOAD_BYTES` (`kinds/ssh.mjs`) takes its own session instead |
+| opening | one at a time per remote in a launcher, at any cap |
+| refused login | see below: not repeated for `CHANNEL_AUTH_HOLD_MS` |
 | idle probe | an idle channel unused for `CHANNEL_PROBE_AFTER_MS` answers a round trip within `CHANNEL_PROBE_MS` before it is given an op, else it is closed. All such channels of a remote are probed at once; the op takes the first to answer, or a new channel |
+
+**A channel whose client exits without opening.** Read only for exit 255.
+
+| stderr | With a live master | With none |
+|---|---|---|
+| a login refused: `Permission denied (…)` or `Received disconnect from …: Too many authentication failures`, on **any** line | ops run over the master; **held** | ops waiting for the channel get this failure; **held** |
+| any other row of "How an ssh failure becomes a code" at exit 255 (host unreachable, host key) | ops run over the master | ops waiting for the channel get this failure |
+| anything else | the ordinary failed open: backoff, per-op path | same |
+
+- **Held:** no channel is opened with that argv and password for
+  `CHANNEL_AUTH_HOLD_MS` (`src/launcher/channel.mjs`) in this launcher; ops take
+  the per-op path meanwhile. A changed connection setting or card password ends
+  it at once. A change outside the card (ssh config, agent, key file contents,
+  the server) waits it out, or a launcher restart.
+- **"This failure"** is the client's exit status and stderr, classified as a
+  per-op exec's are: the same code and message.
+- The master is asked (`-O check`) only after such a failure.
 
 **`connect` is four steps, in this order, and it is idempotent.** Steps 1, 3 and
 4 each spawn ssh — **three spawns**, in two invocation shapes (`-O check` twice,

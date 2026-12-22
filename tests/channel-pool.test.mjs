@@ -15,7 +15,7 @@ import { existsSync, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ChannelPool } from '../src/launcher/channel.mjs';
+import { CHANNEL_PROBE_AFTER_MS, CHANNEL_PROBE_MS, ChannelPool } from '../src/launcher/channel.mjs';
 import { buildReadScript, shellQuote } from '../src/launcher/fileops.mjs';
 import { buildReapScript } from '../src/launcher/kinds/reapscript.mjs';
 import { FS_ERROR_CODES } from '../src/launcher/protocol.mjs';
@@ -749,8 +749,10 @@ test('onLost does not fire for an ended op, a queued op, or close()', async (t) 
   await warm(p);
   assert.equal((await run('ended', ':')).code, 0);
   assert.equal((await run('signalled', 'kill -9 $$')).code, 137);
-  const busy = run('busy', awaitFile(r, 'gate'));
+  await warm(p);
+  const busy = run('busy', `: > ${shellQuote(r.at('started'))}; ${awaitFile(r, 'gate')}`);
   const queued = run('queued', ':');
+  assert.ok(await until(() => existsSync(r.at('started'))), 'the op is on the channel');
   p.close();
   await assert.rejects(queued, (e) => e.code === 'ETRANSPORT');
   await busy.catch(() => {});
@@ -800,9 +802,10 @@ async function muted(t, { probeIdle = true, ...opts } = {}) {
   const c = clock();
   const p = pool(t, r, { now: c.now, probeAfterMs: 5_000, probeMs: 300, ...opts });
   const relays = async () => (await fs.readFile(r.at('relays'), 'utf8')).trim().split('\n');
-  const commands = async () => (await fs.readFile(r.at('input'), 'utf8')).split('rc=$?').length - 1;
+  const input = () => fs.readFile(r.at('input'), 'utf8');
+  const commands = async () => (await input()).split('rc=$?').length - 1;
   const silence = async () => Promise.all((await relays()).map(pid => r.set(`mute.${pid}`)));
-  return { r, p, c, relays, commands, silence };
+  return { r, p, c, relays, input, commands, silence };
 }
 
 // PINS that a dead idle connection costs a bounded probe, never an op: the op
@@ -865,12 +868,17 @@ test('a healthy channel among silent ones serves the op without waiting for them
 
 // PINS that a probe of a healthy channel costs one round trip and no login.
 test('an op on a stale live channel is probed first, and opens no second channel', async (t) => {
-  const { p, c, commands } = await muted(t);
+  const { r, p, c, commands, input } = await muted(t);
   await warm(p);
   const before = await commands();
+  const sent = (await input()).length;
   c.step(5_000);
-  assert.equal((await p.tryRun({ ...REQ, script: 'printf ok' })).stdout.toString(), 'ok');
+  const res = await p.tryRun({ ...REQ, script: `printf x >> ${shellQuote(r.at('ran'))}; printf ok` });
+  assert.equal(res.stdout.toString(), 'ok');
   assert.equal(await commands() - before, 2, 'the probe and the op');
+  const [probe] = (await input()).slice(sent).split('\n');
+  assert.doesNotMatch(probe, /CC_EXEC_TOKEN|printf x/, 'the probe carries no token and no script');
+  assert.equal(await fs.readFile(r.at('ran'), 'utf8'), 'x', 'and the op ran once');
   assert.equal(p.stats().channels, 1);
 });
 
@@ -916,4 +924,59 @@ test('a late reap never touches the op now on the channel', async (t) => {
   const res = await run;
   assert.equal(res.code, 0);
   assert.equal(res.stdout.toString(), 'clean');
+});
+
+// PINS that a probe is over when it answers: a bucket that was probed still grows.
+test('after a probe the bucket still grows', async (t) => {
+  const { p, c, relays } = await muted(t, { maxPerTarget: 2 });
+  await warm(p);
+  c.step(5_000);
+  await p.tryRun({ ...REQ, script: ':' });
+  await Promise.all([p.tryRun({ ...REQ, script: 'sleep 0.3' }), p.tryRun({ ...REQ, script: 'sleep 0.3' })]);
+  assert.equal((await relays()).length, 2);
+  assert.equal(p.stats().live, 2);
+});
+
+// PINS the shipped idle threshold at its boundary.
+test('by default a channel is probed from CHANNEL_PROBE_AFTER_MS idle, not before', async (t) => {
+  const { p, c, commands } = await muted(t, { probeAfterMs: undefined, probeMs: undefined });
+  await warm(p);
+  const sent = async (idle) => {
+    const before = await commands();
+    c.step(idle);
+    await p.tryRun({ ...REQ, script: ':' });
+    return await commands() - before;
+  };
+  assert.equal(await sent(CHANNEL_PROBE_AFTER_MS - 1), 1);
+  assert.equal(await sent(CHANNEL_PROBE_AFTER_MS), 2);
+});
+
+// PINS the shipped probe limit: a silent channel is given up at it, long before
+// the op watchdog.
+test('by default a silent channel is replaced after CHANNEL_PROBE_MS', async (t) => {
+  const { p, c, silence } = await muted(t, { maxPerTarget: 1, probeAfterMs: undefined, probeMs: undefined });
+  await warm(p);
+  await silence();
+  c.step(CHANNEL_PROBE_AFTER_MS);
+  const started = Date.now();
+  assert.equal((await p.tryRun({ ...REQ, script: ':' })).code, 0);
+  const took = Date.now() - started;
+  assert.ok(took >= CHANNEL_PROBE_MS && took < 2 * CHANNEL_PROBE_MS, `${took} ms`);
+});
+
+// PINS that the probe takes the channel out of its linger: it is not closed
+// under the op it is being probed for.
+test('a channel probed as its linger is about to end serves the op and is not closed', async (t) => {
+  const { p, c, relays } = await muted(t, { maxPerTarget: 1, lingerMs: 400, probeMs: 4_000 });
+  await warm(p);
+  const [pid] = await relays();
+  c.step(5_000);
+  process.kill(Number(pid), 'SIGSTOP');
+  t.after(() => safeKill(Number(pid), 'SIGCONT'));
+  const run = p.tryRun({ ...REQ, script: 'printf ok' });
+  await new Promise(res => setTimeout(res, 700));
+  process.kill(Number(pid), 'SIGCONT');
+  assert.equal((await run).stdout.toString(), 'ok');
+  assert.equal((await relays()).length, 1);
+  assert.equal(p.stats().idleClosed, 0);
 });

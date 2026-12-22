@@ -174,6 +174,35 @@ live('a password remote\'s ops on a held channel cost one login', async (t, g) =
 // ── registration, and the count proof ────────────────────────────────
 
 let ran = 0;
+// PINS what a wrong password costs with a channel, counted by sshd: one login
+// for an op with no master, and one altogether while a master carries the ops.
+live('a wrong password on a held channel is refused once', async (t, g) => {
+  const { target, transport, closing } = await credentialTarget(t, g);
+  const right = { host: target.ip, user: 'dev', password: PASSWORD };
+  const wrong = { ...right, password: 'not the password' };
+  closing(right);
+  const pool = new ChannelPool({ transport });
+  t.after(() => pool.close());
+  const op = () => makeRunner(transport, wrong, 'alpha', { channels: pool })({ script: 'id -un' });
+  const refused = async () => {
+    const res = await run([...g.cli, 'logs', target.name]);
+    return (`${res.stdout}${res.stderr}`.match(/Failed password for dev/g) ?? []).length;
+  };
+
+  await assert.rejects(op(), (e) => e.code === 'EUNKNOWN' && /could not authenticate/.test(e.message));
+  assert.equal(await refused(), 1, 'no master: the channel\'s login is the op\'s answer');
+
+  // The same ControlPath as the right password's: a password's value is no part of it.
+  await transport.connect(right);
+  const held = new ChannelPool({ transport });
+  t.after(() => held.close());
+  for (let i = 0; i < 5; i++) {
+    const res = await makeRunner(transport, wrong, 'alpha', { channels: held })({ script: 'id -un' });
+    assert.equal(res.stdout.toString().trim(), 'dev', res.stderr);
+  }
+  assert.equal(await refused(), 2, 'one more, and the master served every op');
+});
+
 for (const item of ROSTER) {
   test(`live: ${item.name}`, async (t) => {
     const g = await skipUnlessSsh(t);

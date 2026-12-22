@@ -675,6 +675,14 @@ function sshOwnLine(stderr, pattern) {
   }
   return null;
 }
+// A LOGIN REFUSED, on any line of a failed channel open's stderr: a server's own
+// banner may come first there, and no command of a caller's has run, so no
+// nested ssh can be speaking. The second is measured against OpenSSH_10.0p2 with
+// `MaxAuthTries` exceeded, which `classifyFailure` does not name.
+const LOGIN_REFUSED = [
+  /^(\S+: )?Permission denied \([a-z,-]+\)/m,
+  /^Received disconnect from .*: Too many authentication failures/m,
+];
 // `env` failing to exec the command opens stderr with this (GNU `env: 'x': No
 // such file or directory`, BusyBox `env: can't execute 'x': …`).
 const ENV_PREFIX = 'env: ';
@@ -878,6 +886,7 @@ export function createSshTransport({ cli, env = process.env } = {}) {
     // environment the per-op path gives it, at `/`. No `CC_EXEC_TOKEN` here: it
     // rides on each op.
     channelPlan(config, { remoteId = null } = {}) {
+      const transport = this;
       const auth = sshAuth(config, env);
       const remote = remoteCommand([
         CHDIR_SHELL, '-c', CHDIR_SCRIPT, 'sh', '/', '--',
@@ -897,6 +906,22 @@ export function createSshTransport({ cli, env = process.env } = {}) {
         // A lost network or a suspended host leaves an idle connection looking
         // healthy.
         probeIdle: true,
+        // Each open is a login: one at a time.
+        serialOpen: true,
+        // WHAT A FAILED OPEN MEANS. `hold`: the login was refused, so it is not
+        // tried again for a while. `final`: a call of this remote's own would
+        // fail the same way, there being no master to carry it, so the ops
+        // waiting are answered with this failure. Null: any other failure.
+        openFailed: async ({ code, stderr }) => {
+          if (code !== 255) return null;
+          const hold = LOGIN_REFUSED.some(p => p.test(stderr));
+          if (!hold && !transport.classifyFailure(config, { code, stdout: '', stderr })) return null;
+          let master = false;
+          try {
+            master = (await checkMaster(argv0, controlPathFor(config), config, env)).code === 0;
+          } catch { /* no control path, so no master */ }
+          return { hold, final: !master };
+        },
       };
     },
 
