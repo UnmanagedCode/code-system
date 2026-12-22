@@ -788,15 +788,15 @@ The remote command is built as above, from the words
 | `CC_REMOTE` | on the channel, not per op; absent when the channel is unrouted |
 | `CC_EXEC_TOKEN` | never here; each op carries its own |
 | payload | a `writeFile` payload over `CHANNEL_MAX_PAYLOAD_BYTES` (`kinds/ssh.mjs`) takes its own session instead |
-| opening | one at a time per login in a launcher, at any cap, whichever remotes share it |
+| opening | one at a time per login in a launcher, at any cap, whichever remotes share it; remotes waiting for a channel take turns, one with none first |
 | refused login | see below: not repeated for `CHANNEL_AUTH_HOLD_MS` |
 | client still opening, control check | killed when the launcher ends |
 | idle probe | an idle channel unused for `CHANNEL_PROBE_AFTER_MS` answers a round trip within `CHANNEL_PROBE_MS` before it is given an op, else it is closed. All such channels of a remote are probed at once; the op takes the first to answer, or a new channel |
 
 **A channel whose client exits without opening.** Exit 255 is a failure to
 connect, whatever stderr says; any other exit is the ordinary failed open
-(backoff, per-op path). If the remote still has a live channel, waiting ops are
-served by it. With none:
+(backoff, per-op path). Where a live channel serves the same remote with the same
+credential, waiting ops are served by it. With none:
 
 | Master (`-O check`, asked only now) | Waiting ops |
 |---|---|
@@ -807,8 +807,8 @@ served by it. With none:
 - **Held**, in addition, when stderr has a refusal on **any** line:
   `Permission denied (…)`, or `Received disconnect from …: Too many
   authentication failures`. No channel is opened for that login for
-  `CHANNEL_AUTH_HOLD_MS` (`src/launcher/channel.mjs`) in this launcher; its ops
-  take the per-op path meanwhile. No other failure holds.
+  `CHANNEL_AUTH_HOLD_MS` (`src/launcher/channel.mjs`) in this launcher; meanwhile
+  ops that find no channel open take the per-op path. No other failure holds.
 - **A login** is the channel's argv up to the remote command (the ssh
   invocation, its options, port, key file, `<user>@<host>`) and the password,
   hashed. The remote's id is no part of it, so cards on one account share the

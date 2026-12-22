@@ -13,6 +13,8 @@ import assert from 'node:assert/strict';
 import { existsSync, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
 import { ChannelPool } from '../src/launcher/channel.mjs';
 import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
@@ -27,8 +29,9 @@ const DROPPED = 'kex_exchange_identification: Connection closed by remote host\r
 
 // `<dir>/master` is a live master, `<dir>/fail` the stderr every login fails
 // with, `<dir>/badpass` a password that is refused. `<dir>/slow` holds every
-// login back, `<dir>/hang` hangs a channel's and `<dir>/hangcheck` a control
-// check.
+// login back, `<dir>/hang` hangs a channel's (`<dir>/hangonce` the next one
+// only), `<dir>/delay` is how long each takes to open and `<dir>/hangcheck`
+// hangs a control check. `<dir>/opened` names each channel's card in turn.
 const standIn = (dir) => `#!/bin/sh
 CTL='${dir}'
 own=; check=
@@ -52,7 +55,10 @@ if [ -n "$own" ] || [ ! -e "$CTL/master" ]; then
   if [ -e "$CTL/fail" ]; then sleep 0.05; cat "$CTL/fail" >&2; exit 255; fi
 fi
 if [ -n "$own" ]; then
-  if [ -e "$CTL/hang" ]; then echo $$ >> "$CTL/hung"; exec sleep 30; fi
+  card=\${last##*CC_REMOTE=}
+  echo "\${card%%[!a-z]*}" >> "$CTL/opened"
+  if [ -e "$CTL/hang" ] || rm "$CTL/hangonce" 2>/dev/null; then echo $$ >> "$CTL/hung"; exec sleep 30; fi
+  [ -e "$CTL/delay" ] && sleep "$(cat "$CTL/delay")"
   mkdir "$CTL/opening" 2>/dev/null || echo overlap >> "$CTL/overlap"
   sleep 0.05
   rmdir "$CTL/opening" 2>/dev/null
@@ -320,7 +326,9 @@ test('a control check that does not answer releases the ops to their own exec', 
   const r = await rig(t, {}, { checkTimeoutMs: 300 });
   await r.set('fail', UNREACHABLE);
   await r.set('hangcheck');
+  const started = Date.now();
   await assert.rejects(r.run('true'), (e) => e.code === 'ENOREMOTE');
+  assert.ok(Date.now() - started < 3_000, `the injected limit, not the default: ${Date.now() - started} ms`);
   assert.deepEqual(await r.logins(), ['own', 'op']);
 });
 
@@ -398,4 +406,112 @@ test('a cancelled op during an open leaves the bucket able to open again', async
   assert.ok(await until(() => r.pool.stats().buckets === 0), 'and the bucket goes');
   assert.equal((await r.run('printf ok')).stdout.toString(), 'ok');
   assert.deepEqual(await r.logins(), ['own', 'own']);
+});
+
+// An op that holds its channel until `<dir>/gate` goes.
+const gated = (r) => `while [ -e '${r.at('gate')}' ]; do sleep 0.02; done; printf ok`;
+
+// PINS that a card growing does not keep another card on its login waiting for a
+// first channel.
+test('a card gets its first channel while another on the login is still growing', async (t) => {
+  const r = await rig(t, { waitMs: 900 });
+  await r.set('delay', '0.2');
+  await r.set('gate');
+  const growing = Array.from({ length: 4 }, () => r.as('alpha', gated(r)).catch(e => e.code));
+  const other = await r.as('beta', 'printf ok').then(a => a.stdout.toString(), e => e.code);
+  await r.clear('gate');
+  await Promise.all(growing);
+  assert.equal(other, 'ok');
+});
+
+// PINS the order of turns on one login: every card has a channel before any has
+// a second, and then they take turns.
+test('cards sharing a login open their channels in turn', async (t) => {
+  const r = await rig(t);
+  await r.set('gate');
+  const runs = CARDS.flatMap(id => Array.from({ length: 3 }, () => r.as(id, gated(r))));
+  assert.ok(await until(() => r.pool.stats().live === 9, 15_000), `full: ${r.pool.stats().live}`);
+  await r.clear('gate');
+  await Promise.all(runs);
+  const opened = await r.lines('opened');
+  for (const round of [0, 3, 6]) assert.deepEqual(opened.slice(round, round + 3).sort(), [...CARDS].sort(), opened.join(' '));
+});
+
+// PINS that nothing of a bucket with no use is kept, so a changed password
+// leaves no old one behind: after refused and unreachable opens only the live
+// channel's bucket remains, and no earlier plan is reachable.
+for (const [name, stderr] of [['refused', DENIED], ['unreachable', UNREACHABLE]]) {
+  test(`after ${name} opens with changed passwords only the bucket in use remains`, async (t) => {
+    const r = await rig(t);
+    const plans = [];
+    const channelPlan = r.transport.channelPlan.bind(r.transport);
+    r.transport.channelPlan = (...args) => {
+      const plan = channelPlan(...args);
+      plans.push({ password: args[0].password, ref: new WeakRef(plan) });
+      return plan;
+    };
+    await r.set('master');
+    await r.set('fail', stderr);
+    for (const password of ['one', 'two', 'three']) await r.run('true', { password });
+    await r.clear('fail');
+    await r.run('true', { password: 'four' });
+    assert.equal(r.pool.stats().buckets, 1);
+    setFlagsFromString('--expose-gc');
+    const gc = runInNewContext('gc');
+    // A WeakRef holds its target until the job that made or read it ends.
+    await new Promise(res => setTimeout(res, 20));
+    gc();
+    assert.deepEqual(plans.filter(p => p.password !== 'four' && p.ref.deref()).map(p => p.password), []);
+  });
+}
+
+// PINS that a failure to connect is every card's answer on the login, whatever
+// it says.
+for (const [name, stderr] of [['an unreachable host', UNREACHABLE], ['a dropped handshake', DROPPED]]) {
+  test(`three cards with ${name} and no master cost one login, and all get its answer`, async (t) => {
+    const r = await rig(t);
+    await r.set('fail', stderr);
+    const answers = await Promise.all(CARDS.map(id => r.as(id, 'true')
+      .then(a => [a.code, a.stderr], e => [e.code, e.message])));
+    assert.deepEqual(answers, Array(3).fill(answers[0]));
+    assert.deepEqual(await r.logins(), ['own']);
+  });
+}
+
+// PINS that a hung open passes the turn on when its watchdog ends it, whether
+// its op is still there or not.
+for (const cancelled of [false, true]) {
+  test(`a hung open hands the login to the next card at its limit (waiter cancelled: ${cancelled})`, async (t) => {
+    const r = await rig(t, { idleMs: 800 });
+    await r.set('hangonce');
+    const ac = new AbortController();
+    const first = r.as('alpha', 'printf a', {}, ac.signal).then(a => a.stdout.toString(), () => 'cancelled');
+    assert.ok(await until(async () => (await r.lines('hung')).length === 1));
+    if (cancelled) ac.abort();
+    const second = await r.as('beta', 'printf b');
+    assert.equal(second.stdout.toString(), 'b');
+    assert.equal(await first, cancelled ? 'cancelled' : 'a');
+    assert.deepEqual((await r.lines('opened')).slice(0, 2), ['alpha', 'beta']);
+    assert.equal(r.pool.stats().live, 1);
+  });
+}
+
+// PINS that a card whose last channel dies while another is logging in waits its
+// turn: no login beside that one, and its queued op is served.
+test('a card left with no channel while another logs in waits its turn and is served', async (t) => {
+  const r = await rig(t);
+  await r.as('beta', 'true');
+  await r.set('gate');
+  await r.set('slow');
+  const dies = r.as('beta', `${gated(r)}; kill -9 $PPID; exec cat`).then(() => 'ran', e => e.code);
+  const other = r.as('alpha', 'printf a');
+  assert.ok(await until(async () => (await r.logins()).length === 2), 'alpha is logging in');
+  const queued = r.as('beta', 'printf b');
+  await r.clear('gate');
+  assert.equal(await dies, 'ETRANSPORT');
+  assert.equal((await r.logins()).length, 2, 'no login beside the one under way');
+  await r.clear('slow');
+  assert.equal((await other).stdout.toString(), 'a');
+  assert.equal((await queued).stdout.toString(), 'b');
+  assert.deepEqual(await r.logins(), ['own', 'own', 'own']);
 });

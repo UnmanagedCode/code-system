@@ -335,8 +335,13 @@ export class ChannelPool {
   // A `login` → when its hold ends. Outside the buckets, which come and go.
   #holds = new Map();
   // The logins with an open in flight, for a plan with `serialOpen`: buckets of
-  // one login share it, so it is refused once whichever of them asked.
+  // one login share it, so it is refused once whichever of them asked. They take
+  // it in turns, numbered as they are taken (`#passTurn`).
   #logins = new Set();
+  #turns = 0;
+  // A bucket's key → its consecutive failed opens and when the next may be tried.
+  // Outside the buckets, so an empty one can go, with its plan, during a backoff.
+  #backoffs = new Map();
   // Aborted at `close()`: whatever a plan's `openFailed` started dies with it.
   #closing = new AbortController();
   #closed = false;
@@ -448,7 +453,8 @@ export class ChannelPool {
     const ch = this.#fresh(bucket);
     if (ch) return this.#carry(ch, opts, startedAt);
     if (bucket.channels.length === 0 && bucket.opening === 0
-      && (this.#now() < bucket.retryAt || this.#held(bucket))) {
+      && (this.#backingOff(bucket) || this.#held(bucket))) {
+      this.#sweep(bucket);
       this.#n.released += 1;
       return null;
     }
@@ -488,11 +494,18 @@ export class ChannelPool {
     if (!bucket) {
       bucket = {
         key, plan, login: plan.login ?? key,
-        cap: this.#maxPerTarget, channels: [], opening: 0, waiters: [], failures: 0, retryAt: 0,
+        cap: this.#maxPerTarget, channels: [], opening: 0, waiters: [], turn: 0,
       };
       this.#buckets.set(key, bucket);
     }
     return bucket;
+  }
+
+  // A BUCKET OF NO FURTHER USE IS DROPPED, and its plan with it, which carries a
+  // password: what must outlive it is in `#holds` and `#backoffs`.
+  #sweep(bucket) {
+    if (bucket.channels.length > 0 || bucket.opening > 0 || bucket.waiters.length > 0) return;
+    if (this.#buckets.get(bucket.key) === bucket) this.#buckets.delete(bucket.key);
   }
 
   // The one way an op reaches a channel, from `tryRun` or from the queue.
@@ -563,24 +576,28 @@ export class ChannelPool {
     this.#n.expired += 1;
     w.reject(new ProtocolError('ETIMEDOUT', `no held-open channel to this remote came free within`
       + ` ${this.#waitMs}ms (cap ${bucket.cap}, all busy); the operation did not run`));
+    this.#sweep(bucket);
   }
 
   #withdraw(bucket, w, queued = true) {
     if (queued && !this.#dequeue(bucket, w)) return;
     this.#n.withdrawn += 1;
     w.reject(Object.assign(new Error('operation was closed by the client'), { notStarted: true }));
+    this.#sweep(bucket);
   }
 
   // THE POOL CANNOT SERVE THIS BUCKET: no live channel and no open in flight.
   // Every waiter takes its own exec, whose failure the transport classifies. A
-  // bucket whose login another one is trying now is not stranded yet.
+  // bucket only waiting for its turn at a login is not stranded.
   #releaseIfStranded(bucket) {
-    if (bucket.channels.length > 0 || bucket.opening > 0 || this.#waitsItsTurn(bucket)) return;
+    if (bucket.channels.length > 0 || bucket.opening > 0) return;
+    if (this.#waitsItsTurn(bucket) && !this.#backingOff(bucket) && !this.#held(bucket)) return;
     for (const w of bucket.waiters.splice(0)) {
       this.#unhook(w);
       this.#n.released += 1;
       w.resolve(null);
     }
+    this.#sweep(bucket);
   }
 
   // HANDOFF, synchronous: while a waiter and a fresh idle channel both exist,
@@ -615,11 +632,6 @@ export class ChannelPool {
       ch.lingerTimer = null;
       this.#kill(ch, `idle for ${this.#lingerMs}ms`);
       this.#n.idleClosed += 1;
-      const b = ch.bucket;
-      if (b.channels.length === 0 && b.opening === 0 && b.waiters.length === 0 && this.#now() >= b.retryAt
-        && this.#buckets.get(b.key) === b) {
-        this.#buckets.delete(b.key);
-      }
     }, this.#lingerMs);
     ch.lingerTimer.unref?.();
   }
@@ -633,6 +645,18 @@ export class ChannelPool {
     this.#holds.set(login, this.#now() + CHANNEL_AUTH_HOLD_MS);
   }
 
+  #backingOff(bucket) {
+    return this.#now() < (this.#backoffs.get(bucket.key)?.until ?? 0);
+  }
+
+  #backOff(key) {
+    const { firstMs, maxMs } = this.#backoff;
+    const failures = (this.#backoffs.get(key)?.failures ?? 0) + 1;
+    // A count left alone for longer than the longest wait is forgotten.
+    for (const [other, b] of this.#backoffs) if (this.#now() >= b.until + maxMs) this.#backoffs.delete(other);
+    this.#backoffs.set(key, { failures, until: this.#now() + Math.min(firstMs * 2 ** (failures - 1), maxMs) });
+  }
+
   #waitsItsTurn(bucket) {
     return bucket.plan.serialOpen === true && this.#logins.has(bucket.login);
   }
@@ -644,7 +668,7 @@ export class ChannelPool {
   // refused once. Host processes stay bounded by the cap either way. Nothing opens while
   // the bucket backs off or its login is held.
   #grow(bucket) {
-    if (this.#closed || this.#now() < bucket.retryAt || this.#held(bucket)) return;
+    if (this.#closed || this.#backingOff(bucket) || this.#held(bucket)) return;
     const limit = bucket.channels.length === 0 || bucket.plan.serialOpen
       ? 1 : bucket.cap - bucket.channels.length;
     // A channel being probed will take a waiter, so it asks for no open.
@@ -654,22 +678,32 @@ export class ChannelPool {
       && bucket.channels.length + bucket.opening < bucket.cap) {
       bucket.opening += 1;
       const serial = bucket.plan.serialOpen === true;
-      if (serial) this.#logins.add(bucket.login);
+      if (serial) {
+        this.#logins.add(bucket.login);
+        bucket.turn = ++this.#turns;
+      }
       void this.#open(bucket).then(({ ch, failure }) => {
         bucket.opening -= 1;
-        if (serial) this.#logins.delete(bucket.login);
+        // The login is still this bucket's here, so what follows an open cannot
+        // take it again ahead of the others.
         if (ch) this.#opened(bucket, ch);
         else this.#openFailed(bucket, failure);
-        if (serial) this.#passTurn(bucket, failure);
+        if (!serial) return;
+        this.#logins.delete(bucket.login);
+        this.#passTurn(bucket, failure);
       });
     }
   }
 
-  // The other buckets of a login, after an open of it: what the open learnt is
-  // theirs too, and else it is their turn.
+  // AFTER AN OPEN OF A LOGIN, what it learnt is its other buckets' too, and else
+  // the login passes on: first to those with no channel at all, then to the one
+  // longest since its turn, and last back to the one that just had it. So no op
+  // waits on a card that is growing past its first channel.
   #passTurn(done, failure) {
-    for (const bucket of this.#buckets.values()) {
-      if (bucket === done || bucket.login !== done.login || bucket.waiters.length === 0) continue;
+    const others = [...this.#buckets.values()]
+      .filter(b => b !== done && b.login === done.login && b.waiters.length > 0)
+      .sort((a, b) => (a.channels.length > 0) - (b.channels.length > 0) || a.turn - b.turn);
+    for (const bucket of others) {
       if (failure?.final && bucket.channels.length === 0) {
         this.#answer(bucket, failure);
         continue;
@@ -677,11 +711,11 @@ export class ChannelPool {
       this.#grow(bucket);
       if (failure?.hold) this.#releaseIfStranded(bucket);
     }
+    this.#grow(done);
   }
 
   #opened(bucket, ch) {
-    bucket.failures = 0;
-    bucket.retryAt = 0;
+    this.#backoffs.delete(bucket.key);
     ch.ready = true;
     ch.idleSince = this.#now();
     bucket.channels.push(ch);
@@ -701,12 +735,12 @@ export class ChannelPool {
       // The hold stands in for the backoff.
       this.#hold(bucket.login);
     } else {
-      bucket.failures += 1;
-      const { firstMs, maxMs } = this.#backoff;
-      bucket.retryAt = this.#now() + Math.min(firstMs * 2 ** (bucket.failures - 1), maxMs);
+      this.#backOff(bucket.key);
     }
     if (failure?.final && bucket.channels.length === 0 && bucket.opening === 0) this.#answer(bucket, failure);
     else this.#releaseIfStranded(bucket);
+    // With no waiter left to release, as after a cancelled op.
+    this.#sweep(bucket);
   }
 
   // THE OPEN'S FAILURE IS EVERY WAITER'S ANSWER, shaped as the result of an exec
@@ -721,6 +755,7 @@ export class ChannelPool {
         code, stdout: Buffer.alloc(0), stderr: w.opts.collect ? stderr.toString('utf8') : '',
       });
     }
+    this.#sweep(bucket);
   }
 
   // A LOWERED CAP RETIRES IDLE CHANNELS ABOVE IT, on the remote's next op or the
@@ -1042,6 +1077,7 @@ export class ChannelPool {
       this.#grow(ch.bucket);
       this.#releaseIfStranded(ch.bucket);
     }
+    if (i !== -1) this.#sweep(ch.bucket);
   }
 }
 

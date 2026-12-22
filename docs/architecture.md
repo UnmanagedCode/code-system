@@ -1093,13 +1093,18 @@ each bucket holds at most the remote's cap: the record's `maxChannels`, else
   that. A plan with `serialOpen` (`ssh`, where each open is a login) has at most
   **one** open in progress per **login**, at any cap and across every bucket of
   that login: the live channels go on serving their queues, and a hung open holds
-  growth back until its watchdog ends it. When it ends, the other buckets of the
-  login get their turn, or what it learnt. An op that is withdrawn does not stop an open already under way; the
+  growth back until its watchdog ends it. When an open ends, whatever its result,
+  the other waiting buckets of the login get what it learnt, or else the login
+  **in turn** (`#passTurn`): those with no channel first, then the one longest
+  since its turn, and the bucket that just had it last. So no op waits on another
+  bucket's growth past its first channel. An op that is withdrawn does not stop an open already under way; the
   channel it yields closes after the ordinary linger.
 - **Open backoff** (`CHANNEL_OPEN_BACKOFF`): after the n-th consecutive failed
   open (spawn error, exit or close before ready, non-zero handshake, handshake
   watchdog) no open is attempted for `min(firstMs·2^(n-1), maxMs)`; a successful
-  open resets it. A channel *death* sets no backoff.
+  open resets it. A channel *death* sets no backoff. The count and the time are
+  kept by bucket key, not in the bucket; a failed open drops those expired for
+  longer than `maxMs`.
 - **A failed open the plan can read** (`openFailed`, asked only about a client
   that exited by itself). For `ssh`, exit 255 is a failure to connect, whatever
   stderr says. With **no live master** (checked only now) it is the answer of
@@ -1109,8 +1114,8 @@ each bucket holds at most the remote's cap: the record's `maxChannels`, else
   master they are released to run over it, and so they are when the check does
   not answer. A bucket with a live channel keeps its waiters for it either way.
 - **A refused login is held** for `CHANNEL_AUTH_HOLD_MS` in place of the
-  backoff: no channel is opened for that `login`, and its ops take the per-op
-  path. A `login` is how the account is dialled and with what credential, not the
+  backoff: no channel is opened for that `login`, and ops that find no channel
+  open take the per-op path. A `login` is how the account is dialled and with what credential, not the
   remote's id, so cards on one account share the hold. Holds are the pool's, so
   they outlive buckets, and setting one drops the expired.
 - **Release keeps `ENOREMOTE`.** A released op's own exec fails through
@@ -1122,8 +1127,9 @@ each bucket holds at most the remote's cap: the record's `maxChannels`, else
   only at dispatch. A queued op is bounded by `CHANNEL_WAIT_MS`, a dispatched
   one by the watchdog.
 - **Idle close** (`CHANNEL_LINGER_MS`): a channel idle with no waiter closes
-  itself, with **no warm minimum**; a bucket left with no channel, no open, no
-  waiter and no active backoff is deleted from the pool. The launcher cannot
+  itself, with **no warm minimum**; a bucket left with no channel, no open and no
+  waiter is deleted from the pool at once, its plan and so any password with it
+  (`#sweep`), whatever backoff or hold its key or login is under. The launcher cannot
   tell a quiet bucket from a stale one (a recreated container or a changed
   `user` is a new key), so a warm minimum would keep every stale bucket's shell
   alive for ever.
