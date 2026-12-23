@@ -24,6 +24,10 @@ import { makeNonce, shellQuote } from './fileops.mjs';
 import { TOKEN_VAR } from './kinds/reapscript.mjs';
 import { ProtocolError } from './protocol.mjs';
 import { SIGNAL_EXIT_BASE } from './completion.mjs';
+import { CHANNEL_CAP, channelCapOf, validateMaxChannels } from './pool.mjs';
+import { Scan } from './shell.mjs';
+
+export { CHANNEL_CAP, Scan, channelCapOf, validateMaxChannels };
 
 // THE OPERATOR'S ESCAPE HATCH AND THE CONFORMANCE SUITE'S OFF ARM. `=0` removes
 // the pool entirely rather than discouraging it, so the off arm really is
@@ -124,56 +128,6 @@ export const CHANNEL_OPEN_BACKOFF = Object.freeze({ firstMs: 1_000, maxMs: 30_00
 // The census's latency histogram, in ms. A percentile is reported as its
 // bucket's UPPER BOUND: bounded memory and a deterministic line.
 export const LATENCY_BUCKETS_MS = Object.freeze([1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, Infinity]);
-
-// THE BOUNDS OF A REMOTE'S CHANNEL CAP — how many channels one pool bucket, one
-// (container, user, remoteId), may hold. The operator sets it per remote as the
-// record's top-level `maxChannels`; absent means `default`.
-//
-// `default`: a single `sh` is strictly sequential, so without growth any
-// concurrency in cc's lookups would queue every op behind one channel. Four
-// idle shells per target is the same order as the transient exec clients the
-// per-op path creates and destroys. On `ssh` each is a login of its own, so its
-// plan opens them one at a time (`serialOpen`).
-//
-// `min` IS 1, NOT 0: `CODE_SYSTEM_CHANNEL=0` is the one off switch, and the
-// conformance suite's off arm rests on it being the only one.
-//
-// `max`: each channel holds one host process for its whole life (a docker CLI
-// or ssh client, or a node bridge for `agent`), and each agent channel also holds one
-// stream of the agent's `maxStreamsPerSession` (agent/agent.py `PROTOCOL`). The
-// ceiling sits well below that stream limit.
-export const CHANNEL_CAP = Object.freeze({ min: 1, default: 4, max: 16 });
-
-/**
- * THE STRICT CHECK, the REST front door's. `null` is "the default"; anything
- * else must be a whole number inside `CHANNEL_CAP`. A string such as `"8"` is
- * refused, never coerced.
- *
- * @returns {{ok:true, value:number|null}|{ok:false, error:string}}
- */
-export function validateMaxChannels(raw) {
-  if (raw === null) return { ok: true, value: null };
-  if (Number.isInteger(raw) && raw >= CHANNEL_CAP.min && raw <= CHANNEL_CAP.max) return { ok: true, value: raw };
-  return {
-    ok: false,
-    error: `maxChannels must be a whole number from ${CHANNEL_CAP.min} to ${CHANNEL_CAP.max},`
-      + ` or null for the default (${CHANNEL_CAP.default}); got ${JSON.stringify(raw)}`,
-  };
-}
-
-/**
- * THE LENIENT READ, the pool's: a stored value `validateMaxChannels` accepts,
- * else `fallback`. Absent and a hand-edited bad value share one rule — the card
- * is where a bad value gets loud (its edit form prefills it and Save refuses it).
- *
- * THIS GUARD IS LOAD-BEARING. Passed raw, an out-of-range number grows the
- * bucket past `CHANNEL_CAP.max`, and a non-number makes the cap arithmetic `NaN`,
- * so the bucket never opens a channel and every op waits out its wait.
- */
-export function channelCapOf(raw, fallback) {
-  const v = validateMaxChannels(raw ?? null);
-  return v.ok && v.value !== null ? v.value : fallback;
-}
 
 // How much of a stdin payload is handed to the channel at a time. It is not a
 // throughput knob — the whole payload could be written in one call — it is the
@@ -278,37 +232,6 @@ rc=$cc_rc; } 3>&2 2>/dev/null`);
   parts.push(`printf '\\n${END}-${nonce} %s\\n' "$rc"`);
   parts.push(`printf '\\n${END}-${nonce}\\n' >&2`);
   return `{ ${parts.join('; ')}; }\n`;
-}
-
-/**
- * Scans a stream for a needle, emitting everything before it, less one newline
- * directly in front of it, and holding back only the bytes that could still be a
- * partial match or that newline. Output is therefore STREAMED rather than
- * buffered, and memory is bounded by the needle rather than by the op's output
- * size.
- */
-export class Scan {
-  #needle;
-  #pending = Buffer.alloc(0);
-  seen = false;
-  rest = Buffer.alloc(0);
-
-  constructor(needle) { this.#needle = Buffer.from(needle, 'utf8'); }
-
-  /** @returns {Buffer} the bytes that are definitely not part of the needle */
-  push(chunk) {
-    const buf = this.#pending.length === 0 ? chunk : Buffer.concat([this.#pending, chunk]);
-    const i = buf.indexOf(this.#needle);
-    if (i !== -1) {
-      this.seen = true;
-      this.rest = buf.subarray(i + this.#needle.length);
-      this.#pending = Buffer.alloc(0);
-      return buf.subarray(0, i > 0 && buf[i - 1] === 0x0a ? i - 1 : i);
-    }
-    const keep = Math.min(buf.length, this.#needle.length);
-    this.#pending = buf.subarray(buf.length - keep);
-    return buf.subarray(0, buf.length - keep);
-  }
 }
 
 /** A fixed-bucket latency histogram; see `LATENCY_BUCKETS_MS`. */
