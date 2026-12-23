@@ -1354,6 +1354,8 @@ export function createSshTransport({ cli, env = process.env } = {}) {
           // What it left is closed too, also when it was cut short.
           await opening.catch(() => {});
           await closeMaster(argv0, config, controlPath, env);
+          // A connection that died left its socket, and no other pool uses this path.
+          await fs.rm(controlPath, { force: true });
         },
         plan: (token) => {
           const { command, stdinHead } = commandDelivery(remoteCommand([

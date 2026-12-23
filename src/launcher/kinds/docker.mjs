@@ -9,7 +9,7 @@
 // there is no docker-specific file-transfer code here and never should be.
 
 import { spawn } from 'node:child_process';
-import { asObject, execEnv, operand, operatorError } from './config.mjs';
+import { asObject, execEnv, operand } from './config.mjs';
 // The kill relay's far-side script is SHARED with `ssh`: identical mechanism,
 // identical reason (a far-side child is not this process's OS descendant).
 import { REAP_TAG, TOKEN_VAR, reapScriptFor, reapedCount } from './reapscript.mjs';

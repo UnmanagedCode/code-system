@@ -42,9 +42,9 @@ export function validateMaxChannels(raw) {
  * The lenient read of a stored value: one the check above refuses, as a hand edit can
  * leave, counts as absent.
  */
-export function channelCapOf(raw, fallback = CHANNEL_CAP.default) {
+export function channelCapOf(raw) {
   const v = validateMaxChannels(raw ?? null);
-  return v.ok && v.value !== null ? v.value : fallback;
+  return v.ok && v.value !== null ? v.value : CHANNEL_CAP.default;
 }
 
 const cancelled = (started) => Object.assign(new Error('operation was closed by the client'), { started });

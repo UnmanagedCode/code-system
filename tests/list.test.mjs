@@ -20,15 +20,16 @@ const asRoot = process.getuid() === 0;
 
 /**
  * @param {string} [o.find]  a script that stands in for `find`; `$FIND` is the real one
+ * @param {boolean} [o.alone]  the shell finds that stand-in and no other program
  */
-async function rig(t, shell, { find } = {}) {
+async function rig(t, shell, { find, alone = false } = {}) {
   const dir = await scratch(t);
   const bin = path.join(dir, 'bin');
   const root = path.join(dir, 'root');
   await fs.mkdir(bin);
   await fs.mkdir(root);
   if (find) await fs.writeFile(path.join(bin, 'find'), `#!/bin/sh\nFIND=${FIND}\n${find}\n`, { mode: 0o755 });
-  const { transport } = localKind(dir, { shell, before: `PATH=${quote(bin)}:$PATH; export PATH` });
+  const { transport } = localKind(dir, { shell, before: `PATH=${quote(bin)}${alone ? '' : ':$PATH'}; export PATH` });
   const pools = createPools({ transport, reap: async () => {}, silenceMs: 6_000 });
   t.after(() => pools.close());
   const run = (op) => pools.run({ remoteId: 'alpha', config: {}, maxChannels: 1 }, op);
@@ -179,6 +180,27 @@ bothShells('a child that vanished meanwhile is left out, and any other error fai
     const [listed, looked] = await r.list([{ path: r.root, list: true }, { path: r.at('child') }]);
     assert.deepEqual([brief(listed), listed.entry !== undefined, brief(looked)], [want, true, []], error);
   }
+});
+
+bothShells('no tool but find is needed to tell a listing error from vanished children', async (t, shell) => {
+  const gone = 'No such file or directory';
+  for (const [errors, want] of [
+    [[gone, gone], ['child']], [['Permission denied'], 'EACCES'],
+    [['Permission denied', gone], 'EACCES'], [[gone, 'Permission denied'], 'EACCES'],
+  ]) {
+    const find = complains(errors.join("\nfind: '/x/other': "));
+    const r = await rig(t, shell, { find, alone: true });
+    await fs.writeFile(r.at('child'), '');
+    const [listed] = await r.list([{ path: r.root, list: true }]);
+    assert.deepEqual([brief(listed), listed.entry !== undefined], [want, true], errors.join());
+  }
+});
+
+bothShells('a folder that is gone when its errors are asked for is an error, not an empty listing', async (t, shell) => {
+  const r = await rig(t, shell, { find: 'case " $* " in *" -prune "*) "$FIND" "$@"; rm -rf "${1%/.}"; exit 1 ;; esac\nexec "$FIND" "$@"' });
+  await fs.mkdir(r.at('dir'));
+  const [listed] = await r.list([{ path: r.at('dir'), list: true }]);
+  assert.deepEqual([listed.code, listed.children, listed.entry !== undefined], ['ENOENT', [], true]);
 });
 
 bothShells('a path that vanished meanwhile is absent, and the others are answered', async (t, shell) => {

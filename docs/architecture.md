@@ -894,6 +894,7 @@ surfaces.
 | `CODE_SYSTEM_ALLOW_HOST_KIND_UNFENCED` | `kinds/host.mjs` | permits `--kind host` with no `--remote` fence. **No shipped path sets it** |
 | `CODE_SYSTEM_FAKE_TRANSPORT` | `main.mjs` | module path for `--kind fake`. Tests only |
 | `CODE_SYSTEM_FAKE_REAP_LOG` | `tests/fakeTransport.mjs` | file the fake transport appends each `reap` to, so the shutdown tests can prove the relay ran. Tests only |
+| `CODE_SYSTEM_FAKE_SHELL_OPENS` | `tests/fakeTransport.mjs` | directory in which each file shell of the fake transport leaves one file as it opens, so a test can count them. Tests only |
 | `CODE_SYSTEM_FAKE_PTY` | `tests/fakeTransport.mjs` | `=1` gives `--kind fake` a `ptyPlan`, so terminals are drivable with no docker. Tests only |
 | `CODE_SYSTEM_FAKE_PTY_MODE` / `CODE_SYSTEM_FAKE_PTY_GATE` / `CODE_SYSTEM_FAKE_PTY_RELAY` | `tests/fakeTransport.mjs` | the fake terminal's seams: its `ptyMode`; hold the trampoline until a file exists; turn on the resize relay. Tests only |
 | `CODE_SYSTEM_FAKE_STDIN_CUT` | `tests/fakeTransport.mjs` | `=<n>` ends the first payload in each file shell after `n` bytes (`tests/cutTransport.mjs`), so a transfer cut mid-way is drivable through the launcher. Tests only |

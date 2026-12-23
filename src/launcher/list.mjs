@@ -13,7 +13,7 @@
 //   d start                 a drive to add to the listing of `/`
 //   r, then records         `RECORD`, from the one `find`
 //   e status                its exit status
-//   f start error           a folder it could not list
+//   f start there error     a folder it could not list; `there` is empty if it is gone
 //   the done mark           nothing was cut
 //
 // They are read as latin1, so names stay the bytes they are.
@@ -90,15 +90,15 @@ r=0
 set +f
 printf 'e\\0%s\\0' "$r"`;
 
-// After a failed `find`, each folder is asked again for its errors alone. What says only
-// that an entry has vanished, in a folder still there, is no failure of the listing.
+// After a failed `find`, each folder is asked again for its errors alone. `listingError`
+// says which of them count.
 const RECHECK = `if [ "$r" != 0 ]; then
   for d do
     case $d in */.) ;; *) continue ;; esac
     e=$(LC_ALL=C find "$d" -mindepth 1 -maxdepth 1 -printf '%.0s' 2>&1); r=$?; ran
     [ "$r" != 0 ] || continue
-    if [ -d "$d" ]; then e=$(printf '%s\\n' "$e" | LC_ALL=C grep -v ': No such file or directory$') || continue; fi
-    printf 'f\\0%s\\0%s\\0' "$d" "$e"
+    there=; [ ! -d "$d" ] || there=1
+    printf 'f\\0%s\\0%s\\0%s\\0' "$d" "$there" "$e"
   done
 fi`;
 
@@ -123,6 +123,14 @@ const failure = (error) => ({
   code: classifyStderr(error.slice(error.lastIndexOf(': ') + 1)),
   message: bytes(error).toString('utf8'),
 });
+
+// What says only that an entry has vanished, in a folder still there, is no failure of the
+// listing: null when nothing else was said.
+function listingError(there, error) {
+  if (!there) return error;
+  const lines = error.split('\n').filter((line) => !line.endsWith(': No such file or directory'));
+  return lines.length > 0 ? lines.join('\n') : null;
+}
 
 function entryOf({ type, perms, size, time, link }) {
   const t = /^(-?)(\d+)(?:\.(\d+))?$/.exec(time);
@@ -175,7 +183,9 @@ function parseFields(stdout, mark) {
   const failed = new Map();
   while (at < fields.length) {
     if (next() !== 'f') throw unreadable('it has an unknown part');
-    failed.set(next(), next());
+    const [start, there, words] = [next(), next(), next()];
+    const error = listingError(there, words);
+    if (error !== null) failed.set(start, error);
   }
   return { heads, drives, found, status, failed };
 }
@@ -183,21 +193,20 @@ function parseFields(stdout, mark) {
 /**
  * Look up, or look up and list, each of `paths`.
  *
- * @param {(op:{script:string, signal?:AbortSignal|null}) => Promise<{code:number, stdout:Buffer, stderr:string}>} run
+ * @param {(op:{script:string}) => Promise<{code:number, stdout:Buffer, stderr:string}>} run
  * @param {object} o
  * @param {{path:string, list?:boolean}[]} o.paths  absolute, handed on as they are
  * @param {number} [o.maxEntries]
  * @param {boolean} [o.mayBeWindows]  whether a listing of `/` is to be completed
- * @param {AbortSignal|null} [o.signal]
  * @returns {Promise<{entry?:object, children:object[], over?:true, code?:string, message?:string}[]>}
  *   one answer per path, in order, in the words of §6.1's frames; rejects when there is
  *   no answer for all of them
  */
-export async function listEntries(run, { paths, maxEntries, mayBeWindows = false, signal = null }) {
+export async function listEntries(run, { paths, maxEntries, mayBeWindows = false }) {
   const requests = paths.map(({ path, list }) => (list && ROOT.test(path) ? ROOT_REQUEST : `${list ? 'L' : 'S'}${path}`));
   const mark = doneMark(makeNonce());
   const drives = mayBeWindows && requests.includes(ROOT_REQUEST);
-  const res = await run({ script: buildListScript(requests, { maxEntries, drives, mark }), signal });
+  const res = await run({ script: buildListScript(requests, { maxEntries, drives, mark }) });
   if (res.code !== 0) throw Object.assign(unreadable(res.stderr.trim() || `exit ${res.code}`), { exitCode: res.code, stderr: res.stderr });
 
   const { heads, drives: added, found, status, failed } = parseFields(res.stdout, mark);

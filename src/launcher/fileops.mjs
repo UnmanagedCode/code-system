@@ -102,7 +102,7 @@ function stagingName() {
 // EVERY SCRIPT RUNS IN A HELD SHELL (shell.mjs), whose next operation must find it as it
 // was: one that exits or exports brings a subshell of its own.
 
-export function buildReadScript({ path, offset = 0, length = null, maxBytes = MAX_FILE_BYTES, nonce = makeNonce() }) {
+export function buildReadScript({ path, offset = 0, length = null, nonce = makeNonce() }) {
   const p = shellQuote(path);
   const off = Number.isFinite(offset) ? Math.max(0, Math.trunc(offset)) : 0;
   const wantExpr = length === null || length === undefined
@@ -126,7 +126,7 @@ export function buildReadScript({ path, offset = 0, length = null, maxBytes = MA
     'mode=$1; size=$2',
     wantExpr,
     // Refused BEFORE a byte is transferred.
-    `if [ "$want" -gt ${maxBytes} ]; then ${refuse('EFBIG', `%s bytes requested, above the ${maxBytes}-byte protocol cap`, '"$want"')}; fi`,
+    `if [ "$want" -gt ${MAX_FILE_BYTES} ]; then ${refuse('EFBIG', `%s bytes requested, above the ${MAX_FILE_BYTES}-byte protocol cap`, '"$want"')}; fi`,
     `printf '${STAT_TAG} %s %s %s\\n' "$mode" "$size" "$want"`,
     // Nothing follows the pipeline, so the script's status is `base64`'s own.
     `if [ "$want" -gt 0 ]; then { printf '${mark}'; tail -c +${off + 1} -- "$p" && printf '${mark}'; }`

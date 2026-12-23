@@ -55,6 +55,18 @@ test('a socket whose connection died is cleared, and one new login serves the ne
   assert.deepEqual(await r.logins(), ['master', 'master']);
 });
 
+test('closing after the connection died leaves no socket behind', async (t) => {
+  const r = await sshRig(t);
+  await r.run('true');
+  const [socket] = r.sockets();
+  const master = Number(await fs.readFile(socket, 'utf8'));
+  process.kill(master, 'SIGKILL');
+  await until(() => !alive(master), 'the connection to die');
+  assert.deepEqual(r.sockets(), [socket]);
+  await Promise.all(r.pools.close());
+  assert.deepEqual(r.sockets(), []);
+});
+
 test('an unreachable host is ENOREMOTE after one try, and is tried again', async (t) => {
   const r = await sshRig(t);
   await r.set('fail', UNREACHABLE);
