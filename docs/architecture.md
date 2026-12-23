@@ -1090,6 +1090,8 @@ terminals share, because the server's `MaxSessions` counts sessions per connecti
 **Limits**
 
 - A remote that goes silent fails its operations after `SILENCE_MS`.
+- The first operation after `IDLE_CLOSE_MS` without one pays for opening a shell, and on ssh
+  for a login.
 - ssh takes about 2 MiB ahead of the far side, so an upload slower than about 70 kB/s can
   reach that limit too.
 - With every shell busy at the server's `MaxSessions`, an operation that arrives starts one
