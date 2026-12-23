@@ -349,7 +349,6 @@ compares it against a manifest. `tests/ccCheckout.mjs` holds everything it
 shares with the `host` runner: the `CC_CHECKOUT` gate, the drift check, the
 spawn, and the parse. `tests/boundConformanceFixture.mjs` owns identity;
 `tests/boundConformanceExpectations.mjs` owns the manifest;
-`tests/launcherDiagnostics.mjs` reads the launcher's own stderr back;
 `tests/boundconformance.test.mjs` covers the pure halves of all three in
 `npm test`, with no docker.
 
@@ -499,7 +498,7 @@ CC_CHECKOUT=/path/to/code-conductor npm run conformance:agent
 `tests/conformance-agent.mjs` starts a broker on `127.0.0.1:0` over a scratch
 store, a real `agent.py` on this machine, seeds an enabled `agent` record, waits
 for it to read connected, probes the tooling baseline through it, then runs
-cc's suite through `--kind agent` on both channel arms. Because the agent runs
+cc's suite through `--kind agent`. Because the agent runs
 locally, filesystem identity and the PID namespace are shared **by
 construction** — nothing to prove, unlike the docker rig. It **refuses to run
 as root** (cc's EACCES rows) and fails if the agent session did not survive the
@@ -509,9 +508,8 @@ Its manifest, `tests/agentConformanceExpectations.mjs`, was **filled from a
 measured run**: each entry quotes the assertion that failed and cites the code
 forcing it, checked by the same `validateExpectations` / `compareOutcomes` /
 `checkTotal` as docker's, and `tests/boundconformance.test.mjs` pins it against
-the captured report (`tests/fixtures/agentSpecReport.txt`). The outcome table is
-identical on both arms. Against docker's manifest it differs by three passing
-rows, each the kind's own doing: the terminal's exit signal (`ptyMode: 'exec'`),
+the captured report (`tests/fixtures/agentSpecReport.txt`). Against docker's manifest it differs by passing
+rows alone, each the kind's own doing: the terminal's exit signal (`ptyMode: 'exec'`),
 `exec NEVER rejects` (the never-started message is the streamed stderr) and
 input credit (`PROTOCOL.ptyInputWindowBytes`).
 
@@ -1076,7 +1074,9 @@ terminals share, because the server's `MaxSessions` counts sessions per connecti
 - Its ControlPath is `f<nonce>` in the directory of the others, new for every pool. It is
   opened by the steps `connect` uses (`openMaster`), closed with the pool, and ended by
   `ControlPersist` if the launcher is killed.
-- `FILE_KEEPALIVE` ends the connection of a remote that went silent, after about a minute.
+- `FILE_KEEPALIVE` ends the connection of a remote that went silent: ssh gives up one
+  interval after the last of its unanswered keep-alives, 60 s after the last byte it
+  received, so 45 to 60 s after the remote fell silent.
   An operation started before that can also wait `SILENCE_MS` and fail.
 - `ProxyCommand=false` on every file shell: when the server refuses another session, ssh
   would log in by itself; with this it fails at once. So a cap above `MaxSessions` gives
@@ -1696,15 +1696,11 @@ Runs cc's own `tests/systems-protocol-conformance.test.mjs` against
 fakes conformance. It skips cleanly when `CC_CHECKOUT` is unset, so `npm test`
 needs nothing but Node.
 
-**It runs `tests/protocol-constants.test.mjs` and the derivation drift guard
-(`tests/cc-derivations.test.mjs`) first**, with `CC_CHECKOUT` in their
-environment, and aborts before launching the battery if either fails. That test's
-gated half parses cc's `src/systems/protocol.ts` and catches constant drift; it
-had been skipping silently since it was written, because nothing in `npm test`
-sets the variable — which is how a stale `EBUSY` outlived cc removing it. The
-claim itself now also lives in the file's **ungated** test as a literal
-`deepEqual`, so a re-added or reordered code reds a plain `npm test` with no
-checkout at all, and the gated test is pure drift detection.
+**It runs `tests/protocol-constants.test.mjs` first**, with `CC_CHECKOUT` in its
+environment, and aborts before launching the battery if it fails. The gated half
+of that file parses cc's `src/systems/protocol.ts` and catches a constant that
+differs; the ungated half pins the values as literals, so a changed mirror reds a
+plain `npm test` with no checkout at all.
 
 ```sh
 CC_CHECKOUT=/path/to/code-conductor \
@@ -1713,16 +1709,6 @@ CC_CHECKOUT=/path/to/code-conductor \
 
 The **bound** run: the same battery, unedited, against `--kind docker` over a
 container that shares this process's filesystem.
-
-**It runs TWICE, once per channel arm.** The script re-spawns *itself* with
-`CODE_SYSTEM_CHANNEL=1` and then `=0` — a separate process per arm, which
-sidesteps its module-scope singletons (`suiteRun`, `cleanups`, the memoised
-`teardownRun`, `resolveDockerCli`'s memo) rather than resetting them. **Both arms
-compare to the one manifest** in `tests/boundConformanceExpectations.mjs`: the
-invariant is that the held-open channel changes no observable outcome, so any
-divergence between the arms is a failure and the off arm is today's behaviour
-unchanged. `npm run conformance` (host kind) is unaffected — `host` offers no
-channel.
 
 Four inputs, all required:
 `CC_CHECKOUT` (a clone of the pin), a reachable daemon, `CODE_SYSTEM_DOCKER`
@@ -1735,15 +1721,15 @@ reached the shipped `docker` transport under the battery's own fixtures. The
 rows that pass without exercising any provider of ours are named in
 `.wiki/gotchas/bound-conformance.md`; the run's own summary line gives the split.
 
-**And what the channel carried while doing it**: each launcher prints one
-`final` census line at shutdown (cc launches a provider per connection), and the
-runner sums them per arm, with no admission-drift alarm. The channel-off arm reports no
-census and produces the same outcome table.
+**What the launchers wrote to stderr** is printed after the battery, each line
+once, as `launcher said — …`: cc shows it only inside an `ETRANSPORT` message. It is
+there to read and decides nothing.
 
 **The rows that do not pass, in buckets** — each row is an `EXPECTED` entry in
 `tests/boundConformanceExpectations.mjs`, with its cause:
 
-1. **Skips**, the `IS_REFERENCE_PROVIDER` set every third-party run skips.
+1. **Skips**, the `IS_REFERENCE_PROVIDER` set every third-party run skips, the
+   absent-behaviour rows of `remoteListing` and `listEntries` among them.
 2. **Structural failures** — the capability rows and the flag rows above, whose
    causes are in the section that names them. These are the price of decisions
    this tree has locked.
@@ -1765,9 +1751,7 @@ census and produces the same outcome table.
 
 All of them are enforced by `tests/boundConformanceExpectations.mjs` — anything not
 listed there must pass, a listed row that starts passing is red, and the run's
-total is pinned absolutely so a row vanishing from the suite is red too. A
-**fourth** guard reads a surface cc never shows: the launcher's own stderr, where
-an admission-drift alarm reds the arm.
+total is pinned absolutely so a row vanishing from the suite is red too.
 
 ## The docker invocation resolver
 

@@ -13,7 +13,7 @@
 // `classifyFailure`. This run MEASURES that residue for `docker` under the
 // battery's own fixtures instead of generalising to it.
 //
-// IT CANNOT BE GREEN, and that is the deliverable, not a defect: eight rows have
+// IT CANNOT BE GREEN, and that is the deliverable, not a defect: some rows have
 // causes that are ours and deliberate. tests/boundConformanceExpectations.mjs is
 // the manifest of exactly which, with the code that forces each — and ANYTHING
 // NOT IN IT MUST PASS, including a row that starts passing.
@@ -27,43 +27,18 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { PROBE_SCRIPT, parseProbeOutput } from '../src/baseline.mjs';
-import { CHANNEL_ENV, channelEnabled } from '../src/launcher/channel.mjs';
 import { createTransport } from '../src/launcher/kinds/index.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import { LAUNCHER_MAIN } from '../src/paths.mjs';
 import { makeRecord, writeRemote } from '../src/store.mjs';
 import {
-  CC_FILE_KILL_MS, REPO_ROOT, assertNoDrift, checkTally, checkoutOrSkip, parseSpecReport, spawnSuite,
+  CC_FILE_KILL_MS, REPO_ROOT, assertNoDrift, checkTally, checkoutOrSkip, linesOf, parseSpecReport, spawnSuite,
 } from './ccCheckout.mjs';
 import { EXPECTED, checkTotal, compareOutcomes } from './boundConformanceExpectations.mjs';
 import { IdentityError, proveIdentity, resolveHostPath } from './boundConformanceFixture.mjs';
-import { readLauncherDiagnostics } from './launcherDiagnostics.mjs';
 import { SKIP_REASON, resolveDockerCli, run, withContainer } from './dockerFixture.mjs';
 
-// ── THE TWO ARMS ────────────────────────────────────────────────────
-//
-// The invariant card 2026-0021 has to hold is that the held-open channel
-// changes NO observable outcome, so both arms are compared to the ONE shipped
-// manifest: any divergence between them is a failure, and the off arm is
-// today's behaviour unchanged.
-//
-// EACH ARM IS ITS OWN PROCESS, re-spawned from this file rather than `main()`
-// being called twice. That sidesteps this module's scope-level singletons
-// entirely — `suiteRun`, `cleanups`, the memoised `teardownRun`, and
-// `resolveDockerCli`'s per-environment memo — none of which is written to be
-// reused inside one run.
-const ARM_FLAG = '--arm';
-const ARMS = [
-  { name: 'on', channel: '1' },
-  { name: 'off', channel: '0' },
-];
-
-const armName = (() => {
-  const i = process.argv.indexOf(ARM_FLAG);
-  return i === -1 ? null : String(process.argv[i + 1] ?? '');
-})();
-
-const SCRIPT = armName === null ? 'conformance:docker' : `conformance:docker[channel=${armName}]`;
+const SCRIPT = 'conformance:docker';
 
 // The wall clock at which this run stops being comfortably inside cc's per-file
 // hang guard (`CC_FILE_KILL_MS`, mirrored and drift-checked in ccCheckout.mjs).
@@ -332,12 +307,9 @@ async function main() {
   //
   // No host-kind guard variables either: this is the shipped `docker` kind.
   //
-  // THE LAUNCHER'S STDERR IS REDIRECTED TO A FILE OF THIS ARM'S OWN, because
-  // otherwise nothing in this repo can observe it on a real run: cc's
-  // ProviderConnection spawns the provider with piped stdio and drains stderr
-  // into a BOUNDED TAIL it prints only inside an ETRANSPORT message, so a
-  // launcher that exits cleanly has its diagnostics discarded — the admission
-  // drift alarm included, and an alarm nobody can hear is not an alarm.
+  // THE LAUNCHER'S STDERR IS REDIRECTED TO A FILE, because cc drains it into a
+  // BOUNDED TAIL it prints only inside an ETRANSPORT message, so what a launcher
+  // that exits cleanly reported there (a failed reap, say) is discarded.
   //
   // `exec` REPLACES THE SHELL, so the launcher keeps the pid and the position in
   // the process tree that cc's kill and this file's watchdogs address, and
@@ -345,10 +317,7 @@ async function main() {
   // log path rides as `$1` rather than being interpolated into the `-c` string,
   // so a scratch path is never shell syntax.
   //
-  // One file per arm, appended to by every launcher cc spawns during it, and
-  // read back in full after the battery — which is strictly more than the tail
-  // it replaces. The trade is that cc's own ETRANSPORT messages no longer quote
-  // a stderr tail, so the digest below is printed unconditionally.
+  // Every launcher cc spawns appends to it; it is printed after the battery.
   const launcherLog = path.join(storeRoot, 'launcher-stderr.log');
   const provider = JSON.stringify([
     '/bin/sh', '-c', 'log=$1; shift; exec "$@" 2>>"$log"', 'sh', launcherLog,
@@ -388,26 +357,13 @@ async function main() {
 
   // ── 6. parse, compare, report ────────────────────────────────────
   const report = parseSpecReport(out);
-  // FOUR INDEPENDENT GUARDS, and they catch different things. `checkTotal` is
+  // THREE INDEPENDENT GUARDS, and they catch different things. `checkTotal` is
   // the ABSOLUTE one: the other two reporter guards are relative to what the run
   // reported, so a row that vanished from the suite moves the tally and the
-  // parse together and is invisible to both. The fourth reads a surface cc never
-  // shows at all — see the launcher-stderr redirect above.
+  // parse together and is invisible to both.
   const parseProblems = checkTally(report);
   const sizeProblems = checkTotal(report.tally);
   const problems = compareOutcomes(report.tests);
-  // A FOURTH GUARD, and the only one reading a surface cc never shows: the
-  // launcher's own stderr.
-  //
-  // `expectCensus` uses THE LAUNCHER'S OWN PREDICATE over the same variable the
-  // arm exported, so the runner cannot disagree with the launchers it spawned
-  // about whether a pool was built — and an on-arm whose log holds no census at
-  // all reds instead of reporting a drift-free run it has no evidence for.
-  const diag = readLauncherDiagnostics(
-    await fs.readFile(launcherLog, 'utf8').catch(() => ''),
-    { expectCensus: channelEnabled(process.env) },
-  );
-
   log('');
   log(`${SCRIPT}: ${report.tally.pass ?? '?'} pass / ${report.tally.fail ?? '?'} fail`
     + ` / ${report.tally.skipped ?? '?'} skip of ${report.tally.tests ?? '?'}`
@@ -430,12 +386,7 @@ async function main() {
         + (sharedPidNs ? ' (shared PID namespace: the same process)' : ' (NOT shared: cc SIGKILLed this)'));
     }
   }
-  log(`${SCRIPT}: launcher said — ${diag.sessions} session(s) reported a channel census:`
-    + ` carried ${diag.carried} of ${diag.admitted} admitted ops on ${diag.channels} channels,`
-    + ` released ${diag.released} to their own exec, ${diag.expired} wait(s) expired,`
-    + ` ${diag.fellBack} short form(s) fell back`
-    + `; ${diag.drift.length} admission-drift alarm(s)`);
-  for (const line of diag.other) log(`${SCRIPT}: launcher said — ${line}`);
+  for (const line of await linesOf(launcherLog)) log(`${SCRIPT}: launcher said — ${line}`);
   log(`${SCRIPT}: ${EXPECTED.length} rows are expected not to pass`
     + ` (${EXPECTED.filter(e => e.outcome === 'skip').length} skip, `
     + `${EXPECTED.filter(e => e.outcome === 'fail').length} fail) — see`
@@ -447,56 +398,14 @@ async function main() {
   for (const p of parseProblems) console.error(`${SCRIPT}: PARSE — ${p}`);
   for (const p of sizeProblems) console.error(`${SCRIPT}: SIZE — ${p}`);
   for (const p of problems) console.error(`${SCRIPT}: ${p.kind.toUpperCase()} — ${p.name}\n      ${p.message}`);
-  for (const p of diag.problems) console.error(`${SCRIPT}: LAUNCHER — ${p}`);
 
-  if (parseProblems.length || sizeProblems.length || problems.length || diag.problems.length) {
-    console.error(`\n${SCRIPT}: FAILED — the run did not match the manifest, or the launcher`
-      + ' reported a condition no outcome in the battery can show');
+  if (parseProblems.length || sizeProblems.length || problems.length) {
+    console.error(`\n${SCRIPT}: FAILED — the run did not match the manifest`);
     return 1;
   }
-  // THE VERDICT NAMES ONLY WHAT THIS ARM COULD OBSERVE. With the channel off no
-  // pool is built, so `admits` is never consulted and the drift alarm cannot
-  // fire — claiming it was silent there would assert a fact the arm has no
-  // evidence for, which is the failure the census check above exists to catch.
-  log(`\n${SCRIPT}: OK — every unlisted row passed, every listed row produced exactly its`
-    + ' recorded outcome' + (diag.sessions > 0
-      ? `, and ${diag.sessions} launcher sessions reported a census with no admission-drift alarm`
-      : ' (channel off: no pool, so no admission table to drift)'));
+  log(`\n${SCRIPT}: OK — every unlisted row passed, every listed row produced exactly its recorded outcome`);
   return 0;
 }
-
-/**
- * THE DRIVER. Runs this same file once per arm, inheriting stdio so the whole
- * output is watchable, and fails if EITHER arm fails.
- */
-async function runArms() {
-  const { spawn } = await import('node:child_process');
-  let worst = 0;
-  for (const arm of ARMS) {
-    console.log(`\n================ conformance:docker — channel ${arm.name}`
-      + ` (${CHANNEL_ENV}=${arm.channel}) ================\n`);
-    const child = spawn(process.execPath, [process.argv[1], ARM_FLAG, arm.name], {
-      stdio: 'inherit',
-      // The launcher is spawned by cc's runner, which is spawned by the arm, and
-      // both inherit this — so setting it here is what reaches the provider.
-      env: { ...process.env, [CHANNEL_ENV]: arm.channel },
-    });
-    const forward = (sig) => { try { child.kill(sig); } catch { /* gone */ } };
-    for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, forward);
-    const status = await new Promise(r => child.on('close', (c, sg) => r(sg ? 1 : (c ?? 1))));
-    for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.removeListener(sig, forward);
-    console.log(`\nconformance:docker: channel ${arm.name} arm exited ${status}`);
-    if (status !== 0) worst = status;
-    // A SKIPPED arm skips the other too: the gates (a daemon, CC_CHECKOUT) are
-    // the same for both, and a second identical skip line says nothing.
-    if (status === 0 && !process.env.CC_CHECKOUT?.trim()) break;
-  }
-  return worst;
-}
-
-if (armName === null) {
-  process.exitCode = await runArms();
-} else {
 
 let code = 1;
 try {
@@ -519,5 +428,3 @@ try {
 // exiting outright can truncate the verdict lines above — which are the whole
 // output an operator reads.
 process.exitCode = code;
-
-}

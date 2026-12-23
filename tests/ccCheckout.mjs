@@ -15,7 +15,7 @@
 // edited. Editing it is how a provider fakes conformance.
 
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -99,6 +99,12 @@ export function spawnSuite(checkout, env, { stdio, detached = false }) {
     stdio,
     detached,
   });
+}
+
+/** What the launchers of a run wrote to stderr, each line once: cc spawns one per connection. */
+export async function linesOf(file) {
+  const text = await fs.readFile(file, 'utf8').catch(() => '');
+  return [...new Set(text.split('\n').map((l) => l.trim()).filter(Boolean))];
 }
 
 // ── Reading what cc's runner prints ──────────────────────────────────

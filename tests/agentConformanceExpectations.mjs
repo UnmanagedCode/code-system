@@ -2,15 +2,14 @@
 // cc's conformance suite that does not pass against `--kind agent`, with the
 // cause that FORCES it. FILLED FROM A MEASURED RUN, never by analogy with
 // docker's manifest: each name, skip reason and failing assertion below was
-// read off the agent run's own output, identical on both channel arms. Same
-// rules, same checker (boundConformanceExpectations.mjs `validateExpectations`):
+// read off the agent run's own output. Same rules, same checker (boundConformanceExpectations.mjs `validateExpectations`):
 // a verbatim name, a skip's verbatim reason, and a cause citing the code or the
 // spec section behind it.
 
 import { validateExpectations } from './boundConformanceExpectations.mjs';
 
 // The battery's size at the pin this manifest was measured against.
-export const EXPECTED_AGENT_TOTAL = 93;
+export const EXPECTED_AGENT_TOTAL = 102;
 
 const CC_SIDE_ONLY =
   'cc-side fixture, pinned to the reference provider: asserts what CC does, not what a provider does';
@@ -25,6 +24,7 @@ const FLAG_ROWS = [
   'listRemotes enumerates exactly the configured targets; an unconfigured id refuses ENOREMOTE',
   'listRemotes is one id among many: answered beside an in-flight exec, never disturbing it',
   'bound views share their provider\'s terminal cap, and each terminal runs on its own remote',
+  'listEntries for an unknown remote is an id-addressed ENOREMOTE',
 ];
 
 /** @type {{name:string, outcome:'skip'|'fail', reason?:string, cause:string}[]} */
@@ -50,6 +50,13 @@ export const EXPECTED_AGENT = [
     reason: 'a provider that does not advertise a capability may ignore its frame (§2); the reference provider refuses it',
     cause: 'reference-only (systems-protocol.md §2): src/launcher/kinds/agent.mjs always advertises'
       + ' remoteListing, so this provider has no absent-behaviour for the row to observe.',
+  },
+  {
+    name: 'a provider without listEntries refuses it EUNSUPPORTED, id-addressed',
+    outcome: 'skip',
+    reason: 'a provider that does not advertise a capability may ignore its frame (§2); the reference provider refuses it',
+    cause: 'reference-only (systems-protocol.md §2): src/launcher/main.mjs always advertises listEntries,'
+      + ' so this provider has no absent-behaviour for the row to observe.',
   },
   {
     name: 'CC_CONFORMANCE_REMOTE_ID binds the fixture handle, and an explicit remoteId still wins',
