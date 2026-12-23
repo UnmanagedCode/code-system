@@ -64,7 +64,7 @@ export const DEFAULT_KILL_GRACE_MS = 100;
 // `listRemotes` is a request frame too, and DELIBERATELY ABSENT: it carries no
 // `remoteId`, and routing it would refuse it ENOREMOTE for naming none, which
 // §2.2 forbids. session.mjs answers it beside `describeRemote`, unrouted.
-export const REQUEST_FRAMES = new Set(['exec', 'readFile', 'writeFile', 'describeRemote']);
+export const REQUEST_FRAMES = new Set(['exec', 'readFile', 'writeFile', 'describeRemote', 'listEntries']);
 
 // The frame types whose meaning IS their payload, so a bad payload is a bad
 // frame.

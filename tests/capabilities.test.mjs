@@ -20,7 +20,7 @@ import { FAKE_TRANSPORT, Launcher, tempStore } from './helpers.mjs';
 // cc's `Capabilities` interface, verbatim (`src/systems/protocol.ts`). A
 // missing key is false; an unknown key is ignored — so an extra key would be a
 // field with no reader.
-const CAPABILITY_KEYS = ['processGroupSignal', 'pty', 'remoteDescriptors', 'remoteListing', 'remotes'];
+const CAPABILITY_KEYS = ['listEntries', 'processGroupSignal', 'pty', 'remoteDescriptors', 'remoteListing', 'remotes'];
 
 // THIS HOST's answer to "can the pty helper run here", asked independently of
 // the launcher's own probe: the same import line, the same interpreter name.
@@ -50,6 +50,7 @@ for (const kind of ['docker', 'ssh', 'agent']) {
       remoteDescriptors: true,
       remoteListing: true,
       pty: HOST_PTY,
+      listEntries: true,
     });
     assert.match(hs.provider, new RegExp(`^code-system-${kind}/\\S+$`));
   });

@@ -9,7 +9,7 @@ import {
   REGISTERED_KINDS, createTransport, hasChannelPool, isKnownKind, kindDescriptors, mergeSecrets, mirrorsByDefault,
   unknownKindMessage,
 } from './launcher/kinds/index.mjs';
-import { validateMaxChannels } from './launcher/channel.mjs';
+import { validateMaxChannels } from './launcher/pool.mjs';
 import { handle } from './mcp.mjs';
 import { DEFAULT_MIRROR, validateMirror } from './mirror.mjs';
 import { REQUEST_TIMEOUT_MS, readCapped, registrationState, runRegistration } from './registration.mjs';

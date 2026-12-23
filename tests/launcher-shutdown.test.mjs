@@ -354,7 +354,7 @@ test('`close` kills the WHOLE derived pipeline of a readFile, and reaps it', asy
   const calls = await reaped(reapLog);
   assert.equal(calls.length, 1, 'a cancelled file operation is reaped too');
   assert.equal(calls[0].remoteId, 'alpha');
-  assert.equal(typeof calls[0].pid, 'number', 'reap is handed the real child pid, not a placeholder');
+  assert.match(calls[0].token, /^[0-9a-f]{24}$/, "reap is handed the shell's token");
 
   await new Promise(r => setTimeout(r, 150));
   assert.equal(l.frames.some(f => f.id === 'r1'), false,

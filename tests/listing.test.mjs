@@ -168,7 +168,7 @@ test('listRemotes on docker and ssh lists from the store, runs no CLI, and keeps
   const ssh = await stubSshCli(t);
 
   const dl = await launch(t, ['--kind', 'docker'], {
-    CODE_SYSTEM_STORE: store.dir, CODE_SYSTEM_DOCKER: JSON.stringify(docker.cli), CODE_SYSTEM_CHANNEL: '0',
+    CODE_SYSTEM_STORE: store.dir, CODE_SYSTEM_DOCKER: JSON.stringify(docker.cli),
   });
   const sl = await launch(t, ['--kind', 'ssh'], {
     CODE_SYSTEM_STORE: store.dir, CODE_SYSTEM_SSH: JSON.stringify(ssh.cli), TMPDIR: store.dir,

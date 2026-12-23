@@ -273,8 +273,8 @@ export const KIND_META = {
   // A mirror of the whole host is the useful default, as for a container. Applied AT
   // REGISTRATION ONLY (`mirrorsByDefault`).
   mirrorByDefault: true,
-  // THIS KIND OFFERS `channelPlan`, so its card carries a channel cap
-  // (`hasChannelPool`). tests/kindmeta.test.mjs pins the flag to the method.
+  // How many file shells a remote may have is a setting on its card
+  // (`hasChannelPool`). tests/kindmeta.test.mjs pins the flag to `fileShells`.
   channelPool: true,
   configFields: [
     {
@@ -426,17 +426,11 @@ const CHDIR_REFUSED = 'code-system: cannot change directory to ';
 // `env`'s own exit for a command it could not exec (a missing binary).
 const ENV_EXEC_EXIT = 127;
 
-// THE HELD SHELL. The one shell every op already needs: `dash` is no faster and
+// A FILE SHELL. The one shell every op already needs: `dash` is no faster and
 // the tooling baseline does not guarantee it.
-const CHANNEL_SHELL = '/bin/sh';
+const FILE_SHELL = '/bin/sh';
 
-// THE LARGEST PAYLOAD A CHANNEL CARRIES. The channel's watchdog counts the bytes
-// this side has handed over, and an ssh client takes about 2 MiB before the far
-// side reads them: the rest of a large upload then looks silent and a healthy
-// write is killed. This much stays inside the watchdog down to about 26 kB/s.
-const CHANNEL_MAX_PAYLOAD_BYTES = 256 * 1024;
-
-// ENTERS THE HELD CHANNEL'S CWD and becomes its shell, which frames every operation
+// ENTERS A FILE SHELL'S CWD and becomes that shell, which frames every operation
 // itself. The positional parameters are `<dir> [-i] -- <assignments…> <command…>`.
 // - `-P`: physical resolution, as chdir(2) does through `symlink/..`.
 // - The first `cd` has stderr discarded and the marker is printed FIRST. The
@@ -924,7 +918,7 @@ function failureLine(stderr) {
  *
  * A nested `ssh`/`scp`/git-over-ssh inside a caller's own command prints these exact
  * bytes too. For an exec, `started` keeps it out: the rows below read only what came
- * before the command. A held channel has no such mark, but no caller's command has run
+ * before the command. A file shell has no such mark, but no caller's command has run
  * when its open fails.
  *
  * @returns {string|null} the matched line, normalised (no CR)
@@ -936,7 +930,7 @@ function sshOwnLine(stderr, pattern) {
   }
   return null;
 }
-// A LOGIN REFUSED, on any line of a failed channel open's stderr: a server's own
+// A LOGIN REFUSED, on any line of a failed file shell's stderr: a server's own
 // banner may come first there, and no command of a caller's has run, so no
 // nested ssh can be speaking. The second is measured against OpenSSH_10.0p2 with
 // `MaxAuthTries` exceeded, which `classifyFailure` does not name.
@@ -1144,7 +1138,7 @@ async function writeRefused(config, { code, message }) {
   await fs.rename(partial, file);
 }
 
-export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = {}) {
+export function createSshTransport({ cli, env = process.env } = {}) {
   // No I/O here, deliberately: the factory runs on the handshake path and, in
   // the backend, once per remote per card render (src/api.mjs).
   const argv0 = cli ?? sshCliArgv();
@@ -1323,61 +1317,6 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
       // Either way it cannot eat the launcher's frame stream. No `-n`, no `-i`.
     },
 
-    // PURE, like `spawnPlan`. THE HELD SHELL OF src/launcher/channel.mjs, on a
-    // CONNECTION OF ITS OWN and never a session on the shared master:
-    // `MaxSessions` counts sessions per connection, so a channel can take none
-    // from an exec or terminal, and it works with no live master. An op sees the
-    // environment the per-op path gives it, at `/`. No `CC_EXEC_TOKEN` here: it
-    // rides on each op.
-    channelPlan(config, { remoteId = null, loginShell } = {}) {
-      const auth = sshAuth(config, env);
-      const { command: remote, stdinHead } = commandDelivery(remoteCommand([
-        CHDIR_SHELL, '-c', CHDIR_SCRIPT, 'sh', '/', '--',
-        ...(remoteId !== null ? [`CC_REMOTE=${remoteId}`] : []),
-        CHANNEL_SHELL,
-      ]), { loginShell });
-      const dial = [
-        ...argv0.slice(1),
-        ...sshBaseArgs('none', { master: 'no', config }),
-        ...auth.args,
-        '--', destFor(config),
-      ];
-      return {
-        file: argv0[0],
-        args: [...dial, remote],
-        env: auth.env,
-        ...(stdinHead ? { stdinHead } : {}),
-        // WHAT A REFUSAL IS OF: how this account is dialled and with what
-        // credential, whichever card asks. No remote id, and no password in
-        // clear.
-        login: createHash('sha256')
-          .update(JSON.stringify([argv0[0], dial, config?.password ?? null])).digest('hex'),
-        maxPayloadBytes: CHANNEL_MAX_PAYLOAD_BYTES,
-        // A lost network or a suspended host leaves an idle connection looking
-        // healthy.
-        probeIdle: true,
-        // Each open is a login: one at a time.
-        serialOpen: true,
-        // WHAT A FAILED OPEN MEANS. Exit 255 is ssh failing to connect, whatever
-        // it says. `hold`: the login was refused, so it is not tried again for a
-        // while. `final`: there is no master to carry a call of this remote's
-        // own, which would fail the same way, so the ops waiting are answered
-        // with this failure. A check that does not answer is not "no master".
-        // Null: any other exit.
-        openFailed: async ({ code, stderr, signal }) => {
-          if (code !== 255) return null;
-          const hold = LOGIN_REFUSED.some(p => p.test(stderr));
-          let final = false;
-          try {
-            const check = await checkMaster(argv0, controlPathFor(config), config, env,
-              { timeoutMs: checkTimeoutMs, abort: signal });
-            final = !check.error && !check.signal && check.code !== 0;
-          } catch { /* no control path: the per-op path says why */ }
-          return { hold, final };
-        },
-      };
-    },
-
     // ONE CONNECTION FOR ALL FILE SHELLS OF A POOL, never the one commands and
     // terminals share: `MaxSessions` counts sessions per connection, so neither takes
     // room from the other.
@@ -1421,7 +1360,7 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
             CHDIR_SHELL, '-c', CHDIR_SCRIPT, 'sh', '/', '--',
             ...(remoteId !== null ? [`CC_REMOTE=${remoteId}`] : []),
             `${TOKEN_VAR}=${token}`,
-            CHANNEL_SHELL,
+            FILE_SHELL,
           ]), { loginShell, token });
           return {
             file: argv0[0],

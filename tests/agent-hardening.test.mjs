@@ -492,7 +492,7 @@ test('between ticks, a rotated secret is refused per open and not reachable', { 
   await connected(w.broker.sock, w.remoteId);
   const fresh = newSecret();
   await writeRecord(w.store, agentRecord(w.remoteId, fresh));
-  const l = new Launcher(['--kind', 'agent'], { ...agentEnv(w.store, w.env), CODE_SYSTEM_CHANNEL: '0' });
+  const l = new Launcher(['--kind', 'agent'], agentEnv(w.store, w.env));
   t.after(() => l.kill());
   await l.hello();
   l.send({ type: 'exec', id: 'x', remoteId: w.remoteId, cwd: '/', stdin: 'ignore', argv: ['true'] });

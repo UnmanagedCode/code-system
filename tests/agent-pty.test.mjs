@@ -23,7 +23,7 @@ async function rig(t) {
   const w = await agentWorld(t);
   const cwd = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'agent-pty-')));
   t.after(() => fs.rm(cwd, { recursive: true, force: true }));
-  const l = new Launcher(['--kind', 'agent'], { ...agentEnv(w.store), CODE_SYSTEM_PYTHON: PY.python, CODE_SYSTEM_CHANNEL: '0' });
+  const l = new Launcher(['--kind', 'agent'], { ...agentEnv(w.store), CODE_SYSTEM_PYTHON: PY.python });
   t.after(() => l.kill());
   const hello = await l.hello();
   assert.equal(hello.capabilities.pty, true);

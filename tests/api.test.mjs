@@ -10,7 +10,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_MIRROR } from '../src/mirror.mjs';
 import { SCHEMA, readRemote } from '../src/store.mjs';
-import { CHANNEL_CAP } from '../src/launcher/channel.mjs';
+import { CHANNEL_CAP } from '../src/launcher/pool.mjs';
 import { createTransport } from '../src/launcher/kinds/index.mjs';
 import { operatorError } from '../src/launcher/kinds/config.mjs';
 import { dockerOverrideArgv } from '../src/launcher/kinds/dockerCli.mjs';

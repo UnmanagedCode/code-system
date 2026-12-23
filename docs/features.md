@@ -513,44 +513,37 @@ session root is the local image of.
 
 ### How many operations run at once: Max parallel channels
 
-**Max parallel channels** (docker, SSH and agent remotes) caps how many held-open
-channels code-system keeps for one remote — the shells that carry file reads and
-writes and code-conductor's own file lookups (`docs/architecture.md` → "The held-open channel").
+**Max parallel channels** (docker, SSH and agent remotes) is how many of code-conductor's
+own short file operations (reads, writes, look-ups, listings) run at once on one remote.
+code-system keeps up to that many shells open on the target for them
+(`docs/architecture.md` → "The file shells"). Commands you or a worker run, and terminals,
+are not counted and do not wait for one.
 
-- **Beyond the cap, operations wait briefly for a free channel**, first come
-  first served. One fails with a timeout (`ETIMEDOUT`, and it never ran) only if
-  no channel frees within `CHANNEL_WAIT_MS` (`src/launcher/channel.mjs`).
-- **An operation runs as its own one-off command only when the remote has no
-  open channel and cannot open one** (for example a stopped container), so it
-  still reports the target as down.
-- **Idle channels close themselves** after `CHANNEL_LINGER_MS` without work, so
-  a quiet remote holds no shells; the next operation reopens one.
+- **Beyond the cap, operations wait** for a free shell, first come first served.
+- **Shells close themselves** when a remote has had nothing to do for `IDLE_CLOSE_MS`
+  (`src/launcher/pool.mjs`); the next operation opens one again.
 - **Empty means the default.** The field's placeholder shows it; the default and
-  the accepted range are `CHANNEL_CAP` in `src/launcher/channel.mjs`, and the
+  the accepted range are `CHANNEL_CAP` in `src/launcher/pool.mjs`, and the
   field's "?" states both. A value outside the range, a fraction or anything that
   is not a whole number is a **400** shown in the form, quoting what was typed.
-- **It applies from the remote's next operation**, with no reconnect: the
-  launcher reads the record on every request. Raising it lets the pool grow
-  toward the new cap; **lowering it closes idle channels above the new cap** on
-  the next operation, while a busy one finishes its work first.
+- **It applies from the remote's next operation**, with no reconnect. Raised, more shells
+  open as operations wait; **lowered, free shells above the new cap close**, and a busy one
+  finishes its work first.
 - **Editing it does not switch the remote off.**
-- **On SSH each channel is one login** to the server, separate from the shared
-  connection that commands and terminals use. A large file upload takes its own
-  session instead of a channel.
-- **A refused login is not repeated.** If the server refuses a channel's login
-  (a wrong or changed password, a second factor, too many keys), no other
-  channel is tried for that account for `CHANNEL_AUTH_HOLD_MS`, so retries
-  cannot lock it, however many remotes use the account. Operations go over the
-  shared connection while it is up. Only the connection settings and the
-  credential end the wait early: saving a new label, mirror, exclude list or
-  channel cap does not. Channels already open keep serving. A fix made elsewhere
-  (your ssh config or agent, or the server) is picked up when the wait ends or
-  code-conductor reconnects the System.
-- **After Disconnect** a switched-off remote refuses commands at once; an idle
-  channel still open to it closes within `CHANNEL_LINGER_MS`.
-- **`CODE_SYSTEM_CHANNEL=0` overrides it**: with the pool switched off for the
-  whole launcher, every operation is a one-off command and this field does
-  nothing.
+- **On SSH all of a remote's shells share one login**, separate from the shared
+  connection that commands and terminals use. A server that allows fewer sessions per
+  connection than the cap (`MaxSessions`, 10 by default) gives fewer shells, not more logins.
+- **On SSH a refused login is not repeated**, so retries cannot lock the account. If the
+  server refuses the login for file operations (a wrong or changed password, a second
+  factor, too many keys), every later one gets the same error without another try.
+  **To try again, correct the credential, then press Disconnect and Connect on the card.**
+  Remotes with the same user, host, port and kind of credential share this, and Connect on
+  any of them clears it.
+- **A remote that goes silent fails its file operations** after `SILENCE_MS`
+  (`src/launcher/shell.mjs`). An SSH upload slower than about 70 kB/s can reach that limit
+  too.
+- **An operation whose shell is lost fails and is not tried again**, because it may have
+  taken effect.
 
 ### Who the actions run as: Run as (docker)
 

@@ -53,7 +53,6 @@ import {
 } from './kinds/ptyscript.mjs';
 import { TOKEN_VAR } from './kinds/reapscript.mjs';
 import { spawnPty } from './ptyhost.mjs';
-import { makeRunner } from './run.mjs';
 
 // The helper's own cwd on cc's host. The frame's cwd is a FAR-SIDE path, which
 // the trampoline enters.
@@ -123,23 +122,24 @@ export class Terminals {
   #write;
   #warn;
   #reap;
-  #channels;
+  #pools;
   #interpreter;
   #open = new Map();
 
   /**
    * @param {{transport:object, write:(f:object)=>void, warn:(m:string)=>void,
-   *          reap:(config:object, handle:object)=>Promise<void>, channels:object|null,
+   *          reap:(config:object, handle:object)=>Promise<void>,
+   *          pools:ReturnType<import('./pool.mjs').createPools>,
    *          interpreter:string|null}} o
    *   `interpreter` is the probed python3, or null when `pty` is not advertised.
    *   `reap` reports its own failures.
    */
-  constructor({ transport, write, warn, reap, channels = null, interpreter }) {
+  constructor({ transport, write, warn, reap, pools, interpreter }) {
     this.#transport = transport;
     this.#write = write;
     this.#warn = warn;
     this.#reap = reap;
-    this.#channels = channels;
+    this.#pools = pools;
     this.#interpreter = interpreter;
   }
 
@@ -189,10 +189,8 @@ export class Terminals {
       id,
       nonce,
       config: remote?.config ?? {},
-      // The remote's raw channel cap, resolved with the frame that opened the
-      // terminal: the resize relay rides the same pool as every other op on
-      // this remote, so it must obey (and never trim to) any cap but this one.
-      maxChannels: remote?.maxChannels,
+      // For the resize relay, which goes to this remote's file shells.
+      remote,
       handle: { pid: null, token, remoteId, sid: null, loginShell: remote?.loginShell, startedAt: Date.now() },
       started: false,
       closed: false,
@@ -404,17 +402,12 @@ export class Terminals {
     return this.#transport.ptyResizeRelay === true && !CONSOLE_TTY.test(t.tty ?? '');
   }
 
-  // THE RESIZE RELAY: `stty` on the far tty, through the kind's own exec path,
+  // THE RESIZE RELAY: `stty` on the far tty, in one of the remote's file shells,
   // holding input until it lands. A failed relay warns once and releases what
-  // it held; it never wedges the terminal. A relay queued in the channel pool
-  // behind busy channels is bounded by `RELAY_TIMEOUT_MS`, well inside the
-  // pool's own `CHANNEL_WAIT_MS`: its abort withdraws it from the queue, and
-  // that is one more failed relay.
+  // it held; it never wedges the terminal. `RELAY_TIMEOUT_MS` also bounds the wait for a
+  // free shell.
   async #relay(t) {
     t.relaying = true;
-    const run = makeRunner(this.#transport, t.config, t.handle.remoteId, {
-      channels: this.#channels, maxChannels: t.maxChannels, loginShell: t.handle.loginShell,
-    });
     while (t.size && !t.closed) {
       const { cols, rows } = t.size;
       t.size = null;
@@ -422,7 +415,7 @@ export class Terminals {
       t.relayAc = ac;
       const timer = setTimeout(() => ac.abort(), RELAY_TIMEOUT_MS);
       try {
-        const res = await run({ script: buildResizeScript(t.tty, cols, rows), signal: ac.signal });
+        const res = await this.#pools.run(t.remote, { script: buildResizeScript(t.tty, cols, rows), signal: ac.signal });
         if (res.code !== 0) throw new Error(`exit ${res.code}: ${res.stderr.trim()}`);
       } catch (e) {
         if (t.closed) break;

@@ -66,7 +66,7 @@ test('a backend killed by process group leaves the broker and its sessions; a re
   assert.doesNotMatch(second.log(), /agent listener started/, 'and spawned none');
 
   // A fresh launcher runs over the same session.
-  const l = new Launcher(['--kind', 'agent'], { ...agentEnv(store), CODE_SYSTEM_CHANNEL: '0' });
+  const l = new Launcher(['--kind', 'agent'], agentEnv(store));
   t.after(() => l.kill());
   await l.hello();
   l.send({ type: 'exec', id: 'x', remoteId: 'sv', cwd: '/', stdin: 'ignore', argv: ['/bin/echo', 'still here'] });
@@ -84,7 +84,7 @@ test('a launcher killed mid-command does not move the session', { skip }, async 
   t.after(async () => { await queryBroker(sock, { t: 'stop' }).catch(() => {}); });
   startAgent(t, { address: backend.broker.address, remoteId: 'lk', secret });
   const before = await connected(sock, 'lk');
-  const l = new Launcher(['--kind', 'agent'], { ...agentEnv(store), CODE_SYSTEM_CHANNEL: '0' });
+  const l = new Launcher(['--kind', 'agent'], agentEnv(store));
   await l.hello();
   l.send({ type: 'exec', id: 'x', remoteId: 'lk', cwd: '/', stdin: 'ignore', argv: ['/bin/sh', '-c', 'echo go; sleep 30'] });
   await l.waitFor(f => f.id === 'x' && f.type === 'stdout');

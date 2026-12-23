@@ -29,17 +29,16 @@ import { existsSync, promises as fs, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { probeBaseline } from '../src/baseline.mjs';
-import { shortRead, shortWrite } from '../src/launcher/fileforms.mjs';
 import { readFileOp, shellQuote, writeFileOp } from '../src/launcher/fileops.mjs';
-import { ChannelPool } from '../src/launcher/channel.mjs';
 import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
 import { buildWindowsReapScript, readWindowsReap } from '../src/launcher/kinds/winreap.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
-import { readDirsArgv } from './ccReadDirs.mjs';
 import { settle, tempDir } from './dockerFixture.mjs';
 import { HOSTILE, batches, randomWords, tracingWords } from './hostileWords.mjs';
 import { Launcher, record, safeKill, tempStore, writeRecord } from './helpers.mjs';
+import { answered, assertCancelsLeaveNothing } from './liveShells.mjs';
 import { framesOf, outOf, until } from './ptyLiveRows.mjs';
+import { poolRunner } from './shellFixture.mjs';
 
 const ENV = 'CODE_SYSTEM_WINDOWS_SSH';
 const raw = process.env[ENV]?.trim();
@@ -69,9 +68,9 @@ async function probed(t) {
   return { cli, store, tr, baseline };
 }
 
-function launch(t, { cli, store }, channel) {
+function launch(t, { cli, store }) {
   const l = new Launcher(['--kind', 'ssh'], {
-    CODE_SYSTEM_STORE: store.dir, CODE_SYSTEM_SSH: JSON.stringify(cli), CODE_SYSTEM_CHANNEL: channel,
+    CODE_SYSTEM_STORE: store.dir, CODE_SYSTEM_SSH: JSON.stringify(cli),
   });
   t.after(async () => { l.closeStdin(); await l.exited; });
   return l;
@@ -94,6 +93,10 @@ function looker({ tr, baseline }) {
   };
 }
 
+// Operations on the file shells of a remote with this host behind it.
+const filesOf = (t, rig, remoteId = 'known') =>
+  poolRunner(t, rig.tr, { remoteId, config: CONFIG, loginShell: rig.baseline.loginShell });
+
 async function removed(seen, dir) {
   const q = shellQuote(dir);
   assert.equal(await seen(`rm -rf -- ${q}; [ -e ${q} ] && echo LEFT || echo GONE`), 'GONE\n', 'the scratch folder is removed');
@@ -110,7 +113,7 @@ test('a host with no Git Bash is refused in the same words everywhere', { skip: 
   // As the card leaves it, and as a launcher that only knows the login shell sees it.
   await writeRecord(rig.store.dir, record('known', { kind: 'ssh', config: CONFIG, baseline: rig.baseline }));
   await writeRecord(rig.store.dir, record('served', { kind: 'ssh', config: CONFIG, baseline: { ...rig.baseline, state: 'ok', missing: [] } }));
-  const l = launch(t, rig, '1');
+  const l = launch(t, rig);
   await l.hello();
   for (const remoteId of ['known', 'served']) {
     l.send({ type: 'exec', id: `e-${remoteId}`, remoteId, cwd: '/', argv: ['true'], stdin: 'ignore' });
@@ -125,140 +128,99 @@ test('a host with no Git Bash is refused in the same words everywhere', { skip: 
   assert.deepEqual([end.type, end.message], ['error', detail], 'and a terminal');
 });
 
-for (const channel of ['1', '0']) {
-  test(`a session's work lands on a Windows host (channel ${channel === '1' ? 'on' : 'off'})`, { skip: SKIP || (EXPECT === 'none' && NOT('cmd')), timeout: 120_000 }, async (t) => {
-    const rig = await probed(t);
-    for (const id of ['known', 'other']) await writeRecord(rig.store.dir, record(id, { kind: 'ssh', config: CONFIG, baseline: rig.baseline }));
-    const l = launch(t, rig, channel);
-    await l.hello();
-    let seq = 0;
-    const run = async (frame, more = []) => {
-      const id = `w${seq++}`;
-      l.send({ id, remoteId: 'known', ...frame });
-      for (const m of more) l.send({ id, ...m });
-      const end = await l.waitFor(f => f.id === id && ['exit', 'error', 'end', 'writeFileResult'].includes(f.type), { timeoutMs: 30_000 });
-      const of = (type) => Buffer.concat(l.frames.filter(f => f.id === id && f.type === type).map(f => Buffer.from(f.dataB64, 'base64')));
-      assert.ok(end.type !== 'error' && (end.type !== 'exit' || end.code === 0), `${JSON.stringify(end)} ${of('stderr')}`);
-      return of(end.type === 'end' ? 'data' : 'stdout');
-    };
-    const sh = (shell, over = {}) => run({ type: 'exec', shell, cwd: '/', stdin: 'ignore', ...over });
-    const write = (file, data) => run({ type: 'writeFile', path: file, atomic: true },
-      [{ type: 'data', seq: 0, dataB64: data.toString('base64') }, { type: 'end' }]);
-    const read = (file) => run({ type: 'readFile', path: file });
+test('a session\'s work lands on a Windows host', { skip: SKIP || (EXPECT === 'none' && NOT('cmd')), timeout: 120_000 }, async (t) => {
+  const rig = await probed(t);
+  for (const id of ['known', 'other']) await writeRecord(rig.store.dir, record(id, { kind: 'ssh', config: CONFIG, baseline: rig.baseline }));
+  const l = launch(t, rig);
+  await l.hello();
+  let seq = 0;
+  const run = async (frame, more = []) => {
+    const id = `w${seq++}`;
+    l.send({ id, remoteId: 'known', ...frame });
+    for (const m of more) l.send({ id, ...m });
+    const end = await l.waitFor(f => f.id === id && ['exit', 'error', 'end', 'writeFileResult'].includes(f.type), { timeoutMs: 30_000 });
+    const of = (type) => Buffer.concat(l.frames.filter(f => f.id === id && f.type === type).map(f => Buffer.from(f.dataB64, 'base64')));
+    assert.ok(end.type !== 'error' && (end.type !== 'exit' || end.code === 0), `${JSON.stringify(end)} ${of('stderr')}`);
+    return of(end.type === 'end' ? 'data' : 'stdout');
+  };
+  const sh = (shell, over = {}) => run({ type: 'exec', shell, cwd: '/', stdin: 'ignore', ...over });
+  const write = (file, data) => run({ type: 'writeFile', path: file, atomic: true },
+    [{ type: 'data', seq: 0, dataB64: data.toString('base64') }, { type: 'end' }]);
+  const read = (file) => run({ type: 'readFile', path: file });
 
-    const seen = looker(rig);
-    const home = (await sh('cd && pwd')).toString().trim();
-    const repo = `${home}/cc-ssh-baseline/work-${randomBytes(6).toString('hex')}`;
-    const q = shellQuote(repo);
-    t.after(() => removed(seen, repo));
-    await sh(`mkdir -p -- ${q}`);
+  const seen = looker(rig);
+  const home = (await sh('cd && pwd')).toString().trim();
+  const repo = `${home}/cc-ssh-baseline/work-${randomBytes(6).toString('hex')}`;
+  const q = shellQuote(repo);
+  t.after(() => removed(seen, repo));
+  await sh(`mkdir -p -- ${q}`);
 
-    const binary = randomBytes(70_000);
-    await write(`${repo}/b in.dat`, binary);
-    assert.deepEqual(await read(`${repo}/b in.dat`), binary);
-    const text = 'one\r\ntwo\\\\\nthree %PATH% & "x"\n';
-    await write(`${repo}/t.txt`, Buffer.from(text));
-    const edited = (await read(`${repo}/t.txt`)).toString().replace('two', 'TWO');
-    await write(`${repo}/t.txt`, Buffer.from(edited));
-    await sh('git init -q . && git -c core.autocrlf=false add . && git -c user.name=t -c user.email=t@example.invalid commit -qm "it\'s & %PATH% done"',
-      { cwd: repo });
+  const binary = randomBytes(70_000);
+  await write(`${repo}/b in.dat`, binary);
+  assert.deepEqual(await read(`${repo}/b in.dat`), binary);
+  const text = 'one\r\ntwo\\\\\nthree %PATH% & "x"\n';
+  await write(`${repo}/t.txt`, Buffer.from(text));
+  const edited = (await read(`${repo}/t.txt`)).toString().replace('two', 'TWO');
+  await write(`${repo}/t.txt`, Buffer.from(edited));
+  await sh('git init -q . && git -c core.autocrlf=false add . && git -c user.name=t -c user.email=t@example.invalid commit -qm "it\'s & %PATH% done"',
+    { cwd: repo });
 
-    assert.equal(await seen(`cd ${q} && sha256sum < "b in.dat" | cut -c1-64; sha256sum < t.txt | cut -c1-64`), `${sha(binary)}\n${sha(edited)}\n`);
-    assert.equal(await seen(`cd ${q} && git log --format=%s`), "it's & %PATH% done\n");
-    assert.equal(await seen(`cd ${q} && git show HEAD:t.txt | sha256sum | cut -c1-64`), `${sha(edited)}\n`);
-    assert.equal(await seen(`cd ${q} && git status --porcelain | wc -l | tr -d ' '`), '0\n');
+  assert.equal(await seen(`cd ${q} && sha256sum < "b in.dat" | cut -c1-64; sha256sum < t.txt | cut -c1-64`), `${sha(binary)}\n${sha(edited)}\n`);
+  assert.equal(await seen(`cd ${q} && git log --format=%s`), "it's & %PATH% done\n");
+  assert.equal(await seen(`cd ${q} && git show HEAD:t.txt | sha256sum | cut -c1-64`), `${sha(edited)}\n`);
+  assert.equal(await seen(`cd ${q} && git status --porcelain | wc -l | tr -d ' '`), '0\n');
 
-    const where = (await sh('cygpath -w /; cygpath -w "$(command -v git)"')).toString().trim().split('\n');
-    t.diagnostic(`login shell ${rig.baseline.loginShell}, Git Bash at ${where[0]}, git is ${where[1]}`);
-    for (const remoteId of ['known', 'other', 'known']) {
-      assert.equal((await sh('echo "$CC_REMOTE"', { remoteId })).toString(), `${remoteId}\n`);
-    }
-    if (channel === '1') {
-      // Both cards on held shells at once, on one login.
-      const pool = new ChannelPool({ transport: rig.tr });
-      try {
-        for (const remoteId of ['known', 'other', 'known']) {
-          const res = await pool.tryRun({
-            config: CONFIG, remoteId, loginShell: rig.baseline.loginShell, token: 'tok', script: 'printf %s "$CC_REMOTE"',
-          });
-          assert.equal(res?.stdout.toString(), remoteId);
-        }
-        // Both forms of a write and of a read, side by side.
-        const run = makeRunner(rig.tr, CONFIG, 'known', { channels: pool, loginShell: rig.baseline.loginShell });
-        const data = Buffer.from(Array.from({ length: 1_000 }, (_, i) => i % 256));
-        const onFellBack = () => assert.fail('a short form fell back');
-        for (const [name, short] of [['short', shortWrite], ['today', null]]) {
-          await writeFileOp(run, { path: `${repo}/it's ${name}`, data, mode: 0o755, atomic: true, short, onFellBack });
-        }
-        const about = (name) => seen(`cd ${q} && stat -c %a "it's ${name}" && sha256sum < "it's ${name}"`);
-        assert.equal(await about('short'), await about('today'));
-        assert.equal(await seen(`cd ${q} && ls -A | grep -c '\\.tmp$'; :`), '0\n', 'no temp file stays');
-        for (const name of ['short', 'b in.dat']) {
-          const file = `${repo}/${name === 'short' ? "it's short" : name}`;
-          const [a, b] = [await readFileOp(run, { path: file, short: shortRead, onFellBack }), await readFileOp(run, { path: file })];
-          assert.deepEqual(a, b, name);
-        }
-      } finally { pool.close(); }
-    }
-    l.closeStdin();
-    await l.exited;
-    if (channel === '1') assert.match(l.stderr, /channel carried 5 of 5 admitted ops.* fell_back=0/);
-    else assert.doesNotMatch(l.stderr, /channel carried/);
-    assert.doesNotMatch(l.stderr, /reap failed/);
-  });
-}
-
+  const where = (await sh('cygpath -w /; cygpath -w "$(command -v git)"')).toString().trim().split('\n');
+  t.diagnostic(`login shell ${rig.baseline.loginShell}, Git Bash at ${where[0]}, git is ${where[1]}`);
+  for (const remoteId of ['known', 'other', 'known']) {
+    assert.equal((await sh('echo "$CC_REMOTE"', { remoteId })).toString(), `${remoteId}\n`);
+  }
+  // Both cards on file shells of their own.
+  for (const remoteId of ['known', 'other', 'known']) {
+    l.send({ type: 'exec', id: `m${seq}`, remoteId, cwd: '/', stdin: 'ignore', argv: ['/bin/sh', '-c', 'printf %s "$CC_REMOTE"'], fileOp: true });
+    assert.equal((await answered(l, `m${seq}`)).code, 0);
+    assert.equal(outOf(l, `m${seq++}`).toString(), remoteId);
+  }
+  const files = filesOf(t, rig);
+  const data = Buffer.from(Array.from({ length: 1_000 }, (_, i) => i % 256));
+  await writeFileOp(files, { path: `${repo}/it's new`, data, mode: 0o755, atomic: true });
+  assert.equal(await seen(`cd ${q} && stat -c %a "it's new" && sha256sum < "it's new" | cut -c1-64`), `755\n${sha(data)}\n`);
+  assert.equal(await seen(`cd ${q} && ls -A | grep -c '\\.tmp$'; :`), '0\n', 'no temp file stays');
+  assert.deepEqual((await readFileOp(files, { path: `${repo}/it's new` })).data, data);
+  l.closeStdin();
+  await l.exited;
+  assert.doesNotMatch(l.stderr, /reap failed/);
+});
 // The names `/` must list: every top-level folder something is mounted on.
 const MOUNTED = `while read -r _ m _; do case $m in /|/*/*) ;; *) printf '%s\\n' "\${m#/}" ;; esac; done < /proc/mounts`;
 
-for (const channel of ['1', '0']) {
-  test(`/ is advertised, and both listings of it name every drive (channel ${channel === '1' ? 'on' : 'off'})`, { skip: SKIP || (EXPECT === 'none' && NOT('cmd')), timeout: 60_000 }, async (t) => {
-    const rig = await probed(t);
-    const mirror = { root: '/', exclude: ['/proc'] };
-    await writeRecord(rig.store.dir, record('known', { kind: 'ssh', config: CONFIG, baseline: rig.baseline, mirror }));
-    const l = launch(t, rig, channel);
-    await l.hello();
-    l.send({ type: 'describeRemote', id: 'd', remoteId: 'known' });
-    assert.deepEqual(await l.waitFor(f => f.id === 'd'), { type: 'remoteDescriptor', id: 'd', mirrorRoot: '/', exclude: ['/proc'] });
+test('/ is advertised, and each way cc lists it names every drive once', { skip: SKIP || (EXPECT === 'none' && NOT('cmd')), timeout: 60_000 }, async (t) => {
+  const rig = await probed(t);
+  const mirror = { root: '/', exclude: ['/proc'] };
+  await writeRecord(rig.store.dir, record('known', { kind: 'ssh', config: CONFIG, baseline: rig.baseline, mirror }));
+  const l = launch(t, rig);
+  await l.hello();
+  l.send({ type: 'describeRemote', id: 'd', remoteId: 'known' });
+  assert.deepEqual(await l.waitFor(f => f.id === 'd'), { type: 'remoteDescriptor', id: 'd', mirrorRoot: '/', exclude: ['/proc'] });
 
-    const out = async (id, argv, from = l) => {
-      from.send({ type: 'exec', id, remoteId: 'known', cwd: '/', argv, stdin: 'ignore' });
-      const end = await from.waitFor(f => f.id === id && ['exit', 'error'].includes(f.type), { timeoutMs: 20_000 });
-      const of = (type) => Buffer.concat(from.frames.filter(f => f.id === id && f.type === type).map(f => Buffer.from(f.dataB64, 'base64'))).toString();
-      assert.deepEqual([end.type, end.code, of('stderr')], ['exit', 0, ''], JSON.stringify(end));
-      return of('stdout');
-    };
-    const mounted = (await out('m', ['/bin/sh', '-c', MOUNTED])).split('\n').filter(Boolean);
-    assert.ok(mounted.includes('c'), JSON.stringify(mounted));
-
-    const readDir = ['env', 'LC_ALL=C', 'find', '/./.', '-mindepth', '1', '-maxdepth', '1', '-printf', '%y\\t%m\\t%s\\t%T@\\t%l\\t%f\\n'];
-    const one = (await out('one', readDir))
-      .split('\n').filter(Boolean).map(line => line.split('\t')).map(f => [f[0], f.at(-1)]);
-    // `#r`, the folder itself, `#s0` and its text, then three records an entry.
-    const records = (await out('many', readDirsArgv('L/.'))).split('\0');
-    const end = records.indexOf('#l0');
-    assert.ok(end > 6, JSON.stringify(records));
-    if (channel === '1') {
-      // Today's commands, which a launcher with no channel is left with. Without size
-      // and time, which are another moment's.
-      const today = launch(t, rig, '0');
-      await today.hello();
-      const kept = (text) => text.split('\n').map(line => line.split('\t')).map(f => [f[0], f[1], ...f.slice(4)].join('\t')).sort();
-      assert.deepEqual(kept(await out('one-more', readDir)), kept(await out('one', readDir, today)));
-      const keptRecords = (all) => all.map(r => (/^[a-z]\t/.test(r) ? r.split('\t').slice(0, 2).join('\t') : r)).sort();
-      assert.deepEqual(keptRecords(records), keptRecords((await out('many', readDirsArgv('L/.'), today)).split('\0')));
-    }
-    const many = [];
-    for (let i = 6; i < end; i += 3) many.push([records[i][0], records[i + 2]]);
-    assert.deepEqual(many.sort(), one.sort(), 'the two commands agree');
-    const names = many.map(([, name]) => name);
-    assert.equal(new Set(names).size, names.length, 'no name twice');
-    for (const name of mounted) assert.ok(many.some(([kind, n]) => kind === 'd' && n === name), `${name} in ${names}`);
-    l.closeStdin();
-    await l.exited;
-    if (channel === '1') assert.match(l.stderr, /channel carried .* fell_back=0/);
-  });
-}
+  const mounted = (await looker(rig)(MOUNTED)).split('\n').filter(Boolean);
+  assert.ok(mounted.includes('c'), JSON.stringify(mounted));
+  l.send({ type: 'listEntries', id: 'ls', remoteId: 'known', paths: ['/.', '/./.'].map(path => ({ path, list: true })) });
+  const end = await answered(l, 'ls');
+  assert.equal(end.type, 'end', JSON.stringify(end));
+  const lists = [[]];
+  for (const f of l.frames.filter(f => f.id === 'ls')) {
+    if (f.type === 'entry') lists.at(-1).push([Buffer.from(f.nameB64, 'base64').toString(), f.mode]);
+    if (f.type === 'pathResult') { assert.equal(f.code, undefined, JSON.stringify(f)); lists.push([]); }
+  }
+  assert.equal(lists.length, 3);
+  const [one, other] = lists.map(list => list.sort());
+  assert.deepEqual(one, other);
+  const names = one.map(([name]) => name);
+  assert.equal(new Set(names).size, names.length, 'no name twice');
+  const folders = one.filter(([, mode]) => (mode & 0o170000) === 0o040000).map(([name]) => name);
+  for (const name of mounted) assert.ok(folders.includes(name), `${name} in ${names}`);
+});
 
 test('commands reach a Windows host byte for byte', { skip: SKIP || (EXPECT === 'none' && NOT('cmd')), timeout: 600_000 }, async (t) => {
   const config = CONFIG;
@@ -269,7 +231,7 @@ test('commands reach a Windows host byte for byte', { skip: SKIP || (EXPECT === 
   delete unset.loginShell;
   await writeRecord(store.dir, record('known', { kind: 'ssh', config, baseline: rig.baseline }));
   await writeRecord(store.dir, record('unset', { kind: 'ssh', config, baseline: unset }));
-  const l = launch(t, rig, '0');
+  const l = launch(t, rig);
   let seq = 0;
   const exec = async (over, { remoteId = 'known' } = {}) => {
     const id = `x${seq++}`;
@@ -394,7 +356,7 @@ test('a kill, an own 255 and a cut connection are told apart on a Windows host',
   };
 
   await t.test('a command\'s own end is its exit code', async () => {
-    const l = launch(t, rig, '0');
+    const l = launch(t, rig);
     await l.hello();
     for (const [script, code] of [['echo x; kill -9 $$', 137], ['echo x; exit 255', 255], ['echo x; kill 0; sleep 5', 143]]) {
       const r = await exec(l, `e${code}`, script);
@@ -404,30 +366,25 @@ test('a kill, an own 255 and a cut connection are told apart on a Windows host',
 
   await t.test('a payload behind the script arrives exact', async () => {
     const data = randomBytes(300_000);
-    const res = await makeRunner(rig.tr, CONFIG, 'known', { loginShell })({ script: 'sha256sum | cut -c1-64', stdinData: data });
+    const res = await filesOf(t, rig)({ script: `head -c ${data.length} | sha256sum | cut -c1-64`, payload: data });
     assert.equal(res.stdout.toString(), `${sha(data)}\n`);
   });
 
-  for (const channel of [true, false]) {
-    await t.test(`a read and a write killed on the way are refused, channel ${channel ? 'on' : 'off'}`, async () => {
-      const pool = channel ? new ChannelPool({ transport: rig.tr }) : null;
-      try {
-        const run = makeRunner(rig.tr, CONFIG, 'known', { channels: pool, loginShell });
-        // The far shell dies where it would encode what it read, or check what it received.
-        // A shell killed there cannot remove its staging file, so the test does.
-        const dying = (tool) => (req) => {
-          for (const [staged] of req.script.matchAll(/\/tmp\/cc-write-[0-9a-f]+/g)) t.after(() => seen(`rm -f -- ${staged}`));
-          return run({ ...req, script: `${tool}() { kill -9 $$; }\n${req.script}` });
-        };
-        const file = `${scratch}/f`;
-        for (const op of [() => readFileOp(dying('base64'), { path: file }),
-          ...[{}, { atomic: true }].map(mode => () => writeFileOp(dying('stat'), { path: file, data: Buffer.from('new'), ...mode }))]) {
-          await assert.rejects(op(), (e) => { assert.ok(['ETRANSPORT', 'EUNKNOWN'].includes(e.code), `${e.code}: ${e.message}`); return true; });
-        }
-        assert.equal((await readFileOp(run, { path: file })).data.toString(), 'original');
-      } finally { pool?.close(); }
-    });
-  }
+  await t.test('a read and a write killed on the way are refused', async () => {
+    const run = filesOf(t, rig);
+    // The far shell dies where it would encode what it read, check what it received, or
+    // put it in place. A shell killed there cannot remove its staging file, so the test does.
+    const dying = (tool) => (req) => {
+      for (const [staged] of req.script.matchAll(/\/tmp\/cc-write-[0-9a-f]+/g)) t.after(() => seen(`rm -f -- ${staged}`));
+      return run({ ...req, script: `${tool}() { kill -9 $$; }\n${req.script}` });
+    };
+    const file = `${scratch}/f`;
+    const write = (tool, mode) => writeFileOp(dying(tool), { path: file, data: Buffer.from('new'), ...mode });
+    for (const op of [() => readFileOp(dying('base64'), { path: file }), () => write('stat', {}), () => write('mv', { atomic: true })]) {
+      await assert.rejects(op(), (e) => { assert.ok(['ETRANSPORT', 'EUNKNOWN'].includes(e.code), `${e.code}: ${e.message}`); return true; });
+    }
+    assert.equal((await readFileOp(run, { path: file })).data.toString(), 'original');
+  });
 
   await t.test('a connection cut under a command is ETRANSPORT, and the command goes', async () => {
     const dir = await tempDir(t);
@@ -448,7 +405,7 @@ test('a kill, an own 255 and a cut connection are told apart on a Windows host',
     cut('control');
     assert.equal((await unreaped)?.code, 'ETRANSPORT');
 
-    const l = launch(t, { ...rig, cli: throughProxy('proxy') }, '0');
+    const l = launch(t, { ...rig, cli: throughProxy('proxy') });
     await l.hello();
     const ending = exec(l, 'cut', `echo up; sleep ${secs}; :`);
     await l.waitFor(f => f.id === 'cut' && f.type === 'stdout', { timeoutMs: 30_000 });
@@ -493,7 +450,7 @@ test('native programs end with their command on a Windows host, and another comm
   await writeRecord(rig.store.dir, record('known', { kind: 'ssh', config: CONFIG, baseline: rig.baseline }));
   const HOWS = ['close', 'timeout', 'eof', 'control'];
   const { scratch, alive, ping } = await pings(t, rig, HOWS);
-  const [main, other, leaving] = await Promise.all([0, 1, 2].map(async () => { const l = launch(t, rig, '0'); await l.hello(); return l; }));
+  const [main, other, leaving] = await Promise.all([0, 1, 2].map(async () => { const l = launch(t, rig); await l.hello(); return l; }));
   const start = (l, id, over = {}) => {
     const script = `cmd.exe //c "${ping(id)} >nul" & cmd.exe //c "start /b ${ping(id)} >nul" & echo UP; wait; sleep 600`;
     l.send({ type: 'exec', id, remoteId: 'known', cwd: scratch, argv: ['/bin/sh', '-c', script], stdin: 'ignore', ...over });
@@ -515,6 +472,16 @@ test('native programs end with their command on a Windows host, and another comm
   other.send({ type: 'close', id: 'control' });
   assert.ok(await settle(async () => (await alive()).control === 0, 15_000));
   assert.doesNotMatch(main.stderr + other.stderr, /reap failed/);
+});
+
+test('a running read, write, list and marked command each leave nothing once cancelled on a Windows host', { skip: CMD_SKIP, timeout: 120_000 }, async (t) => {
+  const rig = await probed(t);
+  // Its own name: another launcher may be at work on the same host.
+  const remoteId = `cancel-${randomBytes(4).toString('hex')}`;
+  await writeRecord(rig.store.dir, record(remoteId, { kind: 'ssh', config: CONFIG, baseline: rig.baseline }));
+  const l = launch(t, rig);
+  await l.hello();
+  await assertCancelsLeaveNothing(l, remoteId, looker(rig));
 });
 
 // PINS the exact match at the edge of an environment block: a token that opens it is found,
@@ -569,7 +536,7 @@ test('back-to-back cancels on a Windows host: no false warning, one reap each', 
   const rig = await probed(t);
   await writeRecord(rig.store.dir, record('known', { kind: 'ssh', config: CONFIG, baseline: rig.baseline }));
   const seen = looker(rig);
-  const l = launch(t, rig, '1');
+  const l = launch(t, rig);
   await l.hello();
   for (let i = 0; i < 25; i++) {
     l.send({ type: 'exec', id: `f${i}`, remoteId: 'known', cwd: '/', stdin: 'ignore',
@@ -584,7 +551,7 @@ test('back-to-back cancels on a Windows host: no false warning, one reap each', 
   const dir = await tempDir(t);
   const [log, counted] = [path.join(dir, 'log'), path.join(dir, 'ssh')];
   await fs.writeFile(counted, `#!/bin/sh\necho x >> ${log}\nexec "$@"\n`, { mode: 0o755 });
-  const one = launch(t, { ...rig, cli: [counted, ...rig.cli] }, '0');
+  const one = launch(t, { ...rig, cli: [counted, ...rig.cli] });
   await one.hello();
   one.send({ type: 'exec', id: 'x', remoteId: 'known', cwd: '/', argv: ['/bin/sh', '-c', 'echo UP; sleep 600; :'], stdin: 'ignore' });
   await one.waitFor(f => f.id === 'x' && f.type === 'stdout', { timeoutMs: 20_000 });
@@ -605,7 +572,7 @@ for (const arm of ['direct', 'over a master']) {
     const shared = arm !== 'direct';
     if (!shared) await rig.tr.disconnect(CONFIG);
     await writeRecord(rig.store.dir, record('known', { kind: 'ssh', config: CONFIG, baseline: rig.baseline }));
-    const launcher = async () => { const x = launch(t, rig, '0'); await x.hello(); return x; };
+    const launcher = async () => { const x = launch(t, rig); await x.hello(); return x; };
     const l = await launcher();
     const seen = looker(rig);
     // Programs under names only this run has, so that a list of them is a list of ours.

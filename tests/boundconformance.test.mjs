@@ -20,8 +20,6 @@ import { checkTally, parseSpecReport } from './ccCheckout.mjs';
 import {
   EXPECTED, EXPECTED_TOTAL, MIN_CAUSE_CHARS, checkTotal, compareOutcomes, validateExpectations,
 } from './boundConformanceExpectations.mjs';
-import { readLauncherDiagnostics } from './launcherDiagnostics.mjs';
-import { ADMISSION_DRIFT_WARNING, CHANNEL_CENSUS_PREFIX, censusLine as composeCensus } from '../src/launcher/session.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE = path.join(HERE, 'fixtures', 'specReport.txt');
@@ -208,133 +206,6 @@ test('a row silently vanishing from the suite is caught by the total, and only b
   assert.equal(checkTotal(report.tally).length, 1, 'the absolute total is what catches it');
 });
 
-// ── The launcher's own stderr ────────────────────────────────────────
-
-// The two lines exactly as src/launcher/session.mjs composes them, so a change
-// to either template reds here rather than in a bound run nobody re-reads.
-const DRIFT_LINE = `code-system launcher: ${ADMISSION_DRIFT_WARNING} — the table in`
-  + ' src/launcher/admission.mjs may no longer match this cc: ["env","LC_ALL=C","find","/p"]';
-const STATS = {
-  carried: 0, admitted: 0, channels: 0, released: 0, waited: 0, expired: 0, withdrawn: 0, openFailed: 0,
-  idleClosed: 0, live: 0, peak: 0, queued: 0, buckets: 0, waitP50Ms: 0, waitP95Ms: 0, waitMaxMs: 0,
-  opP50Ms: 0, opP95Ms: 0, fellBack: 0,
-};
-const censusLine = (c, a, k, phase = 'final', more = {}) =>
-  composeCensus({ ...STATS, carried: c, admitted: a, channels: k, ...more }, phase);
-
-// PINS: the drift warning is a PROBLEM, not a printed line. Admission fails
-// closed, so a de-admitted derivation still produces every correct outcome —
-// this alarm is the only signal that the optimisation silently stopped, and a
-// run carrying it must not be green.
-test('an admission-drift line in the launcher log is a problem', () => {
-  const d = readLauncherDiagnostics([censusLine(4, 4, 1), DRIFT_LINE].join('\n'));
-  assert.deepEqual(d.drift, [DRIFT_LINE]);
-  assert.equal(d.problems.length, 1);
-  assert.match(d.problems[0], /admission-drift alarm/);
-  // And a healthy log, with the very same census, is silent.
-  assert.deepEqual(readLauncherDiagnostics(censusLine(4, 4, 1)).problems, []);
-});
-
-// PINS: the census is SUMMED ACROSS SESSIONS on the raw lines. cc spawns a
-// launcher per connection, so one bound arm produces dozens of census lines;
-// deduping them — which the drift and passthrough halves DO — would silently
-// collapse identical sessions and under-report what the channel carried.
-test('the census sums every session, including identical ones', () => {
-  const d = readLauncherDiagnostics([
-    censusLine(3, 4, 1), censusLine(3, 4, 1), censusLine(0, 2, 0),
-  ].join('\n'));
-  assert.deepEqual(
-    { sessions: d.sessions, carried: d.carried, admitted: d.admitted, channels: d.channels },
-    { sessions: 3, carried: 6, admitted: 10, channels: 2 });
-  assert.deepEqual(d.problems, []);
-});
-
-// PINS that only a FINAL line is a session: the periodic `interim` lines are the
-// same launcher reporting again, so summing them would multiply every figure.
-// The tail's `released`, `expired` and `fell_back` are summed beside the head, and an
-// Infinity percentile (`inf`) still parses.
-test('interim census lines are parsed but not summed, and the tail is read', () => {
-  const d = readLauncherDiagnostics([
-    censusLine(1, 2, 1, 'interim', { released: 1 }),
-    censusLine(3, 4, 1, 'final', { released: 1, expired: 2, fellBack: 3, opP95Ms: Infinity }),
-    censusLine(2, 2, 1, 'final', { released: 0, expired: 1, fellBack: 1 }),
-  ].join('\n'));
-  assert.deepEqual(d.problems, []);
-  assert.deepEqual(d.other, [], 'an interim line is neither a session nor an other line');
-  assert.deepEqual(
-    { sessions: d.sessions, carried: d.carried, admitted: d.admitted, released: d.released, expired: d.expired, fellBack: d.fellBack },
-    { sessions: 2, carried: 5, admitted: 6, released: 1, expired: 3, fellBack: 4 });
-});
-
-// PINS that a tail field the reader SUMS cannot silently vanish: a final line
-// without one of them would otherwise read as zero, exactly like a run that
-// released, expired and fell back on nothing.
-test('a final census line missing a summed tail field is a problem', () => {
-  for (const key of ['released', 'expired', 'fell_back']) {
-    const line = censusLine(3, 4, 1).replace(new RegExp(` ${key}=\\d+`), '');
-    assert.equal(line.includes(`${key}=`), false, 'the fixture really dropped the field');
-    const d = readLauncherDiagnostics(line);
-    assert.equal(d.problems.length, 1, `missing ${key} is reported`);
-    assert.match(d.problems[0], new RegExp(key));
-    assert.equal(d.sessions, 0, 'and the malformed line is not summed as a session');
-  }
-  // A count printed as `inf` matches the line's shape but is not a count.
-  const inf = readLauncherDiagnostics(censusLine(3, 4, 1, 'final', { released: Infinity }));
-  assert.equal(inf.problems.length, 1, 'a non-numeric summed field is reported');
-  assert.deepEqual({ sessions: inf.sessions, released: inf.released }, { sessions: 0, released: 0 },
-    'and nothing NaN reaches the totals');
-});
-
-// PINS: an ABSENT census is not a problem. The channel-off arm builds no pool
-// and prints no census at all, so a reader that treated silence as a fault would
-// red half of every bound run.
-test('a log with no census at all is not a problem', () => {
-  const d = readLauncherDiagnostics('code-system launcher (docker): something diagnostic\n');
-  assert.deepEqual({ sessions: d.sessions, problems: d.problems }, { sessions: 0, problems: [] });
-  assert.deepEqual(d.other, ['code-system launcher (docker): something diagnostic']);
-  assert.deepEqual(readLauncherDiagnostics('').problems, []);
-});
-
-// PINS THE MIS-PARSE ALARM, the same failure mode `checkTally` guards for cc's
-// reporter: a census line whose NUMERIC shape moved parses to nothing, and a
-// run whose channel carried nothing looks identical. So an unparseable census
-// line is reported rather than skipped.
-test('a census line whose format moved is reported, not skipped', () => {
-  const d = readLauncherDiagnostics(`code-system launcher: ${CHANNEL_CENSUS_PREFIX} lots of ops`);
-  assert.equal(d.sessions, 0);
-  assert.equal(d.problems.length, 1);
-  assert.match(d.problems[0], /cannot parse — the line format moved/);
-});
-
-// PINS: THE GUARD CAN DETECT ITS OWN DEAFNESS. The whole alarm rests on a
-// redirect in tests/conformance-docker.mjs putting the launcher's stderr in a
-// file; remove it, or let the read path drift from the path handed to the shell,
-// and the log is empty, every check here passes vacuously, and the arm still
-// prints "the launcher raised no admission-drift alarm" — asserting a positive
-// fact it no longer has evidence for. An arm that RAN a channel and reports no
-// census at all is therefore red.
-test('an arm that expects a census and finds none is red, not silently deaf', () => {
-  for (const text of ['', '   \n\n', 'code-system launcher (docker): something diagnostic']) {
-    const d = readLauncherDiagnostics(text, { expectCensus: true });
-    assert.equal(d.problems.length, 1, `deafness must be loud for ${JSON.stringify(text)}`);
-    assert.match(d.problems[0], /no census line at all/);
-  }
-  // A census present, and the same log is silent.
-  assert.deepEqual(readLauncherDiagnostics(censusLine(4, 4, 1), { expectCensus: true }).problems, []);
-  // The channel-off arm builds no pool, so it expects none and must stay silent.
-  assert.deepEqual(readLauncherDiagnostics('').problems, []);
-});
-
-// PINS: everything else in the log is passed through DEDUPED, so the runner can
-// print it. This is what replaces cc's own bounded stderr tail, which the
-// redirect takes away — an ETRANSPORT message no longer quotes one.
-test('other diagnostic lines are passed through once each', () => {
-  const line = "code-system launcher: --remote is not accepted for kind 'docker'";
-  const d = readLauncherDiagnostics([line, line, line].join('\n'));
-  assert.deepEqual(d.other, [line]);
-  assert.deepEqual(d.problems, []);
-});
-
 // ── The parse of cc's reporter output ────────────────────────────────
 
 // PINS the parse against REAL captured output of a bound run: the counts, the
@@ -404,8 +275,7 @@ test('a parse that disagrees with the reporter tally is reported, not trusted', 
 // ── the agent bound run's manifest (tests/agentConformanceExpectations.mjs) ──
 
 // PINS the agent manifest against the run it was measured from: the battery
-// report of `npm run conformance:agent` (channel on; the off arm's outcome set
-// was identical), captured result lines only. The same checker validates it,
+// report of `npm run conformance:agent`, captured result lines only. The same checker validates it,
 // and every non-passing row of that run is an entry, with nothing extra.
 test('the agent manifest validates and matches the captured agent bound run exactly', async () => {
   const { EXPECTED_AGENT, EXPECTED_AGENT_TOTAL } = await import('./agentConformanceExpectations.mjs');

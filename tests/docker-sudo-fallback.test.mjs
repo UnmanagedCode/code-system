@@ -69,7 +69,6 @@ async function setup(t) {
   const l = new Launcher(['--kind', 'docker', '--no-pty'], {
     CODE_SYSTEM_DOCKER: undefined,
     CODE_SYSTEM_STORE: store.dir,
-    CODE_SYSTEM_CHANNEL: '0',
     PATH: `${dir}:${process.env.PATH}`,
     STUB_DIR: dir,
     STUB_LOG: path.join(dir, 'calls.log'),

@@ -4,6 +4,7 @@
 import { existsSync, promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createPools } from '../src/launcher/pool.mjs';
 
 export const SHELLS = ['/bin/dash', '/bin/bash'];
 
@@ -23,6 +24,25 @@ export async function scratch(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-shell-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
   return dir;
+}
+
+/** The part of a kind that starts `shell` on this machine, with `env` added to its environment. */
+export const localShells = (shell = '/bin/sh', env = {}) => ({
+  fileShells: () => ({
+    plan: (token) => ({ file: shell, args: [], cwd: '/', env: { ...process.env, ...env, CC_EXEC_TOKEN: token } }),
+  }),
+});
+
+/**
+ * How the launcher runs a script on `remote`: in its file shells, which end with the test.
+ * `t` is anything with an `after`, so node:test's own for a runner a whole file shares.
+ */
+export function poolRunner(t, transport, remote = null, limits = {}) {
+  const pools = createPools({
+    transport, reap: async ({ config, handle }) => transport.reap?.(config, handle), ...limits,
+  });
+  t.after(() => Promise.all(pools.close()));
+  return (op) => pools.run(remote, op);
 }
 
 /** A script that says it runs by creating `<gate>.<n>`, and goes on when `gate` exists. */

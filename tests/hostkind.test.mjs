@@ -74,9 +74,9 @@ test('with the guard open and NO flags, host advertises exactly what cc\'s core 
   const l = new Launcher(['--kind', 'host'], ALLOW);
   t.after(() => l.kill());
   const hs = await l.hello();
-  // This deep-equal is CAPABILITY_CONFIGS[0].caps, verbatim.
+  // This deep-equal is CAPABILITY_CONFIGS[0].caps, and `listEntries`.
   assert.deepEqual(hs.capabilities, {
-    processGroupSignal: true, remotes: false, remoteDescriptors: false, remoteListing: false, pty: HOST_PTY,
+    processGroupSignal: true, remotes: false, remoteDescriptors: false, remoteListing: false, pty: HOST_PTY, listEntries: true,
   });
   assert.match(hs.provider, /^code-system-host\/\S+$/);
 
@@ -91,9 +91,9 @@ test('--no-process-group-signal --no-pty lowers both capabilities and sets desce
   const l = new Launcher(['--kind', 'host', '--no-process-group-signal', '--no-pty'], ALLOW);
   t.after(() => l.kill());
   const hs = await l.hello();
-  // CAPABILITY_CONFIGS[1].caps, verbatim.
+  // CAPABILITY_CONFIGS[1].caps, and `listEntries`.
   assert.deepEqual(hs.capabilities, {
-    processGroupSignal: false, remotes: false, remoteDescriptors: false, remoteListing: false, pty: false,
+    processGroupSignal: false, remotes: false, remoteDescriptors: false, remoteListing: false, pty: false, listEntries: true,
   });
 
   // The grandchild's own stdout goes to /dev/null so it does not hold the

@@ -23,10 +23,10 @@
 // what keeps the codes deterministic across every target shell.
 
 import { randomBytes } from 'node:crypto';
+import { posix } from 'node:path';
 import {
   BINARY_SNIFF_BYTES, FS_ERROR_CODES, MAX_FILE_BYTES, ProtocolError, classifyStderr,
 } from './protocol.mjs';
-import { SIGNAL_EXIT_BASE } from './completion.mjs';
 
 // Single-quote for `sh -c`. Everything we interpolate is a path or a number
 // from a frame, so nothing may be allowed to reach the shell as syntax.
@@ -88,7 +88,7 @@ export const doneMark = (nonce) => `${DONE_TAG}-${nonce}`;
 
 let tmpSeq = 0;
 
-export function tempNameFor(targetPath) {
+function tempNameFor(targetPath) {
   return `${targetPath}.${process.pid}.${tmpSeq++}.tmp`;
 }
 
@@ -99,6 +99,9 @@ function stagingName() {
   return `/tmp/cc-write-${randomBytes(16).toString('hex')}`;
 }
 
+// EVERY SCRIPT RUNS IN A HELD SHELL (shell.mjs), whose next operation must find it as it
+// was: one that exits or exports brings a subshell of its own.
+
 export function buildReadScript({ path, offset = 0, length = null, maxBytes = MAX_FILE_BYTES, nonce = makeNonce() }) {
   const p = shellQuote(path);
   const off = Number.isFinite(offset) ? Math.max(0, Math.trunc(offset)) : 0;
@@ -108,7 +111,7 @@ export function buildReadScript({ path, offset = 0, length = null, maxBytes = MA
   const refuse = (code, fmt, arg) => refuseLine(nonce, code, fmt, arg);
   const mark = doneMark(nonce);
   return [
-    'LC_ALL=C; export LC_ALL',
+    '( LC_ALL=C; export LC_ALL',
     `p=${p}`,
     // Order matters: existence first (a broken symlink is ENOENT because -e
     // follows), then directory, then readability.
@@ -127,31 +130,56 @@ export function buildReadScript({ path, offset = 0, length = null, maxBytes = MA
     `printf '${STAT_TAG} %s %s %s\\n' "$mode" "$size" "$want"`,
     // Nothing follows the pipeline, so the script's status is `base64`'s own.
     `if [ "$want" -gt 0 ]; then { printf '${mark}'; tail -c +${off + 1} -- "$p" && printf '${mark}'; }`
-      + ` | head -c $((want + ${2 * mark.length})) | base64; fi`,
+      + ` | head -c $((want + ${2 * mark.length})) | base64; fi )`,
   ].join('\n');
 }
 
-// `bytes` is the DECODED size of the payload, and every mode checks it: a
-// transfer cut mid-way is an ordinary end of input on the far side, and
-// `base64 -d` exits 0 when it falls on a 4-character boundary. A cut stream is
-// always a prefix, so the size is enough.
-export function buildWriteScript({ path, bytes, mode = null, atomic = false, exclusive = false, tmpPath, nonce = makeNonce() }) {
-  if (!Number.isSafeInteger(bytes) || bytes < 0) {
-    throw new TypeError(`buildWriteScript needs the payload's size in bytes; got ${bytes}`);
-  }
+const octal = (mode) => (mode & 0o7777).toString(8).padStart(4, '0');
+
+// An atomic write's payload ends with this line. That it arrives, behind `head`, proves
+// that all of the payload did.
+const PAYLOAD_END = '.';
+
+// ATOMIC: temp-then-rename, so a reader never sees a torn write, and `chmod` lands on the
+// temp before it is installed, so an edited script stays executable. It creates the
+// parent directory (systems-protocol.md §6).
+//
+// It runs in the held shell itself and starts only what it cannot do without, because
+// process starts are what costs on Windows. After a refusal the payload is still
+// unread: shell.mjs gives such a shell up.
+function buildAtomicWriteScript({ path, encodedBytes, mode, tmpPath, nonce }) {
+  const no = (code, text, arg) => `{ printf '${ERR_TAG}-${nonce} ${code}\\n%s: ${text}\\n' ${arg} >&2; (exit 2); }`;
+  // Git's tools split a path at a backslash too, so only its own `dirname` can tell.
+  const dir = path.includes('\\') ? '$(dirname -- "$p")' : shellQuote(posix.dirname(path));
+  const chmod = mode === null ? '' : `LC_ALL=C chmod ${octal(mode)} -- "$t" && `;
+  return `p=${shellQuote(path)}
+t=${shellQuote(tmpPath)}
+d=${dir}
+[ -d "$d" ] || mkdir -p -- "$d" 2>/dev/null
+if [ ! -d "$d" ] && [ -e "$d" ]; then ${no('ENOTDIR', 'Not a directory', '"$d"')}
+elif [ ! -d "$d" ]; then ${no('ENOENT', 'No such file or directory', '"$d"')}
+elif [ -d "$p" ]; then ${no('EISDIR', 'Is a directory', '"$p"')}
+elif [ ! -w "$d" ]; then ${no('EACCES', 'Permission denied', '"$d"')}
+elif ! { head -c ${encodedBytes} | LC_ALL=C base64 -d > "$t"; }; then rm -f -- "$t"; (exit 1)
+elif go=; read -r go; [ "$go" != '${PAYLOAD_END}' ]; then
+  rm -f -- "$t"; ${no('ETRANSPORT', 'the payload did not fully arrive; the file was not changed', '"$p"')}
+elif ${chmod}LC_ALL=C mv -f -- "$t" "$p"; then printf '${doneMark(nonce)}\\n'
+else rm -f -- "$t"; (exit 1)
+fi`;
+}
+
+// `bytes` is the DECODED size of the payload, checked before the target is touched: a cut
+// stream is a prefix, and `base64 -d` exits 0 when it ends on a 4-character boundary.
+function buildDirectWriteScript({ path, bytes, encodedBytes, mode, exclusive, tmpPath, nonce }) {
   const p = shellQuote(path);
   const refuse = (code, fmt, arg) => refuseLine(nonce, code, fmt, arg);
-  const lines = ['LC_ALL=C; export LC_ALL', `p=${p}`, `d=$(dirname -- "$p")`];
+  const lines = [`head -c ${encodedBytes} | ( LC_ALL=C; export LC_ALL`, `p=${p}`, `d=$(dirname -- "$p")`];
 
   if (exclusive) {
     // A cheap pre-check for the common case. It is NOT the guarantee — see the
     // `set -C` below, which is.
     // `-L` too: a dangling symlink exists, and `-e` follows it.
     lines.push(`if [ -e "$p" ] || [ -L "$p" ]; then ${refuse('EEXIST', '%s: File exists', '"$p"')}; fi`);
-  }
-  if (atomic) {
-    // An atomic write CREATES THE PARENT DIRECTORY (systems-protocol.md §6).
-    lines.push(`[ -d "$d" ] || mkdir -p -- "$d" 2>/dev/null`);
   }
   lines.push(
     `if [ ! -d "$d" ]; then`,
@@ -161,9 +189,7 @@ export function buildWriteScript({ path, bytes, mode = null, atomic = false, exc
     `if [ -d "$p" ]; then ${refuse('EISDIR', '%s: Is a directory', '"$p"')}; fi`,
   );
 
-  const chmod = mode === null || mode === undefined
-    ? null
-    : (mode & 0o7777).toString(8).padStart(4, '0');
+  const chmod = mode === null ? null : octal(mode);
 
   const rmTmp = `rm -f -- "$t"`;
   const orUndo = (undo) => `|| { rc=$?; ${undo}; exit $rc; }`;
@@ -173,20 +199,7 @@ export function buildWriteScript({ path, bytes, mode = null, atomic = false, exc
     + ` || { ${undo}; ${refuse('ETRANSPORT', `%s: the payload did not fully arrive; ${outcome}`, '"$p"')}; }`;
   const needDir = `if [ ! -w "$d" ]; then ${refuse('EACCES', '%s: Permission denied', '"$d"')}; fi`;
 
-  if (atomic) {
-    // Temp-then-rename, so a reader never sees a torn write — and the rename is
-    // what makes `mode` PRESERVING: chmod lands on the temp before it is
-    // installed, so an edited script does not come back 0644 and silently stop
-    // being executable.
-    lines.push(
-      needDir,
-      `t=${shellQuote(tmpPath)}`,
-      `base64 -d > "$t" ${orUndo(rmTmp)}`,
-      verify('t', rmTmp, 'the file was not changed'),
-      ...(chmod ? [`chmod ${chmod} -- "$t" ${orUndo(rmTmp)}`] : []),
-      `mv -f -- "$t" "$p" ${orUndo(rmTmp)}`,
-    );
-  } else if (exclusive) {
+  if (exclusive) {
     // THE ACTUAL GUARANTEE, and the reason the pre-check above is not enough.
     // Testing `-e` and then truncating in a separate command is check-then-act:
     // a writer creating the target in between would be TRUNCATED rather than
@@ -251,8 +264,24 @@ export function buildWriteScript({ path, bytes, mode = null, atomic = false, exc
     );
   }
   // Reached only past every step above, each of which exits on failure.
-  lines.push(`printf '${doneMark(nonce)}\\n'`);
+  lines.push(`printf '${doneMark(nonce)}\\n' )`);
   return lines.join('\n');
+}
+
+/**
+ * One write as `{script, payload}` for a held shell. The payload is base64 on stdin, never
+ * argv, which has a length limit and would put file bytes into a process listing.
+ */
+export function buildWrite({ path, data, mode = null, atomic = false, exclusive = false, nonce = makeNonce() }) {
+  const encoded = data.toString('base64');
+  const o = { path, mode, nonce, bytes: data.length, encodedBytes: encoded.length };
+  if (atomic) {
+    return {
+      script: buildAtomicWriteScript({ ...o, tmpPath: tempNameFor(path) }),
+      payload: Buffer.from(`${encoded}${PAYLOAD_END}\n`),
+    };
+  }
+  return { script: buildDirectWriteScript({ ...o, exclusive, tmpPath: stagingName() }), payload: Buffer.from(encoded) };
 }
 
 // Read our own verdict off the tagged line if the script emitted one, and strip
@@ -322,42 +351,14 @@ function unfinishedRead(path, exitCode, stderr) {
     { exitCode, stderr: text });
 }
 
-// `isBinary` is OF THE RETURNED RANGE, not of the file: a ranged read from an offset
-// answers about that range (systems-protocol.md §6).
-const readAnswer = ({ size, mode, data }) => ({
-  size, mode, isBinary: data.subarray(0, BINARY_SNIFF_BYTES).includes(0), data,
-});
-
 /**
- * `short` puts a short form of a whole-file read in front of the script (fileforms.mjs →
- * `shortRead`); `onFellBack()` is told when one did not do it. The script's answer, from
- * behind the form or from an op of its own, is then the read's.
- *
- * @param {(req:{script:string, stdinData?:Buffer|null, short?:object|null}) => Promise<{code:number, stdout:Buffer, stderr:string, short?:true}>} runExec
+ * @param {(op:{script:string, payload?:Buffer}) => Promise<{code:number, stdout:Buffer, stderr:string}>} run
+ *   one script in a held shell (`Shell.run`)
  * @returns {Promise<{size:number, mode:number, isBinary:boolean, data:Buffer}>}
  */
-export async function readFileOp(runExec, {
-  path, offset = 0, length = null, signal = null, short = null, onFellBack = null,
-}) {
+export async function readFileOp(run, { path, offset = 0, length = null }) {
   const nonce = makeNonce();
-  const script = buildReadScript({ path, offset, length, nonce });
-  const form = !offset && length === null ? short?.({ path, script }) ?? null : null;
-  let { code, stdout, stderr, short: formed } = await runExec({
-    script, signal, short: form && { script: form.script },
-  });
-  if (formed) {
-    const { fellBack, out, file } = form.parse(stdout);
-    if (code === 0 && file) return readAnswer(file);
-    // Killed, by its status: the script never ran, so what there is came from the form.
-    if (!fellBack && code !== 0) {
-      throw out.length > 0 ? unfinishedRead(path, code, stderr)
-        : refuse(stderr, code, nonce, `read of '${path}' failed with exit ${code}`);
-    }
-    onFellBack?.();
-    if (fellBack) stdout = out;
-    else ({ code, stdout, stderr } = await runExec({ script, signal }));
-  }
-  const out = Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout));
+  const { code, stdout: out, stderr } = await run({ script: buildReadScript({ path, offset, length, nonce }) });
   const nl = out.indexOf(0x0a);
   const head = HEADER.exec(out.subarray(0, Math.max(nl, 0)).toString('utf8'));
   if (!head) {
@@ -373,19 +374,13 @@ export async function readFileOp(runExec, {
   const size = Number(head[2]);
   const data = completePayload(out.subarray(nl + 1), Number(head[3]), nonce);
   if (code !== 0 || data === null) throw unfinishedRead(path, code, stderr);
-  return readAnswer({ size, mode, data });
+  // `isBinary` is OF THE RETURNED RANGE, not of the file: a ranged read from an offset
+  // answers about that range (systems-protocol.md §6).
+  return { size, mode, isBinary: data.subarray(0, BINARY_SNIFF_BYTES).includes(0), data };
 }
 
-/**
- * `short` makes a short form of an atomic write (fileforms.mjs → `shortWrite`), or
- * answers null; `onFellBack(code)` is told when one did not do it. The script then runs
- * as a second op, and its answer is the write's.
- *
- * @param {(req:{script:string, stdinData?:Buffer|null, short?:object|null}) => Promise<{code:number, stdout:Buffer, stderr:string, short?:true}>} runExec
- */
-export async function writeFileOp(runExec, {
-  path, data, mode = null, atomic = false, exclusive = false, signal = null, short = null, onFellBack = null,
-}) {
+/** @param {(op:{script:string, payload?:Buffer}) => Promise<{code:number, stdout:Buffer, stderr:string}>} run  as `readFileOp`'s */
+export async function writeFileOp(run, { path, data, mode = null, atomic = false, exclusive = false }) {
   if (atomic && exclusive) {
     // An atomic write ends in a rename, which overwrites by definition, so the
     // combination has no honest meaning.
@@ -395,20 +390,7 @@ export async function writeFileOp(runExec, {
     throw new ProtocolError('EFBIG', `write to '${path}' exceeds the ${MAX_FILE_BYTES}-byte protocol cap`);
   }
   const nonce = makeNonce();
-  const tmpPath = atomic ? tempNameFor(path) : stagingName();
-  const script = buildWriteScript({ path, mode, atomic, exclusive, nonce, bytes: data.length, tmpPath });
-  // The payload rides to the far side as base64 on the command's stdin — never
-  // through argv, which has a length limit and would put file bytes into a
-  // process listing. A short form writes it with the held shell's own `printf`, which
-  // is no process.
-  const stdinData = Buffer.from(data.toString('base64'), 'utf8');
-  const form = atomic ? short?.({ path, tmpPath, mode, data, mark: doneMark(nonce) }) ?? null : null;
-  let res = await runExec({ script, stdinData, signal, short: form });
-  if (res.short && res.code < SIGNAL_EXIT_BASE && (res.code !== 0 || !res.stdout.includes(doneMark(nonce)))) {
-    onFellBack?.(res.code);
-    res = await runExec({ script, stdinData, signal });
-  }
-  const { code, stdout, stderr } = res;
+  const { code, stdout, stderr } = await run(buildWrite({ path, data, mode, atomic, exclusive, nonce }));
   if (code !== 0) throw refuse(stderr, code, nonce, `write to '${path}' failed with exit ${code}`);
   // Matched anywhere in stdout: a login shell may print a banner ahead of it.
   if (!String(stdout).includes(doneMark(nonce))) {

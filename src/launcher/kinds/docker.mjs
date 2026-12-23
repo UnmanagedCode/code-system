@@ -37,8 +37,8 @@ export const KIND_META = {
   // A container's filesystem belongs to the workload, so imaging all of it is
   // the useful default. Applied AT REGISTRATION ONLY (`mirrorsByDefault`).
   mirrorByDefault: true,
-  // THIS KIND OFFERS `channelPlan`, so its card carries a channel cap
-  // (`hasChannelPool`). tests/kindmeta.test.mjs pins the flag to the method.
+  // How many file shells a remote may have is a setting on its card
+  // (`hasChannelPool`). tests/kindmeta.test.mjs pins the flag to `fileShells`.
   channelPool: true,
   configFields: [
     {
@@ -66,7 +66,7 @@ export const KIND_META = {
 };
 
 // cc's placeholder cwd — the one every derivation carries, and the one the
-// held-open channel runs at. Not a location (systems-protocol.md §7).
+// file shells run at. Not a location (systems-protocol.md §7).
 const PLACEHOLDER_CWD = '/';
 
 // What `docker exec -u` accepts: a name or uid, optionally `:group`.
@@ -188,8 +188,7 @@ export const DETACH_KEYS = 'ctrl-\\,ctrl-],ctrl-^,ctrl-_,ctrl-@,ctrl-y,ctrl-x,ct
 // An explicit `cli` PINS the invocation and the resolver is never consulted
 // (tests, conformance). Otherwise the invocation is read from the resolver at
 // EVERY plan or run, never captured here, so a mode change reaches the next
-// command — and the channel pool, which keys on the plan argv, moves to a new
-// bucket by itself.
+// command and the next file shell. A shell that is open keeps the client it has.
 export function createDockerTransport({ cli, resolver = sharedDockerCli } = {}) {
   // Validated once, only so a malformed override still throws at construction.
   if (!cli) dockerOverrideArgv(process.env);
@@ -369,39 +368,6 @@ export function createDockerTransport({ cli, resolver = sharedDockerCli } = {}) 
       args.push('-e', `${TOKEN_VAR}=${req.token}`, '--', container, ...req.command);
       const argv = argv0();
       return { file: argv[0], args: [...argv.slice(1), ...args], env: undefined };
-    },
-
-    // THE HELD-OPEN CHANNEL'S ARGV. PURE, exactly as `spawnPlan` is, and for
-    // the same reason: the core spawns what this returns, so the whole argv is
-    // assertable with no docker present.
-    //
-    // ONE ARGV FOR EVERY CANDIDATE OP, which is what makes a channel possible at
-    // all: every op that may ride it carries `cwd: '/'` (cc's placeholder), no
-    // frame `env`, and `stdin: 'ignore'` — so nothing per-op is left to put on
-    // this command line. The core keys its pool on this argv, which is therefore
-    // (container, identity, remote) and nothing else.
-    //
-    // `CC_REMOTE` RIDES THE CHANNEL rather than each op: the ops inherit it from
-    // the shell, and it is the POSITIVE ROUTING EVIDENCE cc's conformance suite
-    // asserts on — on a host where every target may be the same filesystem,
-    // "the command worked" is what a misroute also looks like.
-    //
-    // `CC_EXEC_TOKEN` IS DELIBERATELY ABSENT. A channel-wide token would mean
-    // reaping one op killed the channel and every other op on it; instead each
-    // op carries its own as the far-side command's environment prefix
-    // (src/launcher/channel.mjs), which reaches that op's whole process tree and
-    // nothing else. `reap` and `reapscript.mjs` are unchanged.
-    //
-    // `-i` ALWAYS, because the channel's stdin IS the command stream.
-    channelPlan(config, { remoteId = null } = {}) {
-      const container = String(config?.container ?? '');
-      const args = ['exec', '-i', '-w', PLACEHOLDER_CWD];
-      const user = String(config?.user ?? '');
-      if (user) args.push('-u', user);
-      if (remoteId !== null) args.push('-e', `CC_REMOTE=${remoteId}`);
-      args.push('--', container, '/bin/sh');
-      const argv = argv0();
-      return { file: argv[0], args: [...argv.slice(1), ...args] };
     },
 
     // `-i` always: a shell's stdin is where its commands come from.

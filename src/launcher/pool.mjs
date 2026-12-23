@@ -83,6 +83,7 @@ class Pool {
       signal?.addEventListener('abort', onAbort, { once: true });
       op.forget = () => signal?.removeEventListener('abort', onAbort);
       this.#waiting.push(op);
+      this.#trim();
       this.#assign();
       this.#grow();
       this.#rest();
@@ -96,6 +97,14 @@ class Pool {
     for (const op of this.#waiting.splice(0)) op.reject(new ProtocolError('ETRANSPORT', 'the launcher is shutting down'));
     for (const shell of [...this.#shells.keys()]) shell.kill('it is being closed');
     return this.#source.close?.();
+  }
+
+  // A running operation keeps its shell also above a lowered cap.
+  #trim() {
+    for (const [shell, running] of this.#shells) {
+      if (this.#shells.size <= this.#cap) return;
+      if (running === null) shell.kill('the remote may have fewer shells now');
+    }
   }
 
   #assign() {
@@ -120,8 +129,8 @@ class Pool {
     op.forget();
     if (shell.ended) return;
     this.#shells.set(shell, null);
-    if (this.#shells.size > this.#cap) shell.kill('the remote may have fewer shells now');
-    else this.#assign();
+    this.#trim();
+    this.#assign();
     this.#rest();
   }
 

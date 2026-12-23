@@ -393,24 +393,6 @@ for (const over of OVER) {
   });
 }
 
-// PINS: an abandoned internal run (file op, resize relay) ends at the abort,
-// not when whatever holds its output lets go.
-test('makeRunner: an abort rejects at once, with the output still held', async (t) => {
-  const fx = await fixture(t);
-  const run = makeRunner(transportOf(), {});
-  const ac = new AbortController();
-  let failure = null;
-  run({
-    script: `set -- ${shellQuote(fx.dir)} ${shellQuote(HOLDER)}\n${CLIENT}`,
-    signal: ac.signal,
-  }).catch((e) => { failure = e; });
-  assert.ok(await until(() => existsSync(fx.at('ready'))));
-  ac.abort();
-  assert.ok(await until(() => failure), 'rejected');
-  assert.match(failure.message, /closed by the client/);
-  assert.ok(fx.holderAlive(), 'while the output was still held');
-});
-
 // ── how an exec nobody stopped ended ───────────────────────────────────
 
 // A far side that prints the completion marks: `$N` is the exec's nonce.
@@ -522,22 +504,19 @@ test('a client killed by a signal we did not send is a lost connection', async (
   }
 });
 
-// PINS: the internal runner takes the same answers as an `exec` frame, and tells its
-// caller of a lost operation once, so that it is reaped.
-test('the runner filters the marks and reports a lost operation once', async (t) => {
+// PINS: the backend's runner takes the same answers as an `exec` frame.
+test('the runner filters the marks and names a lost operation', async (t) => {
   const { dir } = await fixture(t);
   const cases = [
-    { script: `${START}echo out; ${END(3)}exit 0`, code: 3, lost: 0 },
-    { script: `${START}echo out; exit 0`, error: 'ETRANSPORT', lost: 1 },
-    { script: 'exit 255', error: 'ETRANSPORT', lost: 0 },
-    { script: 'kill -9 $$', plan: () => ({}), error: 'ETRANSPORT', lost: 1 },
+    { script: `${START}echo out; ${END(3)}exit 0`, code: 3 },
+    { script: `${START}echo out; exit 0`, error: 'ETRANSPORT' },
+    { script: 'exit 255', error: 'ETRANSPORT' },
+    { script: 'kill -9 $$', plan: () => ({}), error: 'ETRANSPORT' },
   ];
-  for (const { script, plan = MARKED, code, error, lost } of cases) {
-    let told = 0;
+  for (const { script, plan = MARKED, code, error } of cases) {
     const transport = transportOf({ plan: (req) => ({ cwd: dir, ...plan(req) }) });
-    const got = await makeRunner(transport, {}, null, { onLost: () => { told++; } })({ script }).catch(e => e);
+    const got = await makeRunner(transport, {})({ script }).catch(e => e);
     if (error) assert.equal(got.code, error, script);
     else assert.deepEqual([got.code, got.stdout.toString(), got.stderr], [code, 'out\n', '']);
-    assert.equal(told, lost, script);
   }
 });

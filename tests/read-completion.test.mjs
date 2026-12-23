@@ -5,22 +5,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, promises as fs } from 'node:fs';
+import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { ChannelPool } from '../src/launcher/channel.mjs';
 import { readFileOp } from '../src/launcher/fileops.mjs';
-import { createHostTransport } from '../src/launcher/kinds/host.mjs';
-import { makeRunner } from '../src/launcher/run.mjs';
 import { tempStore } from './helpers.mjs';
-
-const host = createHostTransport({});
-
-const bashHost = {
-  ...host,
-  spawnPlan: (config, req) => host.spawnPlan(config, { ...req, argv: ['/bin/bash', ...req.argv.slice(1)] }),
-};
-
-const SHELLS = [['sh', host], ...(existsSync('/bin/bash') ? [['bash', bashHost]] : [])];
+import { SHELLS, localKind, localShells, poolRunner } from './shellFixture.mjs';
 
 const realTool = (name) => execFileSync('/bin/sh', ['-c', `command -v ${name}`], { encoding: 'utf8' }).trim();
 const TAIL = realTool('tail');
@@ -47,19 +36,16 @@ async function fileOf(t, data) {
   return p;
 }
 
-async function shimEnv(t, tool, body) {
+const runnerOf = (t, shell, env) => poolRunner(t, localShells(shell, env));
+
+/** A `PATH` that finds `body` under `tool` before the real one. */
+async function shimPath(t, tool, body) {
   const dir = await freshDir(t);
   await fs.writeFile(path.join(dir, tool), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
-  return { ...process.env, PATH: `${dir}:${process.env.PATH}` };
+  return `${dir}:${process.env.PATH}`;
 }
 
-/** `transport` whose `PATH` finds `body` under `tool` before the real one. */
-async function shimmed(t, transport, tool, body) {
-  const env = await shimEnv(t, tool, body);
-  return { ...transport, spawnPlan: (config, req) => ({ ...transport.spawnPlan(config, req), env }) };
-}
-
-const runnerOf = (transport) => makeRunner(transport, {}, null);
+const shimmed = async (t, shell, tool, body) => runnerOf(t, shell, { PATH: await shimPath(t, tool, body) });
 
 /** The refusal a read answers with; fails the test if it answers data instead. */
 async function refusal(run, req) {
@@ -72,9 +58,9 @@ async function refusal(run, req) {
 // INVARIANT: a file that passes the readability check and then fails to read is
 // refused. No shim: `/proc/self/mem` is readable and gives an I/O error at
 // offset 0.
-for (const [shell, transport] of SHELLS) {
-  test(`${shell}: a file that is readable and then fails to read is EUNKNOWN`, async () => {
-    const e = await refusal(runnerOf(transport), { path: '/proc/self/mem', length: 4096 });
+for (const shell of SHELLS) {
+  test(`${shell}: a file that is readable and then fails to read is EUNKNOWN`, async (t) => {
+    const e = await refusal(runnerOf(t, shell), { path: '/proc/self/mem', length: 4096 });
     assert.equal(e.code, 'EUNKNOWN', e.message);
   });
 }
@@ -87,10 +73,10 @@ const TAIL_FAILURES = [
   // A shell may or may not report the kill on stderr, which decides the code.
   ['prints part then is killed', `${TAIL} "$@" | ${HEAD} -c 100\nkill -9 $$`, ['ETRANSPORT', 'EUNKNOWN']],
 ];
-for (const [shell, transport] of SHELLS) {
+for (const shell of SHELLS) {
   for (const [what, body, codes] of TAIL_FAILURES) {
     test(`${shell}: a read whose tail ${what} is refused`, async (t) => {
-      const run = runnerOf(await shimmed(t, transport, 'tail', body));
+      const run = await shimmed(t, shell, 'tail', body);
       const e = await refusal(run, { path: await fileOf(t, CONTENT) });
       assert.ok(codes.includes(e.code), `${e.code}: ${e.message}`);
     });
@@ -98,8 +84,8 @@ for (const [shell, transport] of SHELLS) {
 
   // INVARIANT: an unfinished read never reports the file as absent.
   test(`${shell}: an unfinished read is not ENOENT, whatever stderr says`, async (t) => {
-    const run = runnerOf(await shimmed(t, transport, 'tail',
-      'echo "tail: x: No such file or directory" >&2; exit 1'));
+    const run = await shimmed(t, shell, 'tail',
+      'echo "tail: x: No such file or directory" >&2; exit 1');
     const e = await refusal(run, { path: await fileOf(t, CONTENT) });
     assert.notEqual(e.code, 'ENOENT', e.message);
   });
@@ -111,41 +97,20 @@ const STAGE_FAILURES = [
   ['base64 is killed after 1000 bytes', 'base64', `${BASE64} "$@" | ${HEAD} -c 1000\nkill -9 $$`],
   ['base64 emits half and exits 0', 'base64', `${BASE64} "$@" | ${HEAD} -c 20000`],
 ];
-for (const [shell, transport] of SHELLS) {
+for (const shell of SHELLS) {
   for (const [what, tool, body] of STAGE_FAILURES) {
     test(`${shell}: a read is refused when ${what}`, async (t) => {
-      const run = runnerOf(await shimmed(t, transport, tool, body));
+      const run = await shimmed(t, shell, tool, body);
       await refusal(run, { path: await fileOf(t, CONTENT) });
     });
   }
 
-  // INVARIANT: a read whose script's own shell is killed midway is refused even
-  // when the transport reports exit status 0 for it.
-  test(`${shell}: a read killed midway and reported as exit 0 is ETRANSPORT`, async (t) => {
-    const env = await shimEnv(t, 'base64', `${BASE64} "$@" | ${HEAD} -c 1000\nkill -9 $PPID`);
-    const status = path.join(await freshDir(t), 'status');
-    const run = runnerOf({
-      ...transport,
-      spawnPlan(config, req) {
-        const plan = transport.spawnPlan(config, req);
-        // The wrapping shell's own report of the kill goes nowhere: it is not
-        // part of what the far side said.
-        return {
-          ...plan, file: '/bin/sh',
-          // `$?` there is the script's own shell's: 137 only if that was what
-          // died.
-          args: ['-c', `exec 3>&2 2>/dev/null; "$@" 2>&3 3>&- & wait $!; echo $? > '${status}'; exit 0`,
-            'sh', plan.file, ...plan.args],
-          env,
-        };
-      },
-    });
-    let reported;
-    const spying = async (req) => { const res = await run(req); reported = res.code; return res; };
-    const e = await refusal(spying, { path: await fileOf(t, CONTENT) });
-    assert.equal(reported, 0, 'the refusal did not come from the exit status');
-    assert.equal((await fs.readFile(status, 'utf8')).trim(), '137', "it killed the script's own shell");
-    assert.equal(e.code, 'ETRANSPORT', e.message);
+  // INVARIANT: a read whose script's own shell is killed midway is refused.
+  test(`${shell}: a read killed midway is refused`, async (t) => {
+    const run = await shimmed(t, shell, 'base64', `${BASE64} "$@" | ${HEAD} -c 1000\nkill -9 $PPID`);
+    const e = await refusal(run, { path: await fileOf(t, CONTENT) });
+    // bash says on stderr what was killed, which decides the code.
+    assert.ok(['ETRANSPORT', 'EUNKNOWN'].includes(e.code), `${e.code}: ${e.message}`);
   });
 }
 
@@ -154,7 +119,7 @@ for (const [size, step] of [[1, 1], [57, 1], [1000, 17]]) {
   test(`a ${size}-byte read cut at ${step === 1 ? 'every byte' : 'sampled bytes'} is never partial`, async (t) => {
     const data = bytes(size);
     const p = await fileOf(t, data);
-    const run = runnerOf(host);
+    const run = runnerOf(t);
     let full;
     await readFileOp(async (req) => {
       const res = await run(req);
@@ -216,7 +181,7 @@ const FOREIGN = [
 for (const [what, data, length, rewrite] of FOREIGN) {
   test(`foreign bytes ${what} are refused`, async (t) => {
     const p = await fileOf(t, data);
-    await refusal(tampered(runnerOf(host), rewrite), { path: p, length });
+    await refusal(tampered(runnerOf(t), rewrite), { path: p, length });
   });
 }
 
@@ -259,13 +224,14 @@ test('without a closing mark only the exact count is accepted', async () => {
 const MARK_LENGTH = 'CCDONE-000000000000'.length;
 const NEAR = [0, 1, MARK_LENGTH - 1, MARK_LENGTH, MARK_LENGTH + 1,
   2 * MARK_LENGTH - 1, 2 * MARK_LENGTH, 2 * MARK_LENGTH + 1];
-for (const [shell, transport] of SHELLS) {
+for (const shell of SHELLS) {
   test(`${shell}: lengths around the file size answer exactly`, async (t) => {
     const data = bytes(100);
+    const run = runnerOf(t, shell);
     const p = await fileOf(t, data);
     for (const k of NEAR) {
       for (const length of [data.length - k, data.length + k]) {
-        const res = await readFileOp(runnerOf(transport), { path: p, length });
+        const res = await readFileOp(run, { path: p, length });
         assert.deepEqual(res.data, data.subarray(0, length), `length ${length}`);
       }
     }
@@ -276,7 +242,7 @@ for (const [shell, transport] of SHELLS) {
 // with the code its stderr calls for.
 test('a complete payload under a non-zero exit is refused by what stderr says', async (t) => {
   const p = await fileOf(t, CONTENT);
-  const run = runnerOf(host);
+  const run = runnerOf(t);
   for (const [stderr, code] of [
     ['', 'ETRANSPORT'],
     ['x: Permission denied\n', 'EACCES'],
@@ -300,11 +266,11 @@ async function assertRead(run, req, data, size) {
 
 // INVARIANT: a read that legitimately returns fewer bytes than asked, or none,
 // still succeeds, with the size `stat` answered.
-for (const [shell, transport] of SHELLS) {
-  const run = runnerOf(transport);
+for (const shell of SHELLS) {
   const none = Buffer.alloc(0);
 
   test(`${shell}: empty file, zero length, offset past the end and length beyond it`, async (t) => {
+    const run = runnerOf(t, shell);
     await assertRead(run, { path: await fileOf(t, none) }, none, 0);
     const p = await fileOf(t, CONTENT);
     await assertRead(run, { path: p, length: 0 }, none, CONTENT.length);
@@ -315,18 +281,19 @@ for (const [shell, transport] of SHELLS) {
 
   test(`${shell}: a file growing during a whole read answers the size stat saw`, async (t) => {
     const p = await fileOf(t, CONTENT);
-    const grown = runnerOf(await shimmed(t, transport, 'tail', `printf 'MORE' >> '${p}'\nexec ${TAIL} "$@"`));
+    const grown = await shimmed(t, shell, 'tail', `printf 'MORE' >> '${p}'\nexec ${TAIL} "$@"`);
     await assertRead(grown, { path: p }, CONTENT, CONTENT.length);
   });
 
   test(`${shell}: a file shrinking during the read answers the bytes still there`, async (t) => {
     const p = await fileOf(t, CONTENT);
-    const shrunk = runnerOf(await shimmed(t, transport, 'tail',
-      `${HEAD} -c 100 '${p}' > '${p}.new'; cat '${p}.new' > '${p}'\nexec ${TAIL} "$@"`));
+    const shrunk = await shimmed(t, shell, 'tail',
+      `${HEAD} -c 100 '${p}' > '${p}.new'; cat '${p}.new' > '${p}'\nexec ${TAIL} "$@"`);
     await assertRead(shrunk, { path: p }, CONTENT.subarray(0, 100), CONTENT.length);
   });
 
-  test(`${shell}: files whose stat size is 0 answer by the requested length`, async () => {
+  test(`${shell}: files whose stat size is 0 answer by the requested length`, async (t) => {
+    const run = runnerOf(t, shell);
     const version = await fs.readFile('/proc/version');
     await assertRead(run, { path: '/proc/version', length: 4096 }, version, 0);
     await assertRead(run, { path: '/proc/version' }, none, 0);
@@ -334,21 +301,19 @@ for (const [shell, transport] of SHELLS) {
   });
 }
 
-// ── the held-open channel ────────────────────────────────────────────
+// ── the shell afterwards ─────────────────────────────────────────────
 
-// INVARIANT: the script's shell outlives everything it started, so a failed
-// read leaves nothing for the next op on the channel, and costs no reopen.
-test('a failed read on a channel keeps its stderr to itself and keeps the channel', async (t) => {
+// INVARIANT: the script outlives everything it started, so a failed read leaves nothing
+// for the next operation in its shell, and costs no other shell.
+test('a failed read keeps its stderr to itself and keeps its shell', async (t) => {
   const armed = path.join(await freshDir(t), 'armed');
   await fs.writeFile(armed, '');
   // Once: kills the shell that ran it, and speaks later.
-  const env = await shimEnv(t, 'tail',
+  const PATH = await shimPath(t, 'tail',
     `if [ -e '${armed}' ]; then rm -f '${armed}'; kill -9 $PPID; sleep 0.2; echo LATE >&2; exit 0; fi\n`
     + `exec ${TAIL} "$@"`);
-  const transport = { ...host, channelPlan: () => ({ file: '/bin/sh', args: [], env }) };
-  const pool = new ChannelPool({ transport, maxPerTarget: 1 });
-  t.after(() => pool.close());
-  const run = makeRunner(transport, {}, null, { channels: pool });
+  const kind = localKind(await freshDir(t), { before: `PATH='${PATH}'; export PATH` });
+  const run = poolRunner(t, kind.transport);
   const p = await fileOf(t, CONTENT);
 
   const e = await refusal(run, { path: p });
@@ -358,6 +323,5 @@ test('a failed read on a channel keeps its stderr to itself and keeps the channe
   const spying = async (req) => { const res = await run(req); stderr = res.stderr; return res; };
   await assertRead(spying, { path: p }, CONTENT, CONTENT.length);
   assert.equal(stderr, '');
-  assert.equal(pool.stats().channels, 1, 'no channel was reopened');
-  assert.equal(pool.stats().carried, 2);
+  assert.equal(await kind.opened(), 1);
 });

@@ -18,8 +18,6 @@ import { reapScriptFor } from '../src/launcher/kinds/reapscript.mjs';
 import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
 import { FS_ERROR_CODES, PTY_INPUT_WINDOW_BYTES, PTY_WINDOW_BYTES } from '../src/launcher/protocol.mjs';
 import { probePtyHelper, spawnPty } from '../src/launcher/ptyhost.mjs';
-import { FIND_FUNCTION } from '../src/launcher/rootlisting.mjs';
-import { readDirsArgv } from './ccReadDirs.mjs';
 import { settle } from './dockerFixture.mjs';
 import { creditedOf, framesOf, until } from './ptyLiveRows.mjs';
 import { Launcher, record, safeKill, tempStore, unmarked, writeRecord } from './helpers.mjs';
@@ -396,20 +394,14 @@ test('the command line is used up to 8,000 characters in all, and stdin from the
   assert.ok(planOf({ argv: argvOfLength(8_001 - guard, 'r1') }).stdinHead);
 });
 
-// PINS that Linux is untouched and that the stored fact reaches the builder on
-// all three paths that spawn: an exec, a file operation and a terminal.
+// PINS that Linux is untouched and that the stored fact reaches the builder.
 test('a host known not to be Windows is sent its long commands on the command line', async (t) => {
-  const { l, stub, store } = await rig(t, { windows: false, env: { CODE_SYSTEM_CHANNEL: '0' } });
+  const { l, stub } = await rig(t, { windows: false });
   const argv = argvOfLength(40_000, 'no');
   l.send({ type: 'exec', id: 'e', remoteId: 'no', cwd: '/', argv, stdin: 'ignore' });
   assert.equal((await ended(l, 'e')).code, 0);
   assert.deepEqual(nulls(outOf(l, 'e')), argv.slice(2));
   assert.equal((await stub.commands()).at(-1).length, 40_000);
-
-  const file = path.join(await deepDir(store.dir), 'f');
-  await writeThrough(l, 'no', 'w', file, Buffer.from('payload'));
-  assert.ok((await stub.commands()).at(-1).length > WINDOWS_KEEPS, 'the script itself was the command');
-  assert.equal(await fs.readFile(file, 'utf8'), 'payload');
 });
 
 // ── stdin after a long command ───────────────────────────────────────
@@ -445,7 +437,7 @@ async function writeThrough(l, remoteId, id, file, data) {
 }
 
 for (const cmd of [false, true]) test(`a long file-operation script still gets its payload (${cmd ? 'cmd.exe' : 'Git Bash'})`, async (t) => {
-  const { l, stub, store } = await rig(t, { cmd, env: { CODE_SYSTEM_CHANNEL: '0' } });
+  const { l, stub, store } = await rig(t, { cmd });
   const file = path.join(await deepDir(store.dir), 'f');
   const data = randomBytes(60_000);
   for (const remoteId of cmd ? ['cmd'] : ['yes', 'unset']) {
@@ -618,7 +610,7 @@ const WINDOWS = { cmd: { cmd: true }, 'git-bash': {} };
 const REMOTE = { cmd: 'cmd', 'git-bash': 'yes' };
 const ptyPlanOf = (over = {}) => createSshTransport({ cli: ['ssh'] })
   .ptyPlan(CONFIG, { command: ['x'], token: TOKEN, nonce: 'ab12', remoteId: 'r1', loginShell: 'cmd', ...over });
-// The ssh commands that are not a terminal: with no held channel, a kill relay each.
+// The ssh commands that are not a terminal. Without a file operation, each is a kill relay.
 const relays = async (stub) => (await stub.argvs()).filter(argv => !argv.includes('-tt'));
 // The parent of `p`, or null once `p` has ended.
 const parentOf = (p) => {
@@ -635,6 +627,8 @@ async function scripted(t, body) {
     + `n=$(printf '%s' "\${@: -1}" | grep -oE '[0-9a-f]{24} COMMAND' | head -n 1 | cut -d' ' -f1)\n${body}\n`, { mode: 0o755 });
   return (await rig(t, { env: { CODE_SYSTEM_SSH: JSON.stringify([bin]) } })).l;
 }
+// Whether a file shell was started: with no file operation, only a relayed resize does that.
+const relayed = async (stub) => (await stub.argvs()).some(argv => argv.includes('ProxyCommand=false'));
 const starters = async (stub) => (await stub.commands()).filter(s => s.startsWith('eval$IFS$1 '));
 
 for (const [name, host] of Object.entries(WINDOWS)) {
@@ -693,7 +687,7 @@ for (const [name, host] of Object.entries(WINDOWS)) {
   // PINS each of the two things that clear up after a terminal, apart from the other:
   // the hang-up of its client, on a host where the kill relay does nothing, and the relay.
   test(`a terminal that ends is hung up, and the far side is told to reap it (${name})`, { skip: NO_PTY }, async (t) => {
-    const { l, stub } = await rig(t, { ...host, relays: false, env: { CODE_SYSTEM_CHANNEL: '0' } });
+    const { l, stub } = await rig(t, { ...host, relays: false });
     const marker = `7${process.pid}${Date.now() % 1e6}`;
     t.after(() => { for (const p of holding(marker)) safeKill(p, 'SIGKILL', { expect: marker }); });
     openTerminal(l, 'a', remoteId, ['/bin/sh', '-c', `sleep ${marker} & exit 6`]);
@@ -846,24 +840,24 @@ test('a terminal\'s fixed string goes through a console host unchanged', () => {
 // one. Its tty can be opened from elsewhere, so there the resize is relayed.
 for (const shell of ['/bin/bash', '/bin/dash']) {
   test(`a POSIX shell given the whole string starts the terminal too (${shell})`, { skip: NO_PTY }, async (t) => {
-    const { l, stub } = await rig(t, { windows: false, shell, env: { CODE_SYSTEM_CHANNEL: '0' } });
+    const { l, stub } = await rig(t, { windows: false, shell });
     openTerminal(l, 'w', 'yes', ['/bin/sh', '-c', 'echo "[$1]"; read -r x; stty size; exit 4', 'sh', "it's & \"%PATH%\""]);
     await until(l, 'w', /\[it's & "%PATH%"\]/);
     l.send({ type: 'resize', id: 'w', cols: 100, rows: 40 });
     typeInto(l, 'w', '\n');
     assert.equal((await ended(l, 'w')).code, 4);
     assert.match(outOf(l, 'w').toString(), /^40 100\r$/m);
-    assert.ok((await stub.commands()).some(s => /stty/.test(s) && /-F/.test(s) && /\b100\b/.test(s)), 'relayed');
+    assert.equal(await relayed(stub), true);
   });
 }
 
 // PINS that only a tty no other session can open goes without the relay.
 test('a resize is relayed to a Windows host whose tty is not a numbered console', { skip: NO_PTY }, async (t) => {
-  const { l, stub } = await rig(t, { tty: '/dev/console', relays: false, env: { CODE_SYSTEM_CHANNEL: '0' } });
+  const { l, stub } = await rig(t, { tty: '/dev/console', relays: false });
   openTerminal(l, 'r', 'yes', ['/bin/sh', '-c', 'echo READY; exec cat']);
   await until(l, 'r', /READY/);
   l.send({ type: 'resize', id: 'r', cols: 100, rows: 40 });
-  assert.ok(await settle(async () => (await stub.commands()).some(s => /stty -F .*\/dev\/console.* cols 100 rows 40/.test(s)), 5_000), 'relayed');
+  assert.ok(await settle(() => relayed(stub), 5_000), 'relayed');
   l.send({ type: 'close', id: 'r' });
 });
 
@@ -1009,12 +1003,11 @@ test('a client that dies after it asked for the command is neither named nor quo
 // PINS that every path of the launcher carries the stored fact, over one host that
 // is not Windows: exec, file operation, listing of `/`, kill relay, terminal, resize.
 test('a host known not to be Windows is never sent the guard, on any path', { skip: NO_PTY }, async (t) => {
-  const { l, stub, store } = await rig(t, { windows: false, env: { CODE_SYSTEM_CHANNEL: '0' } });
+  const { l, stub, store } = await rig(t, { windows: false });
   const marker = `7${process.pid}${Date.now() % 1e6}`;
   t.after(() => { for (const p of holding(marker)) safeKill(p, 'SIGKILL', { expect: marker }); });
   await writeThrough(l, 'no', 'w', path.join(store.dir, 'f'), Buffer.from('x'));
-  l.send({ type: 'exec', id: 'd', remoteId: 'no', cwd: '/', argv: readDirsArgv('L/.'), stdin: 'ignore' });
-  assert.equal((await ended(l, 'd')).code, 0);
+  assert.equal((await listed(l, 'd', 'no', '/.')).type, 'pathResult');
   l.send({ type: 'exec', id: 's', remoteId: 'no', cwd: '/', argv: ['/bin/sh', '-c', `echo UP; sleep ${marker}; :`], stdin: 'ignore' });
   await l.waitFor(f => f.id === 's' && f.type === 'stdout');
   l.send({ type: 'signal', id: 's', signal: 'SIGKILL', processGroup: true });
@@ -1023,105 +1016,40 @@ test('a host known not to be Windows is never sent the guard, on any path', { sk
   l.send({ type: 'exec', id: 't', remoteId: 'no', cwd: '/', argv: ['/bin/cat'], pty: { cols: 80, rows: 24, term: 'xterm' } });
   await l.waitFor(f => f.id === 't' && f.type === 'ptyStarted');
   l.send({ type: 'resize', id: 't', cols: 100, rows: 40 });
-  assert.ok(await settle(async () => (await stub.commands()).some(s => /stty/.test(s) && /\b100\b/.test(s)), 5_000), 'the resize was relayed');
   l.send({ type: 'close', id: 't' });
-  // write, listing, exec, its relay, terminal, resize, the terminal's relay
-  assert.ok(await settle(async () => (await stub.commands()).length >= 7, 5_000), `${(await stub.commands()).length}`);
+  // the shell of the file operations, exec, its relay, terminal, the terminal's relay
+  assert.ok(await settle(async () => (await stub.commands()).length >= 5, 5_000), `${(await stub.commands()).length}`);
   for (const s of await stub.commands()) assert.doesNotMatch(s, /code_system/);
 });
 
-// ── cc's listing of `/` ──────────────────────────────────────────────
+// ── the drives in a listing of `/` ───────────────────────────────────
 
-const LIST_ARGS = ['-mindepth', '1', '-maxdepth', '1', '-printf', '%y\\t%m\\t%s\\t%T@\\t%l\\t%f\\n'];
-const readDirArgv = (operand) => ['env', 'LC_ALL=C', 'find', operand, ...LIST_ARGS];
-
-// What cc sends, and what the far side runs of it under the function.
-const LISTINGS = {
-  readDir: [readDirArgv('/./.'), ['sh', '-c', `${FIND_FUNCTION}\nfind "$@"`, 'sh', '/./.', ...LIST_ARGS]],
-  ...Object.fromEntries([['readDirs', ['L/.', 'S/tmp']], ['oversize', ['L/.', ...Array(64).fill('S/tmp')]]].map(([name, operands]) => {
-    const argv = readDirsArgv(...operands);
-    return [name, [argv, ['sh', '-c', `${FIND_FUNCTION}\n${argv[4]}`, ...argv.slice(5)]]];
-  })),
-};
-
-// A mount only the far side's `/proc/mounts` names, as a drive is.
-const DRIVE = 'code-system-drive';
-
-// `sh` and `find` on the far side's PATH, each noting the words it was started with:
-// a held channel shows nothing of its commands in ssh's own arguments. `sh` then reads
-// a mounts file that names DRIVE, and both take it for a folder that exists.
-async function witnesses(t) {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-winwords-'));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
-  const log = path.join(dir, 'log');
-  const drive = path.join(dir, DRIVE);
-  await fs.mkdir(drive);
-  await fs.writeFile(path.join(dir, 'mounts'), `C: /${DRIVE} ntfs binary 1 1\n`);
-  const stand = {
-    sh: `s=$2; s=\${s//\\/proc\\/mounts/${dir}/mounts}; s=\${s//'[ -e "$m" ]'/'[ -e "${dir}$m" ]'}; set -- "$1" "$s" "\${@:3}"`,
-    find: `for a do shift; [ "$a" = /${DRIVE} ] && a=${drive}; set -- "$@" "$a"; done`,
-  };
-  for (const name of ['sh', 'find']) {
-    const real = spawnSync('/bin/sh', ['-c', `command -v ${name}`], { encoding: 'utf8' }).stdout.trim();
-    await fs.writeFile(path.join(dir, name),
-      `#!/bin/bash\nprintf '%s\\0' ${name} "$@" '' >> ${shellQuote(log)}\n${stand[name]}\nexec ${real} "$@"\n`, { mode: 0o755 });
-  }
-  return {
-    PATH: `${dir}:${process.env.PATH}`,
-    // The first command since the last look: what cc's `env LC_ALL=C` started.
-    async first() {
-      const words = (await fs.readFile(log, 'utf8')).split('\0');
-      await fs.rm(log);
-      return words.slice(0, words.indexOf(''));
-    },
-  };
+/** How a listing of one folder ended: its `pathResult`, or the `error` of the whole. */
+async function listed(l, id, remoteId, folder) {
+  l.send({ type: 'listEntries', id, remoteId, paths: [{ path: folder, list: true }] });
+  return l.waitFor(f => f.id === id && ['pathResult', 'error'].includes(f.type), { timeoutMs: 20_000 });
 }
 
-// PINS which hosts have their drives listed, for `/` only and also past the channel's
-// bounds. An op's own exec is held to the words: the function, or, for a host known not
-// to be Windows, cc's exact command. A held channel may be sent another command, so
-// there it is the answer that has to name the drive, or not.
-for (const [channel, hosts] of [['1', { cmd: true }], ['0', { cmd: true }], ['1', {}], ['0', {}]]) {
-  const windows = hosts.cmd ? ['cmd'] : ['yes', 'unset'];
-  test(`a listing of / is completed on a host that may be Windows (${windows}, channel ${channel === '1' ? 'on' : 'off'})`, async (t) => {
-    const far = await witnesses(t);
-    const { l } = await rig(t, { ...hosts, env: { CODE_SYSTEM_CHANNEL: channel, PATH: far.PATH } });
-    let n = 0;
-    const ran = async (remoteId, argv) => {
-      const id = `l${n++}`;
-      l.send({ type: 'exec', id, remoteId, cwd: '/', argv, stdin: 'ignore' });
-      const end = await ended(l, id);
-      assert.deepEqual([end.type, end.code], ['exit', 0], `${JSON.stringify(end)} ${outOf(l, id, 'stderr')}`);
-      return { words: await far.first(), drive: outOf(l, id).includes(DRIVE) };
-    };
-    const elsewhere = [readDirArgv('/usr/.'), readDirsArgv('L/usr', 'S/')];
-    const check = async (remoteId, argv, words, drive, exact) => {
-      const got = await ran(remoteId, argv);
-      assert.equal(got.drive, drive, `${remoteId} ${argv.slice(-1)}`);
-      if (exact) assert.deepEqual(got.words, words, remoteId);
-    };
-    for (const remoteId of windows) {
-      for (const [name, [argv, completed]] of Object.entries(LISTINGS)) await check(remoteId, argv, completed, true, channel === '0' || name === 'oversize');
-      for (const argv of elsewhere) await check(remoteId, argv, argv.slice(2), false, channel === '0');
+// PINS which hosts have their drives looked up, and for `/` only: the far side here has
+// no table of them, which fails exactly the listings that need it.
+for (const cmd of [false, true]) {
+  test(`a listing of / has the drives on a host that may be Windows (${cmd ? 'cmd.exe' : 'Git Bash'})`, async (t) => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-windrives-'));
+    t.after(() => fs.rm(dir, { recursive: true, force: true }));
+    const stub = await stubWindowsSsh(t, { cmd });
+    const ssh = path.join(dir, 'ssh');
+    await fs.writeFile(ssh, `#!/bin/bash\ncase " $* " in *" ProxyCommand=false "*) ;; *) exec ${stub.cli[0]} "$@" ;; esac\n`
+      + `sed -u 's#/proc/mounts#/no-such-table#g' | ${stub.cli[0]} "$@"\n`, { mode: 0o755 });
+    const { l } = await rig(t, { env: { CODE_SYSTEM_SSH: JSON.stringify([ssh]) } });
+    for (const remoteId of cmd ? ['cmd'] : ['yes', 'unset']) {
+      const end = await listed(l, `root-${remoteId}`, remoteId, '/.');
+      assert.deepEqual([end.type, end.code], ['error', 'EUNKNOWN'], JSON.stringify(end));
+      assert.match(end.message, /mounts/);
+      assert.equal((await listed(l, `usr-${remoteId}`, remoteId, '/usr')).type, 'pathResult');
     }
-    if (hosts.cmd) return;
-    for (const [name, [argv]] of Object.entries(LISTINGS)) await check('no', argv, argv.slice(2), false, channel === '0' || name === 'oversize');
-    for (const argv of elsewhere) await check('no', argv, argv.slice(2), false, channel === '0');
+    if (!cmd) assert.equal((await listed(l, 'root-no', 'no', '/.')).type, 'pathResult');
   });
 }
-
-// PINS that a listing of `/` the table does not know never answers without the drives.
-test('an unknown listing of / is refused on a host that may be Windows, and runs elsewhere', async (t) => {
-  const { l, stub } = await rig(t);
-  const argv = ['env', 'LC_ALL=C', 'find', '/./.', '-maxdepth', '0', '-print0'];
-  for (const remoteId of ['yes', 'unset', 'cmd']) {
-    l.send({ type: 'exec', id: remoteId, remoteId, cwd: '/', argv, stdin: 'ignore' });
-    assertRefused(await ended(l, remoteId), [/drives would be missing/, /Nothing was run/]);
-  }
-  assert.deepEqual(await stub.commands(), []);
-  l.send({ type: 'exec', id: 'no', remoteId: 'no', cwd: '/', argv, stdin: 'ignore' });
-  assert.equal((await ended(l, 'no')).code, 0);
-});
 
 // ── the login shell is not the one expected ──────────────────────────
 
@@ -1181,29 +1109,27 @@ for (const [remoteId, cmd] of [['cmd', true], ['yes', false]]) {
   });
 
   // PINS: a file operation killed on such a server is refused and says neither "absent"
-  // nor "done", over a held channel and without one.
-  for (const channel of ['1', '0']) {
-    test(`a killed read and write are refused (remote ${remoteId}, channel ${channel === '1' ? 'on' : 'off'})`, async (t) => {
-      const bin = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-winkill-'));
-      t.after(() => fs.rm(bin, { recursive: true, force: true }));
-      for (const tool of ['tar', 'tail', 'base64']) {
-        await fs.writeFile(path.join(bin, tool), '#!/bin/sh\nkill -9 $PPID\n', { mode: 0o755 });
-      }
-      const { l, store } = await rig(t, { cmd, env: { CODE_SYSTEM_CHANNEL: channel, PATH: `${bin}:${process.env.PATH}` } });
-      const file = path.join(store.dir, 'f');
-      await fs.writeFile(file, 'original');
-      l.send({ type: 'readFile', id: 'r', remoteId, path: file });
-      l.send({ type: 'writeFile', id: 'w', remoteId, path: file, atomic: true });
-      l.send({ type: 'data', id: 'w', seq: 0, dataB64: Buffer.from('new').toString('base64') });
-      l.send({ type: 'end', id: 'w' });
-      for (const id of ['r', 'w']) {
-        const end = await l.waitFor(f => f.id === id && ['error', 'end', 'writeFileResult'].includes(f.type), { timeoutMs: 20_000 });
-        assert.equal(end.type, 'error', id);
-        assert.ok(['ETRANSPORT', 'EUNKNOWN'].includes(end.code), JSON.stringify(end));
-      }
-      assert.equal(await fs.readFile(file, 'utf8'), 'original');
-    });
-  }
+  // nor "done".
+  test(`a killed read and write are refused (remote ${remoteId})`, async (t) => {
+    const bin = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-winkill-'));
+    t.after(() => fs.rm(bin, { recursive: true, force: true }));
+    for (const tool of ['tail', 'base64']) {
+      await fs.writeFile(path.join(bin, tool), '#!/bin/sh\nkill -9 $PPID\n', { mode: 0o755 });
+    }
+    const { l, store } = await rig(t, { cmd, env: { PATH: `${bin}:${process.env.PATH}` } });
+    const file = path.join(store.dir, 'f');
+    await fs.writeFile(file, 'original');
+    l.send({ type: 'readFile', id: 'r', remoteId, path: file });
+    l.send({ type: 'writeFile', id: 'w', remoteId, path: file, atomic: true });
+    l.send({ type: 'data', id: 'w', seq: 0, dataB64: Buffer.from('new').toString('base64') });
+    l.send({ type: 'end', id: 'w' });
+    for (const id of ['r', 'w']) {
+      const end = await l.waitFor(f => f.id === id && ['error', 'end', 'writeFileResult'].includes(f.type), { timeoutMs: 20_000 });
+      assert.equal(end.type, 'error', id);
+      assert.ok(['ETRANSPORT', 'EUNKNOWN'].includes(end.code), JSON.stringify(end));
+    }
+    assert.equal(await fs.readFile(file, 'utf8'), 'original');
+  });
 }
 
 // PINS: on a host that answers with cmd.exe no shell is started besides the Git Bash that

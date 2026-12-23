@@ -39,13 +39,13 @@ an absolute path — which is what forces the store location below.
 | `src/launcher/session.mjs` | the frame loop: handshake, routing, exec lifecycle, shutdown |
 | `src/launcher/terminal.mjs` | every pty exec: the marker, output and input credit, held input, the resize relay, close and reap — composed into the session |
 | `src/launcher/ptyhost.mjs` | the host pty: the python3 probe and a driver for the vendored `ptyHelper.py` (a byte-for-byte copy of cc's) |
-| `src/launcher/fileops.mjs` | `readFile`/`writeFile`, derived over `exec`, once for every kind |
-| `src/launcher/run.mjs` | run one script on a target — shared by fileops and the probe |
+| `src/launcher/shell.mjs` | one shell held open on a target: a script in, its output and status back |
+| `src/launcher/pool.mjs` | each remote's file shells: the queue, how many, what happens when one is lost ("The file shells" below) |
+| `src/launcher/fileops.mjs` | `readFile`/`writeFile` as scripts, once for every kind |
+| `src/launcher/list.mjs` | `listEntries` as one script around one `find`, and the drives of a Windows host |
+| `src/launcher/run.mjs` | run one script on a target as a process of its own — the baseline probe |
+| `src/launcher/completion.mjs` | how a spawned command ended: the completion marks and the verdict |
 | `src/launcher/hostos.mjs` | what the target's OS answer means: the one script (`HOST_LINE`), which login shell answered (`loginShellFrom`), and the words for a login shell that cannot be used |
-| `src/launcher/fallback.mjs` | the base of every short form: the mark behind which today's command runs, and splitting an answer at it |
-| `src/launcher/listingforms.mjs` | the short forms of cc's listings: the script and the translation of its output (`docs/protocol.md` → "Short forms") |
-| `src/launcher/fileforms.mjs` | the short forms of a file operation on a known Windows host (`docs/protocol.md` → "Short forms"). The session hands them to `fileops.mjs`, which does not import them |
-| `src/launcher/rootlisting.mjs` | cc's listing of `/`, completed with the drives of a Windows host (`docs/protocol.md` → "The listing of `/` on a Windows host") |
 | `src/launcher/remotes.mjs` | `RemoteSource`: store-backed (production) and flag-backed (conformance) — `lookup` resolves a named target, `list` answers its configured set (`listRemotes`), both from one configuration predicate |
 | `src/launcher/kinds/` | one file per kind, plus the registry, the kill-relay script (`reapscript.mjs`) shared by `docker`, `ssh` and `agent`, the one for a Windows ssh host (`winreap.mjs`), and the terminal trampoline (`ptyscript.mjs`) shared by every kind |
 | `agent/agent.py` | the dial-in agent, one stdlib-only Python file; its `PROTOCOL` block is the agent wire's single source of truth |
@@ -81,14 +81,11 @@ Two properties earn their keep:
 command starts: a command that cannot be on a Windows host's command line, because
 it is too long or because `cmd.exe` reads that line. The core
 always gives such a child a pipe, whatever the request's `stdinMode`, and sends
-the head first (`feedStdin` in `src/launcher/run.mjs`). What follows depends on
-the spawn path: a script (`spawnOne` in `src/launcher/run.mjs`) gets its payload,
-if it has one, and always the end; an exec (`src/launcher/session.mjs`) has no
-payload, and gets the end for `stdinMode: 'ignore'` and an open pipe for `'pipe'`.
-A held channel's is written once, right after its client starts
-(`src/launcher/channel.mjs`), and a reap's is its client's input.
+the head first (`feedHead` in `src/launcher/run.mjs`), then the end, unless the
+command itself is to have an open stdin. A file shell's is written once, right after
+its client starts (`src/launcher/shell.mjs`), and a reap's is its client's input.
 `loginShell`, the stored `baseline.loginShell`, tells the kind which form to use.
-It is in the `ExecRequest`, in `channelPlan`'s and `ptyPlan`'s request and in
+It is in the `ExecRequest`, in `fileShells`' and `ptyPlan`'s request and in
 `reap`'s handle; a caller that omits it gets the form that is safe on any host.
 Wire form: `docs/protocol.md` →
 "`ssh` — what goes on the wire".
@@ -103,8 +100,8 @@ Two more `SpawnPlan` fields say what the child's end proves:
 See "How a spawned command's end is known" below.
 
 `mayBeWindows` (ssh only) has the baseline probe record `loginShell`, and has the
-session complete cc's listing of `/` unless that is `posix`
-(`src/launcher/rootlisting.mjs`).
+session add the drives to a listing of `/` unless that is `posix`
+(`src/launcher/list.mjs`).
 
 **Adding a kind is one file under `kinds/` plus one line in `kinds/index.mjs`.**
 Nothing in `registration.mjs` or `store.mjs` changes.
@@ -130,24 +127,21 @@ frame loop calls them; the backend's two gate routes and the live fixtures do.
 they govern, what may throw, and what the backend does when one does — read it
 there rather than here.
 
-`channelPlan(config, {remoteId, loginShell})` is **optional** and, like `spawnPlan`, **pure**
-— it builds the argv of **one long-lived shell** on the target which
-`src/launcher/channel.mjs` holds open and writes framed commands into, instead
-of paying a process + daemon + container-exec setup, or an ssh session, per
-frame. `docker`, `ssh` and `agent` implement it (for `agent` the saved cost is a
-bridge's node startup); `host` does not, and every call site treats its absence
-as "no channel offered". See "The held-open channel" below.
+`fileShells(config, {remoteId, loginShell})` is **pure** and required on every kind. It
+says how one pool gets its shells on the target: `plan(token)`, the argv of one
+long-lived `/bin/sh`, with the token in its environment; and, for `ssh` alone, `open` and
+`close` for the connection they share. See "The file shells" below.
 
 `classifyFailure(config, {code, stdout, stderr, stderrTail, terminal, started})` is **optional** and reads the
 *transport's* own error vocabulary — a docker daemon response — turning a
 non-zero exit into a named protocol failure instead of an `exit` frame. Only the
 kind can own it: for a stopped container the store record exists, so
 `remotes.mjs` resolves the target happily and the failure appears solely as a
-non-zero exit of the docker CLI. It is consulted on **both** exec paths, so one
-implementation covers `exec`, `readFile`/`writeFile` and the baseline probe:
+non-zero exit of the docker CLI. It is consulted wherever a client can fail, so one
+implementation covers `exec`, a file shell that does not open and the baseline probe:
 `session.mjs`'s child-`close` handler (which keeps a bounded 512-byte head of
-each stream for it, and a bounded 512-byte TAIL of stderr), and `run.mjs`'s
-single funnel. The tail exists for `agent`, whose own diagnostic (a session lost
+each stream for it, and a bounded 512-byte TAIL of stderr), `openFailure` in
+`shell.mjs`, and `run.mjs`. The tail exists for `agent`, whose own diagnostic (a session lost
 mid-command) comes AFTER the command's output; the other kinds ignore it, except that
 `src/launcher/terminal.mjs` passes ssh `terminal: true` and a tail for a terminal that
 ended before any marker on a host that may be Windows. Returning `null` — the common
@@ -575,12 +569,12 @@ the baseline by a config change. Only `posix` lifts the protections against
 `cmd.exe` and has cc's listing of `/` sent as it came.
 
 **`maxChannels` sits beside `mirror`**, for the same reasons: the remote's
-channel cap (see "The held-open channel") is kind-agnostic operator policy, and
+number of file shells (see "The file shells") is kind-agnostic operator policy, and
 it is outside `sameConfig`, so changing it resets neither the gate nor the
 baseline. It is **written only when set** — absent is the one spelling of "the
 default", so no record needs migrating and no `null` form is ever stored. Only a
-kind with a channel pool (`hasChannelPool`) accepts a non-null value. Validated at
-the API's front door by `validateMaxChannels` (`src/launcher/channel.mjs`).
+kind flagged for it (`hasChannelPool`) accepts a non-null value. Validated at
+the API's front door by `validateMaxChannels` (`src/launcher/pool.mjs`).
 
 **"Read fresh per operation" is achieved by having no cache at all.**
 `readRemote` is `readFile` + `JSON.parse` on every call, with no memoisation and
@@ -834,11 +828,11 @@ stores and resets it exactly like any other config field.
 `tests/kindmeta.test.mjs` pins that last part, so the flag cannot become a
 second, weaker class of field.
 
-`KIND_META.channelPool: true` says the kind's transport offers
-`channelPlan`, so a record's `maxChannels` means something. `hasChannelPool(kind)`
+`KIND_META.channelPool: true` says a record's `maxChannels` means something for the
+kind; `host`, which has no cards, has file shells without it. `hasChannelPool(kind)`
 reads it — a flag rather than building a transport, because `kindDescriptors()`
 runs on every card poll and a transport factory may throw on a malformed host env.
-`tests/kindmeta.test.mjs` pins the flag to `typeof createTransport(k).channelPlan`.
+`tests/kindmeta.test.mjs` pins the flag to `typeof createTransport(k).fileShells`.
 `kindDescriptors()` serves `channelCap`: `CHANNEL_CAP` for such a kind, `null`
 otherwise.
 
@@ -902,15 +896,11 @@ surfaces.
 | `CODE_SYSTEM_ALLOW_HOST_KIND_UNFENCED` | `kinds/host.mjs` | permits `--kind host` with no `--remote` fence. **No shipped path sets it** |
 | `CODE_SYSTEM_FAKE_TRANSPORT` | `main.mjs` | module path for `--kind fake`. Tests only |
 | `CODE_SYSTEM_FAKE_REAP_LOG` | `tests/fakeTransport.mjs` | file the fake transport appends each `reap` to, so the shutdown tests can prove the relay ran. Tests only |
-| `CODE_SYSTEM_CHANNEL` | `launcher/channel.mjs` → `channelEnabled`, read in `main.mjs` | `=0` removes the held-open channel pool **entirely** — the operator's escape hatch, and the arm `tests/conformance-docker.mjs` runs second. Any other value (including unset) is the shipped behaviour |
 | `CODE_SYSTEM_FAKE_PTY` | `tests/fakeTransport.mjs` | `=1` gives `--kind fake` a `ptyPlan`, so terminals are drivable with no docker. Tests only |
-| `CODE_SYSTEM_FAKE_PTY_MODE` / `CODE_SYSTEM_FAKE_PTY_GATE` / `CODE_SYSTEM_FAKE_PTY_RELAY` / `CODE_SYSTEM_FAKE_RELAY_GATE` | `tests/fakeTransport.mjs` | the fake terminal's seams: its `ptyMode`; hold the trampoline until a file exists; turn on the resize relay; hold the relay's `stty` until a file exists. Tests only |
-| `CODE_SYSTEM_FAKE_CHANNEL` | `tests/fakeTransport.mjs` | `=1` gives `--kind fake` a `channelPlan` over the local `/bin/sh`, so the channel's wiring is drivable with no docker. Tests only; without it every existing fake-kind test is byte-identical |
-| `CODE_SYSTEM_FAKE_STDIN_CUT` | `tests/fakeTransport.mjs` | `=<n>` ends every piped payload after `n` bytes (`tests/cutTransport.mjs`), so a transfer cut mid-way is drivable through the launcher. Tests only |
-| `CODE_SYSTEM_FAKE_CHANNEL_OPENS` | `tests/fakeTransport.mjs` | with `CODE_SYSTEM_FAKE_CHANNEL=1`: a directory each fake channel drops one file in as it starts, so `tests/channel-cap.test.mjs` counts opens live; also makes the bucket key per remote. Tests only |
+| `CODE_SYSTEM_FAKE_PTY_MODE` / `CODE_SYSTEM_FAKE_PTY_GATE` / `CODE_SYSTEM_FAKE_PTY_RELAY` | `tests/fakeTransport.mjs` | the fake terminal's seams: its `ptyMode`; hold the trampoline until a file exists; turn on the resize relay. Tests only |
+| `CODE_SYSTEM_FAKE_STDIN_CUT` | `tests/fakeTransport.mjs` | `=<n>` ends the first payload in each file shell after `n` bytes (`tests/cutTransport.mjs`), so a transfer cut mid-way is drivable through the launcher. Tests only |
 | `CODE_SYSTEM_WINDOWS_SSH` | `tests/ssh-windows-live.test.mjs` | a real Windows ssh host as JSON, `{"host","user","identityFile","expect"}`. `expect` is how the host is set up: `cmd` or `git-bash` for its default shell, or `none` for `cmd.exe` with no Git Bash to find; the tests that need another setup skip, naming it. Unset, the test skips naming it. Run it with a private, short `TMPDIR` (see "Test patterns"). Tests only |
-| `CC_CHECKOUT` | `tests/ccCheckout.mjs` | gates every conformance run; the checkout the derivation drift guard reads |
-| `REPO_DIR` | `tests/ccCheckout.mjs` → `derivationsCheckout` | set by cc's container to its live checkout; the drift guard's fallback when `CC_CHECKOUT` is unset. Never used to run cc's suite |
+| `CC_CHECKOUT` | `tests/ccCheckout.mjs` | gates every conformance run |
 | `CODE_SYSTEM_PYTHON` | `launcher/ptyhost.mjs` → `pythonName`; `tests/agentFixture.mjs`, `tests/conformance-agent.mjs` | the python3 that runs the pty helper; in tests, also the one that runs `agent.py` (the agent suites skip loudly, naming it, without a Python ≥ 3.9) |
 | `CODE_SYSTEM_ALLOW_UNSHARED_PID` | `tests/conformance-docker.mjs` | `=1` permits the bound run when the daemon refuses `--pid=container:`. **Refused by default**: cc's suite SIGKILLs a far-side pid in this namespace, and an unoccupied low pid range is luck, not a guard |
 | `TMPDIR` | `kinds/ssh.mjs` → `controlDir`, via `os.tmpdir()` | the ControlPath's parent directory; `controlPathFor` refuses rather than truncates past the ceiling. Also **set** by `tests/conformance-docker.mjs`, to redirect cc's own fixture roots |
@@ -1032,496 +1022,84 @@ relay (`ptyResizeRelay: false`). The agent is the program's far parent, so
 `PROTOCOL.ptyInputWindowBytes` of stdin in flight, not a full window, because cc
 credits terminal input as it reaches the host pty.
 
-## The held-open channel (`docker`, `ssh` and `agent`)
+## The file shells
 
-Without it every frame costs one `docker exec`, or one ssh session. Measured
-through the shipped launcher against a live container with
-`node tests/bench-channel.mjs` (the script's own sample counts, Docker Engine
-29.10.2, `node:24-slim`):
+cc's short file operations run in **shells held open on the target**, a few per remote, so
+that each does not pay for a process, a `docker exec` or an ssh session of its own.
+`shell.mjs` is one shell and the conversation with it; `pool.mjs` is the queue in front of
+a remote's shells; the kind says how a shell is reached (`Transport.fileShells`). What
+goes over the wire is in `docs/protocol.md` → "The file shells".
 
-| op | per-op spawn | held-open channel | speed-up |
-|---|---|---|---|
-| `stat` | 59.3 ms median (min 55.7, p90 62.8) | 1.8 ms (min 1.1, p90 2.4) | 33.3x |
-| `lstat` | 59.2 ms (min 54.1, p90 62.2) | 2.2 ms (min 1.6, p90 3.3) | 27.3x |
-| `readDir` | 59.9 ms (min 56.3, p90 72.6) | 1.6 ms (min 1.3, p90 2.9) | 36.9x |
-| `realpath` | 59.5 ms (min 56.0, p90 63.3) | 1.7 ms (min 1.2, p90 3.0) | 34.2x |
-| `readDirs` | 71.2 ms (min 68.4, p90 73.4) | 13.3 ms (min 12.1, p90 14.8) | 5.3x |
-| liveness probe | 58.3 ms (min 56.2, p90 60.4) | 1.3 ms (min 0.8, p90 2.0) | 45.9x |
-| `readFile` | 60.6 ms (min 54.5, p90 63.3) | 2.7 ms (min 1.6, p90 3.8) | 22.5x |
-| `readFile`, 1 KB | 60.6 ms (min 57.0, p90 65.8) | 2.3 ms (min 1.7, p90 3.6) | 26.1x |
-| `writeFile`, 1 KB | 62.9 ms (min 57.8, p90 72.5) | 3.7 ms (min 2.9, p90 5.0) | 17.1x |
-
-Over ssh, against the fixture sshd container on the same host (`--kind ssh`,
-medians), the per-op path both without and with a live ControlMaster:
-
-| op | no master | live master | held-open channel |
-|---|---|---|---|
-| `stat` | 81.9 ms | 6.6 ms | 2.3 ms |
-| `lstat` | 82.0 ms | 5.8 ms | 1.8 ms |
-| `readDir` | 82.0 ms | 6.9 ms | 2.8 ms |
-| `realpath` | 82.0 ms | 5.7 ms | 2.3 ms |
-| `readDirs` | 95.6 ms | 18.5 ms | 14.5 ms |
-| liveness probe | 82.5 ms | 5.3 ms | 0.7 ms |
-| `readFile` | 83.8 ms | 7.8 ms | 3.1 ms |
-| `readFile`, 1 KB | 83.7 ms | 8.0 ms | 3.0 ms |
-| `writeFile`, 1 KB | 84.4 ms | 8.8 ms | 3.7 ms |
-
-The first op of a launcher pays the channel's login (97.7 ms, against 10.6 ms on
-a live master).
-
-**The cost removed is the SPAWN, not the command** — `docker exec … true` costs
-the same as `docker exec … stat`. Nothing is deployed into the target: the
-channel execs a POSIX shell the container already provides, the same dependency
-every derived file operation already has.
-
-**Two modules, one responsibility each.** `src/launcher/admission.mjs` decides
-*which frames* may ride it; `src/launcher/channel.mjs` owns the pool, the
-framing and the op state machine. The kind contributes only the pure
-`channelPlan`. The argv itself, the op framing and the admission table are
-specified in `docs/protocol.md` → "The held-open channel".
-
-**What rides it.** Admitted `exec` frames — cc's own derivations, by exact
-command vector — plus the launcher's own scripts (`readFile`/`writeFile`, the
-resize relay), which reach it through `makeRunner` and are
-admitted by **provenance**: the launcher authors them, nothing frame-supplied
-reaches them except as a quoted operand, and they background nothing. The backend's baseline probe passes no pool: it is a
-one-off call with no shutdown path to close a channel on.
-
-**A bounded pool with a wait queue.** A single `sh` is strictly sequential. The
-pool is bucketed per target, identity and remote — the plan's own argv,
-environment and `stdinHead`, hashed (`bucketKey`), the environment carrying a password and the
-head, under `cmd.exe`, the remote's id — and
-each bucket holds at most the remote's cap: the record's `maxChannels`, else
-`CHANNEL_CAP.default` (`src/launcher/channel.mjs`). `ChannelPool.tryRun` answers:
-
-| Answer | When | The caller |
-|---|---|---|
-| `null`, synchronously | pool off or closed, no plan, **or** the bucket has no live channel, no open in flight, and is backing off | takes its own exec now, with no handshake exec on top |
-| a promise of the result | the op was carried — at once on an idle channel, or after waiting | uses the result |
-| a promise of the failed open's exit status and stderr | a plan's `openFailed` found that an exec of the op's own would fail the same way | reads it as that exec's result |
-| a promise of `null` ("released") | the bucket can no longer serve it: no live channel and no open in flight (its open failed, or the last channel died and none can replace it) | takes its own exec now |
-| a rejection `ETIMEDOUT` | it waited `CHANNEL_WAIT_MS` and no channel came free; the op never ran | fails the op |
-| a rejection with `notStarted` | its `signal` aborted while queued (withdrawal); the op never ran | treats it as cancelled |
-
-- **Waiting, not forking.** An op that finds every channel busy waits in the
-  bucket's FIFO. An unbounded fork per op under a burst is the host-load hazard
-  the queue removes; a queued op costs no process.
-- **Handoff is synchronous** (`#serve`): when a channel settles, opens, or a
-  lowered cap is trimmed, the head waiter takes the first idle channel in the
-  same turn — so an idle channel never coexists with a non-empty queue.
-  Dispatch is the **only** way out of the queue onto a channel; from then on the
-  watchdog, `ETRANSPORT` on death and never-retried apply unchanged.
-- **First idle, fresh channel in array order**, always: the hot set stays
-  compact and a surplus channel ages out under steady load.
-- **Idle probe** (a plan with `probeIdle`; `ssh`): a lost network or a suspended
-  host leaves an idle connection looking healthy. A channel idle for
-  `CHANNEL_PROBE_AFTER_MS` is **stale**: before it is handed an op it answers one
-  shell-builtin round trip, and is closed if it does not within
-  `CHANNEL_PROBE_MS`. An op that finds no fresh idle channel, new or queued, has
-  every stale idle one of its bucket probed **at once** and takes the first to
-  answer; if none does, a new one is opened. So dead connections cost about one
-  probe limit and one open, whatever the cap, not a failed op. A channel that
-  died while idle for less than `CHANNEL_PROBE_AFTER_MS` is not probed, and
-  fails the op it is given. A probe is not a carried op, and an op that waited
-  behind one counts as `waited` in the census. Each channel being probed stands
-  for one waiter in `#grow`; only waiters beyond those open new channels.
-- **Demand growth** (`#grow`): one open per unserved waiter, up to the cap, so a
-  burst of N reaches `min(N, cap)` channels in about one handshake. While the
-  bucket is **unproven** (no live channel) only **one** open is in flight, so a
-  dead target costs one failed exec, not `cap` of them. Host processes stay
-  bounded by the cap either way. So a bucket has at most one open in progress
-  while it has no live channel, and at most `cap` less its live channels after
-  that. A plan with `serialOpen` (`ssh`, where each open is a login) has at most
-  **one** open in progress per **login**, at any cap and across every bucket of
-  that login: the live channels go on serving their queues, and a hung open holds
-  growth back until its watchdog ends it. When an open ends, whatever its result,
-  the other waiting buckets of the login get what it learnt, or else the login
-  **in turn** (`#passTurn`): those with no channel first, then the one longest
-  since its turn, and the bucket that just had it last. So no op waits on another
-  bucket's growth past its first channel. An op that is withdrawn does not stop an open already under way; the
-  channel it yields closes after the ordinary linger.
-- **Open backoff** (`CHANNEL_OPEN_BACKOFF`): after the n-th consecutive failed
-  open (spawn error, exit or close before ready, non-zero handshake, handshake
-  watchdog) no open is attempted for `min(firstMs·2^(n-1), maxMs)`; a successful
-  open resets it. A channel *death* sets no backoff. The count and the time are
-  kept by bucket key, not in the bucket; a failed open drops those expired for
-  longer than `maxMs`.
-- **A failed open the plan can read** (`openFailed`, asked only about a client
-  that exited by itself). For `ssh`, exit 255 is a failure to connect, whatever
-  stderr says. With **no live master** (checked only now) it is the answer of
-  every op then waiting on a bucket with no channel, in every bucket of that
-  login: the client's exit status and stderr, marked `unsent` and classified by the caller
-  as a per-op exec that never started, so no op dials twice to learn the same thing. With a live
-  master they are released to run over it, and so they are when the check does
-  not answer. A bucket with a live channel keeps its waiters for it either way.
-- **A refused login is held** for `CHANNEL_AUTH_HOLD_MS` in place of the
-  backoff, whose count for that key it clears: no channel is opened for that
-  `login`, and ops that find no channel open take the per-op path. A `login` is
-  how the account is dialled and with what credential, not the remote's id, so
-  cards on one account share the hold. Holds are the pool's, so they outlive
-  buckets, and setting one drops the expired.
-- **Release keeps `ENOREMOTE`.** A released op's own exec fails through
-  `classifyFailure`, the operator-facing message the handshake exists to
-  preserve: a channel is offered only after a handshake op has proved it alive,
-  because a channel against a stopped container would otherwise be handed an op
-  that failed `ETRANSPORT`.
-- **Queue time is not charged to the watchdog**: `CHANNEL_IDLE_MS` is armed
-  only at dispatch. A queued op is bounded by `CHANNEL_WAIT_MS`, a dispatched
-  one by the watchdog.
-- **Idle close** (`CHANNEL_LINGER_MS`): a channel idle with no waiter closes
-  itself, with **no warm minimum**; a bucket left with no channel, no open and no
-  waiter is deleted from the pool at once, its plan and so any password with it
-  (`#sweep`), whatever backoff or hold its key or login is under. The launcher cannot
-  tell a quiet bucket from a stale one (a recreated container or a changed
-  `user` is a new key), so a warm minimum would keep every stale bucket's shell
-  alive for ever.
-- **Ordering** is FIFO per bucket; nothing is promised across buckets.
-- **`close()`** rejects every waiter `ETRANSPORT` (`the launcher is shutting
-  down`), clears every wait and linger timer, kills the channels, those still in
-  their handshake included, and aborts what an `openFailed` started.
-
-The constants, each a symbol in `src/launcher/channel.mjs` (the comment beside
-it carries the full reasoning; none is an operator setting):
-
-| Constant | Bounded by |
+| Runs in a file shell | Runs as a process of its own |
 |---|---|
-| `CHANNEL_WAIT_MS` | above `CHANNEL_IDLE_MS` plus one open, so waiters outlive a desynced channel's reclaim and replacement; well under cc's `DEFAULT_OP_TIMEOUT_MS`, so the launcher answers first |
-| `CHANNEL_LINGER_MS` | long enough to keep a turn's hot set warm across model gaps; a reopen costs one handshake, about the price of one op on the spawn path |
-| `CHANNEL_PROBE_AFTER_MS` | ops inside a burst skip the probe |
-| `CHANNEL_PROBE_MS` | far above a healthy round trip; it is what dead idle channels add to the op that finds them |
-| `CHANNEL_AUTH_HOLD_MS` | long enough that a login which cannot be repeated does not add up to a lockout; short enough that a fix outside the card (the operator's ssh config or agent, the server) is picked up without a restart |
-| `CHANNEL_OPEN_BACKOFF` | `firstMs` picks a restarting target up at once; `maxMs` caps a down target at one handshake exec per `maxMs` per bucket |
-| `CHANNEL_CENSUS_INTERVAL_MS` (`session.mjs`) | coarse enough to be noise-free; a line goes out only when the counters changed |
+| an `exec` cc marked `fileOp: true`, `listEntries`, `readFile`, `writeFile`, a terminal's resize relay | every other `exec`, terminals, the kill relay, the baseline probe |
 
-`ChannelPool` takes `idleMs`, `waitMs`, `lingerMs`, `probeAfterMs`, `probeMs`,
-`backoff` and `now` (the clock for backoff and staleness) as constructor options, and `Session` takes `censusIntervalMs`:
-the tests inject small values; `createChannelPool` passes the defaults.
+**The mark is trusted.** Nothing looks at a marked command, so there is no list of
+commands to keep in step with cc. cc marks only what runs at `/`, reads no stdin, ends by
+itself and leaves nothing running (`systems-protocol.md` §5).
 
-**Session side.** `Session.#routeToChannel` hands the pool an `AbortController`
-signal and an `onDispatch` that marks the exec dispatched. A queued exec that cc
-`close`s or `detach`es is **withdrawn** and nothing is written for its id; a `signal` frame on
-a queued exec withdraws it and answers `exit` with `code: 1` and that signal (no
-reap: nothing ran); `shutdown()` withdraws queued execs instead of reaping them.
-A **dispatched** exec is never aborted — `close` and `signal` reap it by token as
-before. A released exec runs `Session.#spawnExec`, the same spawn path a refused
-frame takes. A withdrawal must not be a soft cancel: a closed queued op that
-dispatched later would run a command cc abandoned. `Terminals.#relay`'s
-`RELAY_TIMEOUT_MS` sits inside `CHANNEL_WAIT_MS`, so a queued resize relay is
-withdrawn by its own timeout and takes the existing warn-once path.
+**The pool's rules** (`Pool` in `pool.mjs`; its header has them as a table):
 
-**What a kind's plan adds.** Beside the argv, `channelPlan` may set
-`maxPayloadBytes` (a longer `writeFile` payload takes its own exec),
-`probeIdle`, `serialOpen`, `login` and `openFailed`. A changed credential that
-rides in `env` is another bucket, so its ops never wait on a login made with the
-old one; the old bucket's channels close as they idle out.
+- One operation at a time per shell, first come first served. An operation takes a free
+  shell; without one, a shell is opened if the remote may have another.
+- **The first open goes alone.** On ssh it makes the connection that the others share, and
+  a target that cannot be reached is asked once: its failure is the answer of every
+  operation that waits. An open that fails while another shell is there or on its way
+  fails nobody.
+- **Nothing runs twice.** An operation whose shell is lost fails `ETRANSPORT`, whatever it
+  was: it may have taken effect.
+- **A shell is given up** after a cancel of its operation, after `SILENCE_MS` without a
+  byte in either direction, after a status of `SIGNAL_EXIT_BASE` or more (something may
+  have been left that writes into the next operation's output), and after a failed
+  operation with a payload (what it left unread would be taken for commands).
+- **Cancelling is `close` on the shell plus a reap**: the shell's token is in the
+  environment of everything it started, so the kind's ordinary `reap` finds it. An
+  operation that still waits is only taken out of the queue.
+- After `IDLE_CLOSE_MS` with nothing to do all of a remote's shells close, and on ssh their
+  connection. The next operation pays for opening one.
+- **A pool belongs to a remote as it is configured now** (`createPools`): a changed setting
+  or login shell is another pool, and the old one idles out.
 
-**The `ssh` channel is a connection of its own**, never a session on the shared
-master: `MaxSessions` counts sessions per connection, so a channel on the master
-would take one from every exec and terminal. It therefore works with no live
-master, and each channel is one login on the server. The
-watchdog counts the payload bytes this side has handed over, and an ssh client
-accepts about 2 MiB ahead of the far side, so `CHANNEL_MAX_PAYLOAD_BYTES`
-(`kinds/ssh.mjs`) keeps a large upload on the per-op path, which has no
-watchdog.
+**How many** is the record's `maxChannels`, else `CHANNEL_CAP.default`. It is read on every
+request frame, so a change applies from the next operation. Raised, more shells open as
+operations wait; lowered, free shells above it close at once and busy ones after their
+operation. A stored value that `validateMaxChannels` refuses, which only a hand edit can
+leave, counts as the default. A terminal's resize relay goes by the value read when the
+terminal opened.
 
-**The cap is per remote, and live.** `StoreRemoteSource.lookup` reads the record
-fresh on every request frame and hands its raw `maxChannels` to the session, and
-**every caller of the pool passes it to `tryRun`**: `Session.#routeToChannel`
-directly, and through `makeRunner` both `Session.#openFileOp` (`readFile` /
-`writeFile`) and `Terminals.#relay` (the resize relay). A file op keeps the cap
-its frame resolved, and a terminal the cap resolved when it opened. A new pool
-caller that omits it gets `CHANNEL_CAP.default` — and its `#trim` would cut a
-raised cap back to that. So a change applies
-from the remote's next op, with no reconnect, re-registration or relaunch.
+**The scripts run in the held shell itself.** One that exits, exports or changes directory
+brings a subshell of its own; a marked command always gets one.
 
-- **Raised:** the next ops that wait grow the bucket toward the new cap, by
-  demand, as above.
-- **Lowered:** the next op on that remote first retires **idle** channels above
-  the cap (`#trim`), and so does every handoff, so a channel freed above the new
-  cap is retired rather than handed on. A busy channel is never touched. Idle
-  extras would also close after `CHANNEL_LINGER_MS`, but trimming frees them at
-  once.
-- **A value outside `validateMaxChannels`** (only a hand edit can store one)
-  serves at the default via `channelCapOf`. Passed raw, an out-of-range number
-  grows the bucket past `CHANNEL_CAP.max`, and a non-number turns the cap
-  arithmetic into `NaN`, so the bucket never opens and every op waits out
-  `CHANNEL_WAIT_MS`. The card is where it gets loud: the edit form prefills it
-  and Save answers 400 quoting it.
-- **`CODE_SYSTEM_CHANNEL=0`** still removes the pool, and `maxChannels` is then
-  inert. `CHANNEL_CAP.min` is 1 so that this stays the only off switch.
+**ssh: one connection for all file shells of a pool**, and never the one commands and
+terminals share, because the server's `MaxSessions` counts sessions per connection.
 
-**A channel whose payload op FAILED is retired, not returned to the pool.** The
-ready marker guarantees the payload is *in* the pipe; nothing guarantees the op
-*consumes* it. A `buildWriteScript` refusal that happens before or inside
-`base64 -d` — the documented-common `EEXIST` pre-check, the `set -C` noclobber
-failure, `ENOTDIR`/`ENOENT`/`EISDIR`/`EACCES`, and `ENOSPC` mid-decode — leaves
-`head` to die of EPIPE with the remainder still
-unread. Those bytes sit in the **channel's** stdin, where the shell reads them as
-script text and fuses them with the next op's command: the op that caused it
-reports correctly, and an unrelated op dies later. A *successful* payload op
-provably drained (`base64 -d` reads to EOF), so **exit 0 is the whole condition**
-— how much `head` had pumped before its EPIPE is not knowable from this side, so
-no threshold is involved. Retiring costs one lazy reopen, which is already the
-status quo for a channel death. See `.wiki/gotchas/docker-channel.md`.
+- Its ControlPath is `f<nonce>` in the directory of the others, new for every pool. It is
+  opened by the steps `connect` uses (`openMaster`), closed with the pool, and ended by
+  `ControlPersist` if the launcher is killed.
+- `FILE_KEEPALIVE` ends the connection of a remote that went silent, after about a minute.
+  An operation started before that can also wait `SILENCE_MS` and fail.
+- `ProxyCommand=false` on every file shell: when the server refuses another session, ssh
+  would log in by itself; with this it fails at once. So a cap above `MaxSessions` gives
+  fewer shells, not more logins.
+- **A refused login is tried once.** Every operation after it gets the same error without a
+  dial, until somebody presses Connect. The launcher and the backend are two processes, so
+  this is a file beside the sockets: `<identityHash>.refused`, mode 0600, with the
+  error's code and message. `fileShells().open` writes and reads it, `connect` removes it. Unreachable,
+  a timeout and any other failure write nothing. Commands and terminals do not read it.
 
-**What the held shell may run itself.** Everything an op does belongs to a program with
-the op's token, because that is all a reap can find: a check or a listing in the held
-shell would sit on a hung drive with nothing to end it. The one exception is an op of
-`steps` (`buildOpCommand`), a short write, where doing the work in that shell is the
-gain. It is safe because of its commit: `#decide` answers the ready marker with `go`,
-or `no` for an orphaned op, and nothing before `go` touches the target
-(`docs/protocol.md` → "Short forms"). What remains of a hang is one idle shell per lost
-channel, which reads the end of its input when the drive answers, and ends. An op of
-`steps` that fails keeps its channel: the ready marker is printed on every path, so the
-one line it is sent is always read.
+**Limits**
 
-**A channel whose op ended by signal is retired too**: an exit status of
-`SIGNAL_EXIT_BASE` or more (`src/launcher/completion.mjs`), for every op. The reap
-kills from one snapshot of `/proc`, so it can kill the op's shell while a child
-it has not reached, or one forked afterwards, goes on to write into the next op's
-output. The rule reads how the op ended, not whether a reap was sent, so a kill
-from anywhere (an OOM kill, say) is covered. The retirement happens before the
-handoff to a queued op, so no waiter is given the channel.
+- A remote that goes silent fails its operations after `SILENCE_MS`.
+- ssh takes about 2 MiB ahead of the far side, so an upload slower than about 70 kB/s can
+  reach that limit too.
+- With every shell busy at the server's `MaxSessions`, an operation that arrives starts one
+  ssh client that fails at once.
+- `CODE_SYSTEM_SSH` options come first on ssh's command line, so a `-J` or `ProxyCommand`
+  there takes the place of `ProxyCommand=false`.
 
-**A lower status keeps the channel**, so an ordinary failure (`ENOENT` is 1, a
-script's own refusal 2, a missing binary 126 or 127) costs no reopen. It is safe
-because a shell that exits by itself has waited for its foreground children, and
-a killed shell is reported as 128+n:
-
-- **single-command rows**: the held shell starts the tool itself and waits for it, so
-  the end marker means the tool is gone;
-- **`writeFile`, the resize relay**: only foreground commands, pipelines and
-  `$(…)`, so a killed stage under a surviving shell still leaves the script
-  waiting for its last writer;
-- **`readFile`**: the same, with one indirection. The payload pipeline's first
-  stage is a group, so `tail` runs under a subshell and holds the pipe that
-  `head` and `base64` wait on: killing the subshell alone still leaves the script
-  waiting for `tail`'s output. Its stderr is not covered: once `head` has all its
-  bytes, a `tail` that has outlived the subshell can still write a diagnostic
-  there after the script has ended;
-- **a short read**: `tar` in the foreground, then the script above;
-- **a short write**: the held shell runs it itself, and waits for `chmod`, `mv` and
-  `rm` in turn;
-- **`readDirs`**: every `find` that writes to the channel runs inside `$(…)`
-  with that substitution as its stderr, so the script cannot get past it while
-  the `find` lives. Its short form runs `find` in the foreground.
-
-A new row or script must therefore background nothing. **The cost of a
-retirement is one reopen** for the next op: about 55 ms on `docker` against
-1.5 ms on a warm channel, and 34 ms against 2.8 ms on `agent` (`node:24-slim`
-target, over 25 samples each). On `ssh` it is a login.
-
-**Failure asymmetry.** A channel that is dead or absent *before* an op starts is
-simply not offered, and the op takes the unchanged spawn path — including all of
-`classifyFailure`. A channel that dies *with an op in flight* fails that op with
-`ETRANSPORT` and it is **never retried, for any op kind**: cc's `#derive` reads
-that code through `spawnErrorCode` and keeps it out of the errno classifier,
-which is what stops a retried exclusive create's `EEXIST` being reported as a
-failure that actually succeeded. A death sets no backoff — `ProviderConnection`
-owns restart-on-demand; a dead channel is just not offered, its queued waiters
-(none of which was dispatched) are untouched, and a replacement opens for them
-subject to the open backoff, else they are released.
-
-### The idle watchdog
-
-Every dispatched channel op arms **one** timer, reset on **every byte received on
-either of its streams**. After `CHANNEL_IDLE_MS` of silence the channel is
-declared dead and torn down, and the op fails `ETRANSPORT`.
-
-**Idle, not total elapsed**, because that is the property that distinguishes the
-two cases: a framing desync is silent for ever, while a legitimately slow op is
-making progress the whole time. A total-elapsed deadline would have to clear the
-worst pathological `readDir`.
-
-**Progress is not the same as output, and `writeFile` is where they come apart
-for as long as a transfer takes.** Most admitted ops are either fast and silent (`mkdir`, `chmod`,
-`rm -d`, `unlink`, `ln`) or slow and progressively noisy (`find` over a very
-large directory, a large `readFile`'s base64). A `writeFile` is neither: between
-the ready marker and its completion line a successful one emits **zero bytes on
-either stream by construction**, because the whole transfer is on stdin. An output-only timer is
-therefore structurally blind to exactly the phase that takes longest, and on a
-daemon slower than the localhost this constant was measured against it would kill
-a healthy, progressing write. So the payload goes out one pipe buffer at a time
-and **each chunk's write callback re-arms the timer** — the callback, not
-`drain`, which for a payload node has already accepted whole fires once near the
-end.
-
-**What a kill mid-transfer would leave behind**, since that is what sets the
-severity: an **atomic** or **plain** write receives into a temp file, so a kill
-while it is receiving leaves the target **intact** and the temp file stray (a
-plain write then copies over the target, and that step has no such guarantee);
-an **exclusive** write decodes straight into the new file, so a **partial** one
-may remain. The cleanups in
-`buildWriteScript` run on a failed step, not on a SIGKILL. The whole table is in
-`docs/protocol.md` → "What an abandoned write leaves behind".
-
-**The residual silent window is bounded.** After the host writes its last byte
-the only signals left are the completion line and the sentinel, and the far side
-still has whatever the kernel pipes hold — at most two pipe buffers — to decode.
-A plain write then also copies its staged file over the target, a local copy that
-grows with the payload; the other modes' tail does not.
-
-**`CHANNEL_IDLE_MS` is anchored at both ends.** The measured medians are 2–7 ms,
-and the largest payload the protocol permits (`MAX_FILE_BYTES`) transfers in well
-under a second — measured over a real channel, 1 MiB in 18 ms and 16 MiB in
-40 ms, the per-MiB cost falling with size as the fixed overhead amortises. So the
-constant is an order of magnitude above anything real; and it is a sixth of cc's
-`DEFAULT_OP_TIMEOUT_MS`, so the watchdog reclaims
-a wedged channel long before cc gives up and can never be the first to fail an op
-that is merely slow. It is constructor-injectable, so `tests/channel.test.mjs`
-sets it to milliseconds rather than sleeping.
-
-**`readDirs` has a silent step**: today's command (behind the short form, and on the
-op's own exec) counts a directory's entries against cc's entry fence and prints
-nothing meanwhile; the short form's glob is silent the same way. Between two such steps a record is printed,
-the request's own ahead of its count in today's command and behind its glob in the short
-form, so the silence is bounded by one directory (about 120 ms for a count of 200,000
-entries). A directory slow enough to exceed `CHANNEL_IDLE_MS` holds its channel
-until then; cc has stopped waiting long before.
-
-**Why cc's own bound is not enough.** cc does reach an in-flight channel op on
-both paths at `DEFAULT_OP_TIMEOUT_MS` — `ProviderSystem.#exec`'s abandon timer
-and `#request`'s `done()` each send `{type:'close', id}` — but that is a minute
-of a channel held by an op that will never answer, it depends on the counterparty
-sending a frame, and a reap does not by itself produce a sentinel, so `close`
-alone would leave the channel unusable rather than reclaimed.
-
-### What the channel's coverage reaches, and what it does not
-
-The bound run exercises the channel against cc's **current** battery, so every
-derivation that suite sends — `lstat`, `readDir`, `readlink`, `symlink`
-(`ln -sfnT`) and `removeEntry` (`rm -d`) included — runs over a real
-`docker exec` channel and is compared arm-to-arm against the per-op spawn path.
-The channel-invariance claim is a measurement on cc's own fixtures, not an
-inference from the seam.
-
-What it still does not reach:
-
-- **cc's suite never sends `readDirs`.** Its row is covered by
-  `tests/admission.test.mjs`, `tests/channel-pool.test.mjs`,
-  `tests/channel-observability.test.mjs`, `tests/docker-live.test.mjs` and the
-  drift guard, not by the arm-to-arm comparison.
-- **Both conformance arms need `CC_CHECKOUT`.** Without it they skip cleanly, so
-  a plain `npm test` proves the framing and the routing but not that cc's own
-  battery is outcome-identical on the two arms.
-- **A green row under one capability config can be luck.** The bound run drives
-  both `CAPABILITY_CONFIGS`, but a row that passes in one and is not asserted in
-  the other proves only the one.
-
-### Two diagnostic lines, and why they exist
-
-Admission failing closed is safe and **silent**, and this is a performance
-change: if cc changes one flag in a derivation, that row de-admits and every op
-quietly returns to ~90 ms. `tests/cc-derivations.test.mjs` catches that ahead of
-a run (see "The derivation drift guard"); the two lines below are what a running
-launcher says.
-
-**BOTH LINES GO TO THE LAUNCHER'S STDERR, WHICH cc DISCARDS ON A CLEAN EXIT.**
-`ProviderConnection` spawns the provider with piped stdio and drains stderr into
-a bounded tail it prints **only** inside an ETRANSPORT message — so a launcher
-that exits normally has its diagnostics thrown away, which is exactly the run in
-which the drift alarm matters. `tests/conformance-docker.mjs` therefore launches
-the provider through a shell that appends fd 2 to a per-arm file
-(`exec` replaces the shell, so the pid and the process-tree position cc's kill
-addresses are unchanged) and reads it back with
-`tests/launcherDiagnostics.mjs`. Anything else on that stream is printed as
-`launcher said — …`, which is what replaces the tail the redirect takes away.
-
-1. **The drift line, once per session — and a RED bound run.** A frame that
-   passes the envelope *and* opens `['env','LC_ALL=C',…]` is a cc derivation by
-   construction, so matching no row is unambiguously drift rather than "something
-   was refused". The text is `ADMISSION_DRIFT_WARNING` in
-   `src/launcher/session.mjs`, which both the emitter and the reader import, and
-   its presence fails `npm run conformance:docker`. **Only the channel-ON arm can
-   raise it**: with `CODE_SYSTEM_CHANNEL=0` `createChannelPool` answers null, so
-   `Session` never consults `admits` at all and the off arm's log can never carry
-   the line. One arm of coverage, not two — which is why that arm also reds when
-   its log holds no census, rather than reporting a drift-free run it has no
-   evidence for. A deliberate exclusion (`removeTree`) and an ordinary user
-   command emit nothing.
-2. **The census line** — `final` once in `shutdown()`, `interim` periodically
-   while the counters change; the format is in "The channel census line" below.
-   The bound run sums the `final` lines across every launcher session of an arm
-   and prints the totals, `released`, `expired` and `fell_back` included; it is a
-   measurement, not a gate, and the channel-off arm correctly reports none at
-   all.
-
-### The derivation drift guard
-
-`tests/cc-derivations.test.mjs` drives cc's real `ProviderSystem` against
-`tests/fixtures/recordingProvider.mjs` and requires every frame it sends to be
-admitted, or excluded by name. It also reds when:
-
-- V8 block coverage over `providerSystem.ts` shows a derived command, or a branch
-  that builds one, undriven;
-- the parameters of a deriving function, or of a driven member, differ from
-  `REVIEWED_INPUTS`, or the members of a named input type from
-  `REVIEWED_TYPES` (a new input can reshape an argv with no branch), or those
-  parameters name a type `REVIEWED_TYPES` does not list;
-- `#derive` or `#deriveOk` is used other than by calling it, or a command is sent
-  around `#derive`;
-- a listing of `/` is spelled in a way `completeRootListing` does not complete.
-
-It covers commands built inside `ProviderSystem`, not frames cc sends through the
-public `exec`, and not an argv shaped by the handle's own state.
-
-| Checkout (`derivationsCheckout`, `tests/ccCheckout.mjs`) | Result |
-|---|---|
-| `CC_CHECKOUT` set | that checkout; an error if it has no `src/systems/providerSystem.ts` |
-| else `REPO_DIR` (set by cc's container) is a checkout | that one; the guard only imports from it |
-| else | skipped, and `tests/derivationsNotice.mjs` prints the reason as the last output of a green `npm test` |
-
-It needs no npm packages from the checkout, and a Node that strips types (22.18
-or later). Its text checks parse cc's source with `vite`'s `parseSync`, from this
-repo's dev dependencies. It also runs first in all three conformance runners. It cannot fire
-when cc changes, only at this repo's next run.
-
-### The channel census line
-
-The one place its format is defined. Composed only by `censusLine` in
-`src/launcher/session.mjs` (head anchored on `CHANNEL_CENSUS_PREFIX`), read back
-only by `readLauncherDiagnostics` in `tests/launcherDiagnostics.mjs`. Written to
-the launcher's stderr (which cc discards on a clean exit — see above).
-
-```
-code-system launcher: channel carried <carried> of <admitted> admitted ops on <channels> channels | <phase> released=<n> waited=<n> expired=<n> withdrawn=<n> open_failed=<n> idle_closed=<n> live=<n> peak=<n> queued=<n> wait_p50_ms=<n> wait_p95_ms=<n> wait_max_ms=<n> op_p50_ms=<n> op_p95_ms=<n> fell_back=<n>
-```
-
-| Field | `stats()` key | Meaning |
-|---|---|---|
-| `<phase>` | — | `interim`: the periodic line, every `CHANNEL_CENSUS_INTERVAL_MS`, written only when the `stats()` snapshot differs from the last line's (an idle launcher writes nothing); `final`: once, in `shutdown()`. Only `final` lines are sessions |
-| `carried` | `carried` | ops dispatched to a channel (counted at dispatch) |
-| `admitted` | `admitted` | ops offered to the pool with a channel plan |
-| `channels` | `channels` | channels ever opened (handshake passed); 0 means every op took its own exec |
-| `released` | `released` | admitted ops the pool gave back — the overflow metric; only when the bucket had no live channel and could not open one. They took their own exec, or were answered with the failed open's failure |
-| `waited` | `waited` | ops that queued before dispatch |
-| `expired` | `expired` | waits that hit `CHANNEL_WAIT_MS` (`ETIMEDOUT`) |
-| `withdrawn` | `withdrawn` | queued ops whose signal aborted (cc's `close`/`signal`, a relay timeout, shutdown) |
-| `open_failed` | `openFailed` | failed opens |
-| `idle_closed` | `idleClosed` | channels closed by `CHANNEL_LINGER_MS` |
-| `live` | `live` | channels open now |
-| `peak` | `peak` | highest `live` seen |
-| `queued` | `queued` | waiters now |
-| `wait_p50_ms` / `wait_p95_ms` / `wait_max_ms` | `waitP50Ms` / `waitP95Ms` / `waitMaxMs` | over ops that waited; max is exact |
-| `op_p50_ms` / `op_p95_ms` | `opP50Ms` / `opP95Ms` | over carried ops, from the `tryRun` call to settle (wait included) |
-| `fell_back` | — (`Session`'s own count) | short forms (`src/launcher/fallback.mjs`) that ended in today's command, in the same dispatch or a second one. The second dispatch of a file operation is also one more `admitted` op; that of a listing goes to its own exec, past the pool, and is not |
-
-- **Percentiles** come from the fixed histogram `LATENCY_BUCKETS_MS`
-  (`src/launcher/channel.mjs`) and are reported as the **upper bound** of the
-  bucket holding the percentile; 0 with no samples; a value in the last
-  (`Infinity`) bucket prints `inf`.
-- **Identity:** `admitted = carried + released + expired + withdrawn + queued`,
-  at any instant **while the pool is open** (carried ops are counted at
-  dispatch). `ChannelPool.close()` rejects its remaining waiters `ETRANSPORT`
-  uncounted; the `final` line is written before `close()`, after `shutdown()`
-  has withdrawn every queued exec and file op, so it holds the identity.
-- `stats()` also reports `buckets` (bucket entries now) and `holds` (login holds
-  kept), which the line omits.
-- **Not measured:** the latency of `released` ops — they run outside the pool;
-  only their count is recorded.
-- **Reading it on a live host:** the pool's share of host processes is
-  `live`/`peak`; the rest of `pgrep -fc 'docker exec'` is Bash, git, terminals
-  and released ops.
+**Tests:** `tests/shell.test.mjs`, `tests/pool.test.mjs` and `tests/list.test.mjs` on local
+shells; `tests/file-session.test.mjs` through the launcher; `tests/ssh-files.test.mjs` with a
+stand-in ssh; real targets in the live suites.
 
 ## Terminals
 
@@ -1583,25 +1161,10 @@ or cc kills us mid-reap and the orphans survive anyway.
 
 `close` on one id takes the same kill-then-reap path for that id alone and emits
 **no further frames** for it. It also **cancels an in-flight derived file
-operation, and reaps it** — those bodies run detached so one round trip does not
-serialise every other id, so dropping the bookkeeping alone would leave the far
-side running. §5 is explicit that close means "kill the command (hard)", and cc's
+operation, and reaps it**: its shell is given up and the kind's `reap` ends what ran
+in it. §5 is explicit that close means "kill the command (hard)", and cc's
 `readFile`/`writeFile` backstop works *by* sending close, so this is the one place
 its kill instruction could have been ignored.
-
-**A derived operation is killed BY PROCESS GROUP, and that is not incidental.**
-The read script's payload stage is a pipeline (`{ tail …; } | head | base64`)
-whose members are processes *below* the shell, `tail` under a subshell of it. `child_process`'s `signal` option kills
-only the direct pid, which reparents the pipeline to PID 1 still blocked — the
-first version of this fix did exactly that, and a full `npm test` left two live
-quartets behind. So `run.mjs` spawns `detached: true` and kills `-pid`. A test
-that watches only direct children **cannot see this failure**, because killing
-the shell moves its children out of a `ppid` query; `tests/launcher-shutdown.test.mjs`
-therefore asserts on the whole process group.
-
-A file operation also carries the same `(config, handle)` pair an `exec` does, so
-a kind's `reap` is called for it. For docker and ssh that is the difference
-between a far-side pipeline being reaped and being abandoned.
 
 **A DETACHED exec is not reaped either, and that is MUST 3's own carve-out.**
 A detached command, and anything it backgrounded, is outside the loop above *by
@@ -1638,8 +1201,7 @@ connection and shutdown can all ask for the same command's reap:
 | ended at least one process | nothing: a reap SIGKILLs everything there is |
 | failed, or ended nothing | sends another. The last one may not have connected, or have looked before the command had started, as the token exists only once `env` has run |
 
-A terminal ends once per id, so it sends one. Pinned by `tests/exec-termination.test.mjs`
-and `tests/channel-session.test.mjs`.
+A terminal ends once per id, so it sends one. Pinned by `tests/exec-termination.test.mjs`.
 
 **A target that never lets go is answered at a bound.** After SIGTERM or SIGKILL,
 if `close` has not fired within `killGraceMs` (`DEFAULT_KILL_GRACE_MS` unless the
@@ -1647,27 +1209,25 @@ frame carries one) plus `REAP_DEADLINE_MS`, the exec gets its terminal frame
 anyway, with `descendantsMaySurvive`, and nothing follows it. The grace is part
 of the delay because answering cancels the pending SIGKILL. Other signals arm no
 bound: a command may handle one and carry on, and must stay open. The same
-constraint applies to the other waits on a killed child: `makeRunner`
-(`run.mjs`) rejects at the abort, and `runSsh` (`kinds/ssh.mjs`) settles at its
-own timeout.
+constraint applies to the other waits on a killed child: a cancelled file operation
+is answered at the cancel, and `runSsh` (`kinds/ssh.mjs`) settles at its own timeout.
 
-**A CHANNEL OP IS REAPED BY ITS OWN TOKEN, AND THE CHANNEL IS NOT.** A channel
-op has no host-side child at all — it is a command inside a shell that is already
-running — so `#terminate` cannot signal anything and the reap relay *is* its
-kill. That works because the token rides as the far-side **command's environment
-prefix** (`CC_EXEC_TOKEN=<tok> …`), never on the channel's own
-`docker exec -e`: measured, the channel shell's `/proc/<pid>/environ` carries
-zero tokens, the unmodified `buildReapScript` answers `CCREAP ok` having killed
-the op's tree alone, the relay spares the channel shell, and the reaped op still
-emits its sentinel, so it settles. The pool then retires the channel if the op
-ended by signal ("The held-open channel"). A channel-wide token would instead
-let a late reap kill the op now running on that channel. Pinned by
-`tests/docker-live.test.mjs` → *"an op on a shared channel is reaped by its own
-token, and no other op is touched"*.
+**An operation in a file shell is reaped by the shell's token.** It has no process of its
+own on this side; what the launcher can kill is the shell's client, and that ends nothing
+on the target that is already running. The token is in the shell's environment, so the
+reap ends the shell and everything it started, and nothing of another shell's. It goes
+out for every shell that is lost with an operation in it: a cancel, silence, a dropped
+connection, a killed client, shutdown. A shell that is given up between operations has
+nothing running and ends with its input, so it costs no reap. Pinned by the live suites'
+rows on a cancelled operation.
+
+**Shutdown closes the pools inside the same window.** The reaps and the disconnects that
+`createPools(…).close()` answers join the ones above, under one deadline.
 
 **How a spawned command's end is known** (`src/launcher/completion.mjs`). A client's
 exit status can be the command's or the client's own. `verdict` decides, for an `exec`
-frame (`session.mjs`) and for a file operation (`run.mjs`) alike:
+frame (`session.mjs`) and for the probe (`run.mjs`) alike. A file shell needs none of it: a
+status is only ever read from the shell's own end mark.
 
 | What arrived | Answer | Reaped |
 |---|---|---|
@@ -1690,24 +1250,6 @@ frame (`session.mjs`) and for a file operation (`run.mjs`) alike:
   become a mark, keeps stderr from before the start mark apart (never forwarded), and lets
   everything after an end mark through: a background child may still write.
 - Pinned by `tests/completion.test.mjs` and `tests/exec-termination.test.mjs`.
-
-**An op whose channel dies under it is reaped too.** The watchdog, a dropped
-connection and a killed client end the channel without ending the command on the
-target. `ChannelPool` calls the op's `onLost` once, and `Session` reaps by that
-op's token: execs and file ops, but never a detached exec. Nothing is reported at
-`close()`, where `Session.shutdown()` has already reaped. The error frame is
-answered at once and the reap runs beside it: one bounded attempt, repeated only if
-something else asks for it as well. A
-reap that lands late matches its own op's token only. The pool's handshake and
-the terminal's resize relay end by themselves and are not reaped.
-
-**The CHANNEL itself needs no token and joins no reap set.** Measured: a shell
-blocked on a `docker exec`'s stdin dies with its host client — unlike a *running*
-command, which is the whole reason the per-op relay exists — and `shutdown()`
-closes stdin, which ends it cleanly. `Session.shutdown()` closes the pool inside
-the same 1500 ms window; in-flight channel ops are already covered above by their
-own per-op tokens. Pinned by `tests/docker-live.test.mjs` → *"a launcher that
-ends leaves no held-open shell in the container"*.
 
 **How `docker` reaps: a token scan, not a pgid.** Every `docker exec` carries
 `CC_EXEC_TOKEN=<per-exec nonce>` in the container process's environment; `reap`
@@ -1772,7 +1314,7 @@ controlPathFor(config) → <os.tmpdir()>/code-system-ssh-<uid>/<sha256(user \0 h
   keeps every existing socket path.
 - **Credentials ride one funnel, `sshAuth(config, baseEnv)`.** It returns the
   extra argv and the child environment for a call; every ssh invocation
-  (`spawnPlan`, `ptyPlan`, `channelPlan`, `checkMaster`, `connect`, `disconnect`,
+  (`spawnPlan`, `ptyPlan`, `fileShells`, `checkMaster`, `connect`, `disconnect`,
   `reap`) takes both. The
   password is carried by `SSH_ASKPASS` → `kinds/askpass.sh` (shipped, 0755,
   resolved from `import.meta.url`) reading `CODE_SYSTEM_SSH_PASSWORD` from the
@@ -1799,11 +1341,13 @@ design's load-bearing detail, and it was forced by measurement:
 
 | surface | invocation | may do I/O |
 |---|---|---|
-| `spawnPlan` (every `exec`, every fileops script, the probe) | `-o ControlMaster=no` | **no — pure** |
+| `spawnPlan` (every `exec` with a process of its own, the probe) | `-o ControlMaster=no` | **no — pure** |
 | `reachability` | `-o ControlMaster=no -O check` | yes |
 | `reap` | `-o ControlMaster=no` | yes |
 | `disconnect` | `-o ControlMaster=no -O exit` | yes |
-| `connect` | `-o ControlMaster=no -O check`, then `-o ControlMaster=yes -N -f` **only if that says no**, then `-O check` again | yes, and it is the **only** one that creates the control directory |
+| `connect` | `-o ControlMaster=no -O check`, then `-o ControlMaster=yes -N -f` **only if that says no**, then `-O check` again | yes, and it creates the control directory |
+| `fileShells().open` | the same steps, on a ControlPath of its own | yes, the same |
+| `fileShells().plan` | `-o ControlMaster=no -o ProxyCommand=false`, on that ControlPath | **no — pure** |
 
 `ControlMaster=no` is not "don't multiplex": it means **use a master if one
 exists, never create one**. Measured, it multiplexes onto a live master at zero
@@ -1887,10 +1431,9 @@ launcher's ssh slaves — they are OS descendants, so `Session.shutdown`'s exist
 kill reaches them — and leaves the master running. That is the point of state
 living in the socket: cc restarts launchers, and tearing the connection down on
 every restart would make the multiplexing worthless. `ControlPersist=600` is
-what stops a master orphaned by a crashed launcher living for ever. An op on a
-channel does not renew its persist timer, the channel being a connection of its
-own; whatever goes over the master does, a reap and a payload too large for a
-channel included. `reap` still
+what stops a master orphaned by a crashed launcher living for ever. File operations do not
+renew its persist timer, being on a connection of their own; whatever goes over the
+master does, a reap included. `reap` still
 has work to do, because killing the local slave does **not** kill the remote
 command (measured). The master also keeps a killed slave's stderr open until the
 remote command ends, so node's `close` on that child waits that long, while
@@ -2014,9 +1557,6 @@ global.
   assertable. They live in `helpers.mjs` because the kind suites and the API
   suite all drive them; a second copy would be a second place for the argv
   contract to drift.
-- **A stand-in for a held-open Git Bash** (`tests/gitBash.mjs`): this machine's bash
-  with `OSTYPE` set, which it keeps from its environment and the short forms of a file
-  operation ask. It shows their logic, not Cygwin's file semantics.
 - **A stand-in Windows ssh host** (`tests/windowsSsh.mjs`): `windowsReceives` is
   the measured rule for what Git Bash behind Win32-OpenSSH does to a command
   string, and `stubWindowsSsh` is an `ssh` that applies it and runs the result in
@@ -2115,18 +1655,14 @@ global.
   generated scripts against a real shell on a temp dir — deterministic and
   local, and the only thing that proves the *scripts* are right rather than just
   the host-side parse.
-- **A local `/bin/sh` as the CHANNEL, for the same reason.**
-  `tests/channel.test.mjs` drives the real `ChannelPool` against a `channelPlan`
-  of `{file:'/bin/sh', args:[]}` — which is exactly what
-  `docker exec -i <container> /bin/sh` hands it, minus the container. So the
-  whole framing (both sentinels, the ready marker, the byte count, the exit-code
-  capture, the idle watchdog) is covered with no docker. Two fixtures do the
-  work a seam would otherwise need: `kill -9 $PPID` inside an op kills the
-  channel shell out from under itself, reproducing a container-side death with
-  no test-only method on the pool; and a blocking op with no output reproduces a
-  framing desync. `CODE_SYSTEM_FAKE_CHANNEL=1` gives `--kind fake` the same
-  plan, so the launcher's wiring and its two diagnostic lines are drivable end
-  to end (`tests/channel-observability.test.mjs`).
+- **A local `/bin/sh` and `bash` as the file shell, for the same reason**
+  (`tests/shellFixture.mjs`): `localShells` is what a kind's `fileShells` gives, minus the
+  container, so the whole conversation with a shell and all of the pool are covered with no
+  docker. `poolRunner` puts a transport's file shells in front of a script the way the
+  session does. `kill -9 $PPID` in an operation loses its shell, as a dead container does.
+- **What the live suites share about file shells** is in `tests/liveShells.mjs`, the row
+  every one of them has included: cancel a running read, write, list and marked command,
+  then find no process on the target that holds a token of the remote's.
 
 ### The agent suites
 
@@ -2241,6 +1777,6 @@ an admission-drift alarm reds the arm.
 - **Order:** non-empty `CODE_SYSTEM_DOCKER` → used, no probe. Else `docker version` → exit 0 with a server version = `direct`. Else a socket denial → `sudo -n docker version` = `sudo`; both failing is `{ok:false, detail}` (not cached). Anything else is bare `docker`, unsettled.
 - **Cache key = the raw override string**, re-read on every `resolve()`/`current()`, so setting the override later takes effect at once and a cached `sudo` cannot outlive it. Failures and unsettled answers are never cached.
 - **Invalidation by observation:** `invalidate()` clears the settled mode and re-resolves in the background (no-op when a resolve is in flight or an override is set). `docker.mjs` calls it on a socket denial and, in `sudo` mode, on a `sudo:` refusal.
-- **`createDockerTransport({cli})` pins** the invocation (resolver never consulted); otherwise plans read `resolver.current()` per call, so the channel pool's argv key moves to a new bucket when the mode changes. Open channels keep their invocation until they retire.
+- **`createDockerTransport({cli})` pins** the invocation (resolver never consulted); otherwise plans read `resolver.current()` per call, so a changed mode reaches the next command and the next file shell. A shell that is open keeps its client until it closes.
 - **`Transport.ready()`** (optional) is awaited once by `main.mjs` `resolveTransport` before stdin is read, so the first exec already uses the resolved invocation. It is **bounded** (`READY_BUDGET_MS` in `kinds/docker.mjs`) because it runs before the hello and cc arms `DEFAULT_HANDSHAKE_TIMEOUT_MS` = 10 s (code-conductor `src/systems/providerConnection.ts`), which the pty-helper probe also draws on. When the budget expires the hello goes anyway; the memoised resolve keeps running and `reachability` and the first op pick it up. A direct-probe timeout never reaches the sudo probe, so the resolve itself is at most one probe timeout unless the direct probe is denied. `runDocker` reports `timedOut` on its result so a probe can tell a timeout from an exit 1.
 - **Tests:** `tests/dockercli.test.mjs` (resolver, scripted fake), `tests/dockerkind.test.mjs` (plans/classifier/reachability via a stub resolver), `tests/docker-sudo-fallback.test.mjs` (real launcher, stub `docker`/`sudo` on `PATH`). The `Launcher` test helper pins `CODE_SYSTEM_DOCKER` to a nonexistent binary unless a test passes its own.
