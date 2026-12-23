@@ -239,7 +239,7 @@ async function everyString(t, loginShell, nasty) {
     shell: planOf({ argv: null, shell: nasty, loginShell }).args.at(-1),
     env: planOf({ env: { K: nasty }, loginShell }).args.at(-1),
     cwd: planOf({ cwd: `/${nasty}`, loginShell }).args.at(-1),
-    channel: tr.channelPlan(CONFIG, { remoteId: 'r1', loginShell }).args.at(-1),
+    fileShell: tr.fileShells(CONFIG, { remoteId: 'r1', loginShell }).plan(TOKEN).args.at(-1),
     terminal: tr.ptyPlan(CONFIG, { command: ['x', nasty], token: TOKEN, nonce: TOKEN, remoteId: 'r1', loginShell }).args.at(-1),
     reap,
     sessionReap,
@@ -305,7 +305,7 @@ test('every builder keeps backslash runs in front of a double quote, and emits n
   // Fixed commands never need the way round the command line.
   const probe = planOf({ argv: ['/bin/sh', '-c', PROBE_SCRIPT] });
   assert.equal(probe.stdinHead, undefined);
-  for (const s of [probe.args.at(-1), strings.channel, strings.reap, strings.sessionReap, strings['windows reap'], strings['windows sessionReap']]) assert.ok(s.length < WINDOWS_KEEPS, `${s.length}`);
+  for (const s of [probe.args.at(-1), strings.fileShell, strings.reap, strings.sessionReap, strings['windows reap'], strings['windows sessionReap']]) assert.ok(s.length < WINDOWS_KEEPS, `${s.length}`);
 });
 
 // PINS that the Windows relay is for a host known to be Windows and for no other: one that

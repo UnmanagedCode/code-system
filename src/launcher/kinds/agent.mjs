@@ -141,6 +141,20 @@ export function createAgentTransport() {
       return { file: process.execPath, args };
     },
 
+    fileShells(config, { remoteId = null } = {}) {
+      return {
+        plan: (token) => ({
+          file: process.execPath,
+          args: [
+            ...bridgeHead(config, remoteId, '/'), '--stdin',
+            ...(remoteId !== null ? ['--env', `CC_REMOTE=${remoteId}`] : []),
+            '--env', `${TOKEN_VAR}=${token}`,
+            '--', '/bin/sh',
+          ],
+        }),
+      };
+    },
+
     // The agent is the far parent, so the trampoline can `exec` the program:
     // it leads its own session and its exit status is exact.
     ptyMode: 'exec',

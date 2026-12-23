@@ -404,6 +404,26 @@ export function createDockerTransport({ cli, resolver = sharedDockerCli } = {}) 
       return { file: argv[0], args: [...argv.slice(1), ...args] };
     },
 
+    // `-i` always: a shell's stdin is where its commands come from.
+    fileShells(config, { remoteId = null } = {}) {
+      const user = String(config?.user ?? '');
+      return {
+        plan: (token) => {
+          const [file, ...head] = argv0();
+          return {
+            file,
+            args: [
+              ...head, 'exec', '-i', '-w', PLACEHOLDER_CWD,
+              ...(user ? ['-u', user] : []),
+              ...(remoteId !== null ? ['-e', `CC_REMOTE=${remoteId}`] : []),
+              '-e', `${TOKEN_VAR}=${token}`,
+              '--', String(config?.container ?? ''), '/bin/sh',
+            ],
+          };
+        },
+      };
+    },
+
     // TIER 1 of the two-tier baseline probe: a daemon query, never a round trip
     // INTO the target, because this runs on every card render.
     //

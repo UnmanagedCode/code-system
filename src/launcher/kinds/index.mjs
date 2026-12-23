@@ -58,6 +58,8 @@ import { CHANNEL_CAP } from '../channel.mjs';
  *   A KIND WITHOUT IT IS UNTOUCHED. Every call site treats an absent member as
  *   "no channel offered" and takes the per-op spawn path, which is why `host`
  *   is unaffected although `makeRunner` is shared by every kind.
+ * @property {(config:object, ctx:{remoteId:string|null, loginShell?:LoginShell}) => FileShells} fileShells
+ *   PURE. How one pool (src/launcher/pool.mjs) gets its shells on the target.
  * @property {(config:object, req:{command:string[], token:string, remoteId:string|null, nonce:string, loginShell?:LoginShell})
  *            => {file:string, args:string[], env?:Record<string,string>, typed?:Buffer}} [ptyPlan]
  *   OPTIONAL, and PURE. A TERMINAL's client: wraps `command` — the far-side
@@ -196,6 +198,16 @@ import { CHANNEL_CAP } from '../channel.mjs';
  * signal we did not send is a lost connection. `marked`: the far side prints the marks
  * of completion.mjs with the request's `nonce`, because this client's exit status does
  * not prove how the command ended.
+ */
+
+/**
+ * @typedef {{plan:(token:string) => SpawnPlan, open?:(signal:AbortSignal) => Promise<unknown>,
+ *            close?:() => Promise<unknown>}} FileShells
+ *
+ * `plan` is a `/bin/sh` at `/` that reads its commands from stdin, with `token` as
+ * CC_EXEC_TOKEN and `remoteId` as CC_REMOTE in its own environment. `open` makes what the
+ * shells share, or finds it there, before each of them; it rejects with the
+ * `ProtocolError` the waiting operations get. `close` undoes it, once.
  */
 
 /** @typedef {{connected:boolean, detail:string, fingerprint:string|null}} Reachability */

@@ -56,6 +56,20 @@ export function createTransport(opts = {}) {
       },
     } : {}),
 
+    // As `host` does it. CODE_SYSTEM_FAKE_SHELL_OPENS=<dir> makes each shell drop one
+    // file in <dir> as it starts, so a test can count them.
+    fileShells(_config, { remoteId = null } = {}) {
+      const opens = process.env.CODE_SYSTEM_FAKE_SHELL_OPENS;
+      return {
+        plan: (token) => ({
+          file: '/bin/sh',
+          args: opens ? ['-c', ': > "$1/$$"; exec /bin/sh', 'sh', opens] : [],
+          cwd: '/',
+          env: { ...(execEnv(null, remoteId) ?? process.env), [TOKEN_VAR]: token },
+        }),
+      };
+    },
+
     // OPT-IN, like the channel: TERMINALS on this machine, the way `host` runs
     // them — the trampoline under the helper, with the plumbing on its own
     // environment. Four test seams ride it: CODE_SYSTEM_FAKE_PTY_MODE=child keeps the

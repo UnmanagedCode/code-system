@@ -818,62 +818,28 @@ test('resolveDockerCli answers per CODE_SYSTEM_DOCKER value, not once for the pr
   assert.equal(second.serverVersion, '28.0.1');
 });
 
-// ── P1c: the held-open channel's plan (card 2026-0021) ──────────────
+// ── file shells ─────────────────────────────────────────────────────
 
-// PINS the whole channel argv, including the ROUTING EVIDENCE. `CC_REMOTE` has
-// to ride the channel itself, not each op, because a channel op is written into
-// a shell that is already running — and on a host where every target may be the
-// same filesystem, "the command worked" is what a MISROUTE also looks like.
-//
-// It also pins that the argv is INVARIANT across every candidate op: no cwd, no
-// per-op env, no token. That invariance is the reason the plan needs no per-op
-// context and the reason the pool can key its buckets on the argv itself.
-test('channelPlan: the whole argv, with CC_REMOTE and no per-op context', () => {
-  const p = createDockerTransport({ cli: ['docker'] }).channelPlan(CONFIG, { remoteId: 'r1' });
+const shellPlan = (config = CONFIG, remoteId = 'r1', cli = ['docker']) =>
+  createDockerTransport({ cli }).fileShells(config, { remoteId }).plan('tok');
+
+// PINS: a shell at `/` that knows its remote, and holds the token the reap looks for.
+test('fileShells: the whole argv', () => {
+  const p = shellPlan();
   assert.equal(p.file, 'docker');
-  assert.deepEqual(p.args, ['exec', '-i', '-w', '/', '-e', 'CC_REMOTE=r1', '--', 'app', '/bin/sh']);
-  assert.equal(p.args.includes('CC_EXEC_TOKEN'), false,
-    'the reap token is NEVER channel-wide: it rides as each op\'s own env prefix,'
-    + ' or reaping one op would kill the channel and every other op on it');
+  assert.deepEqual(p.args, ['exec', '-i', '-w', '/', '-e', 'CC_REMOTE=r1', '-e', 'CC_EXEC_TOKEN=tok', '--', 'app', '/bin/sh']);
 });
 
-// PINS that the configured identity governs the channel exactly as it governs
-// every other docker action on the remote — a channel running as the image
-// default would silently serve ops as the wrong user.
-test('channelPlan: the configured identity becomes -u, and its absence emits no flag', () => {
-  const withUser = createDockerTransport({ cli: ['docker'] })
-    .channelPlan(WITH_USER, { remoteId: 'r1' });
-  assert.deepEqual(withUser.args, [
-    'exec', '-i', '-w', '/', '-u', 'node', '-e', 'CC_REMOTE=r1', '--', 'app', '/bin/sh',
-  ]);
-  const without = createDockerTransport({ cli: ['docker'] }).channelPlan(CONFIG, { remoteId: 'r1' });
-  assert.equal(without.args.includes('-u'), false);
+// PINS: a shell runs as the identity every other docker action on the remote does.
+test('fileShells: the configured identity becomes -u, and its absence emits no flag', () => {
+  const { args } = shellPlan(WITH_USER);
+  assert.equal(args[args.indexOf('-u') + 1], 'node');
+  assert.equal(shellPlan().args.includes('-u'), false);
 });
 
-// PINS that an UNROUTED channel carries no `CC_REMOTE=` at all rather than an
-// empty one — the same rule `spawnPlan` follows, so a bucket for the default
-// target cannot collide with one for a remote literally named ''.
-test('channelPlan: an unrouted channel carries no CC_REMOTE', () => {
-  const p = createDockerTransport({ cli: ['docker'] }).channelPlan(CONFIG, { remoteId: null });
-  assert.deepEqual(p.args, ['exec', '-i', '-w', '/', '--', 'app', '/bin/sh']);
-});
-
-// PINS that the CLI seam reaches the channel too: an operator whose docker needs
-// a prefix must not find the channel bypassing it.
-test('channelPlan: the whole docker invocation comes from the same seam as every other call', () => {
-  const p = createDockerTransport({ cli: ['sudo', '-n', 'docker'] }).channelPlan(CONFIG, { remoteId: 'r1' });
-  assert.equal(p.file, 'sudo');
-  assert.deepEqual(p.args.slice(0, 3), ['-n', 'docker', 'exec']);
-});
-
-// PINS that `host` alone of these offers no channel: the channel is an OPTIONAL
-// transport affordance, and a kind without it keeps the per-op path.
-test('`docker` and `ssh` offer a channelPlan; `host` exposes none', async () => {
-  const { createSshTransport } = await import('../src/launcher/kinds/ssh.mjs');
-  const { createHostTransport } = await import('../src/launcher/kinds/host.mjs');
-  assert.equal(typeof createDockerTransport({ cli: ['docker'] }).channelPlan, 'function');
-  assert.equal(typeof createSshTransport({ cli: ['ssh'] }).channelPlan, 'function');
-  assert.equal(createHostTransport({}).channelPlan, undefined);
+// PINS: no CC_REMOTE at all without a remote, rather than an empty one.
+test('fileShells: an unrouted shell carries no CC_REMOTE', () => {
+  assert.equal(shellPlan(CONFIG, null).args.some(a => a.startsWith('CC_REMOTE')), false);
 });
 
 // ── terminals: ptyPlan ───────────────────────────────────────────────
@@ -923,13 +889,13 @@ test('ptyMode is child and the resize relay is on: the far parent is outside the
 // A TTY ON THE PLAIN PATHS WOULD CORRUPT THEM: its CR translation breaks
 // fileops' header parse and merges the two streams. Only `ptyPlan` may ask for
 // one.
-test('spawnPlan and channelPlan never ask for a tty', () => {
+test('spawnPlan and a file shell never ask for a tty', () => {
   const t = createDockerTransport({ cli: ['docker'] });
   const isTty = (a) => a === '-t' || a === '--tty' || /^-[a-z]*t[a-z]*$/.test(a);
   for (const over of [{}, { stdinMode: 'pipe' }, { shell: 'ls', argv: null }, { env: { A: 'b' } }]) {
     assert.equal(t.spawnPlan({ container: 'app', user: 'u' }, req(over)).args.some(isTty), false, JSON.stringify(over));
   }
-  assert.equal(t.channelPlan({ container: 'app' }, { remoteId: 'r1' }).args.some(isTty), false);
+  assert.equal(shellPlan().args.some(isTty), false);
 });
 
 // ── the resolved invocation ─────────────────────────────────────────
@@ -947,11 +913,11 @@ const SUDO_STUB = (via = 'sudo', over = {}) => {
 const DENIED_ERR = 'permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock\n';
 
 // Invariant: every plan builder reads the resolver's invocation PER CALL, so a
-// mode change reaches the next command (and moves the channel pool's argv key).
+// mode change reaches the next command.
 test('plans follow the resolver at every call, not at construction', () => {
   const resolver = SUDO_STUB('sudo');
   const tr = createDockerTransport({ resolver });
-  const plans = () => [tr.spawnPlan(CONFIG, req()), tr.channelPlan(CONFIG, {}), tr.ptyPlan(CONFIG, PTY_REQ)];
+  const plans = () => [tr.spawnPlan(CONFIG, req()), tr.fileShells(CONFIG, {}).plan('tok'), tr.ptyPlan(CONFIG, PTY_REQ)];
   for (const p of plans()) {
     assert.equal(p.file, 'sudo');
     assert.deepEqual(p.args.slice(0, 3), ['-n', 'docker', 'exec']);

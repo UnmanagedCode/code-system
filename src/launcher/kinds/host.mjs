@@ -142,6 +142,14 @@ export function createHostTransport({
       };
     },
 
+    fileShells(_config, { remoteId = null } = {}) {
+      return {
+        plan: (token) => ({
+          file: '/bin/sh', args: [], cwd: '/', env: { ...(execEnv(null, remoteId) ?? process.env), [TOKEN_VAR]: token },
+        }),
+      };
+    },
+
     // A TERMINAL, run here under the helper. `exec`, so the program's parent is
     // the helper itself, as on cc's reference provider. No resize relay: the
     // helper's own resize IS this terminal's.

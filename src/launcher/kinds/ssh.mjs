@@ -34,13 +34,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { asObject, cdOperand, execEnv, operand, operatorError } from './config.mjs';
-// Only `wireQuote` and `remoteCommand` may use this.
-import { shellQuote } from '../fileops.mjs';
+// `shellQuote` is for `wireQuote` and `remoteCommand` alone.
+import { makeNonce, shellQuote } from '../fileops.mjs';
 // The kill relay's far-side script is SHARED with `docker`: identical
 // mechanism, identical reason (a far-side child is not this process's OS
 // descendant).
 import { CMD_SHELL, NO_GIT_BASH, NO_GIT_BASH_TEXT, changedShellText, cmdShellText, isWindows } from '../hostos.mjs';
-import { PTY_INPUT_WINDOW_BYTES } from '../protocol.mjs';
+import { PTY_INPUT_WINDOW_BYTES, ProtocolError } from '../protocol.mjs';
+import { openFailure } from '../shell.mjs';
 import { REAP_TAG, TOKEN_VAR, reapScriptFor, reapedCount } from './reapscript.mjs';
 import { PTY_ENV_BIN } from './ptyscript.mjs';
 import { buildWindowsReapScript, readWindowsReap } from './winreap.mjs';
@@ -389,6 +390,9 @@ const CONNECT_TIMEOUT_S = 5;
 // itself. `yes` or `0` would persist for ever.
 const CONTROL_PERSIST = '600';
 
+// For the file shells' connection alone: nothing else notices that its remote is gone.
+const FILE_KEEPALIVE = ['-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3'];
+
 // Linux `sun_path` is 108 bytes including the NUL, so 107 are usable. We refuse
 // well inside it: a truncated socket path is a DIFFERENT socket for the
 // launcher than for the backend, which is the one thing the no-IPC design
@@ -533,7 +537,10 @@ function identityHash(config) {
  *   two different paths and break the no-IPC agreement invisibly.
  */
 export function controlPathFor(config) {
-  const p = path.join(controlDir(), identityHash(config));
+  return requireFits(path.join(controlDir(), identityHash(config)));
+}
+
+function requireFits(p) {
   if (Buffer.byteLength(p) > CONTROL_PATH_MAX) {
     throw new Error(
       `the ssh ControlPath '${p}' is ${Buffer.byteLength(p)} bytes, past this provider's`
@@ -544,8 +551,8 @@ export function controlPathFor(config) {
 }
 
 /**
- * Create the control directory, refusing one we cannot trust. Called ONLY from
- * `connect` — the one operation that binds a socket. Never from the factory and
+ * Create the control directory, refusing one we cannot trust. Called ONLY where a
+ * socket is bound: `connect` and the opening of a file shell. Never from the factory and
  * never from `spawnPlan`: the handshake must be a pure function of the launch
  * argv (.wiki/gotchas/active-registration.md) and `spawnPlan` must be pure
  * (kinds/index.mjs), and MEASUREMENT is what makes that affordable —
@@ -955,6 +962,188 @@ function authAdvice(config) {
   return `Fix it in the operator's own ~/.ssh/config or ssh agent (${SSH_ENV} sets the whole ssh invocation)`;
 }
 
+const authRefusedText = (config, line) => `ssh could not authenticate to '${destFor(config)}' — the host is reachable`
+  + ` but this provider was refused. ${authAdvice(config)}: ${line}`;
+
+// THE DEDICATED MASTER. `-N` (no remote command) + `-f` (background only
+// AFTER authentication succeeds), so success is bounded by ConnectTimeout
+// with no polling loop — and then it PROVES itself rather than trusting
+// exit 0.
+//
+// IT IS IDEMPOTENT, and that is not free: a `ControlMaster=yes` over a LIVE
+// ControlPath does NOT fail. ssh says `ControlSocket … already exists,
+// disabling multiplexing`, connects normally and EXITS 0 — so the far side
+// authenticates again and the backgrounded `ssh -N` owns no socket, while a
+// trailing `-O check` inspects the ORIGINAL master and reports success.
+// Hence the pre-check below: the only way not to spawn that is not to spawn
+// it. (.wiki/gotchas/ssh-controlmaster-transport.md)
+//
+// The caller has made sure of the control directory. A failure of ssh's own carries its
+// `stderr` and `exitCode`.
+async function openMaster(cli, config, controlPath, { env, extra = [], signal } = {}) {
+  const dest = destFor(config);
+  // BEFORE ANY ssh DIAL: a credential the client cannot use is refused in
+  // plain words rather than as ssh's own banner or silence.
+  if (config?.password) await requireAskpassCapableSsh(cli, env);
+  else if (config?.identityFile) await requireUsableKeyFile(config.identityFile);
+
+  // ── (a) IS ONE ALREADY LIVE? ────────────────────────────────────
+  const pre = await checkMaster(cli, controlPath, config, env, { abort: signal });
+  // A CHECK THAT DID NOT COMPLETE IS NOT A "NO". Any non-zero exit below is
+  // read as "no master" and licenses the unlink at (b) — so a check that
+  // could not run, or that was KILLED BEFORE IT ANSWERED, must never reach
+  // it: unlinking then would orphan a live master and re-authenticate,
+  // which is the very pair of legs this method exists to prevent.
+  //
+  // `signal` is the load-bearing half. `runSsh` collapses a signal death to
+  // `code: 1` for its other callers, and its own timeout kills the group —
+  // so a pre-check that merely TIMED OUT against a healthy master arrives
+  // here indistinguishable from a clean "no master" unless the signal is
+  // read. The ControlPath is left exactly as it was found.
+  if (pre.error || pre.code === null || pre.signal !== null) {
+    const why = pre.error?.message
+      ?? (pre.signal ? `it was killed by ${pre.signal} before answering`
+        + ` (the bound is ${CHECK_TIMEOUT_MS} ms)` : 'no exit status');
+    throw new Error(`could not ask '${cli.join(' ')}' whether a master to '${dest}' is`
+      + ` live: ${why} — refusing to touch the control socket '${controlPath}'`
+      + ` (override the ssh invocation with ${SSH_ENV})`);
+  }
+  if (pre.code === 0) {
+    // IDEMPOTENT. Nothing is spawned and nothing authenticates — the master
+    // that is already there IS the requested state, exactly as "already
+    // closed" is `disconnect`'s.
+    return { controlPath, detail: first(pre.stderr) };
+  }
+
+  // ── (b) NOT LIVE. CLEAR A DEAD SOCKET OUT OF THE WAY ────────────
+  // ssh unlinks its socket on `-O exit` but NOT when the master dies, so a
+  // SIGKILL or a reboot leaves the file behind. `connect` reclaims it: this
+  // is the only path out, because `disconnect` reads every cold shape as
+  // "already disconnected" and never clears stray files. The path is ours
+  // and nothing else's — inside the 0700 directory just ensured — and (a)
+  // has just proved nothing is listening on it. A directory here fails with
+  // EISDIR and is reported with its errno; there is no recursive delete.
+  //
+  // ON EVERY PATH THAT REACHES (c) THE CONTROLPATH IS NOW ABSENT — that is
+  // the precondition (d)'s proof rests on. The errno branch does not reach
+  // (c) at all; it throws, and leaves whatever it found in place.
+  //
+  // It also makes failure self-healing, in the shape that matters: a
+  // `connect` that died leaving a DEAD socket is reclaimed here by the next
+  // one. (A failure that left a LIVE master is healed at (a) instead — the
+  // next `connect` reuses it and returns.)
+  try { await fs.unlink(controlPath); }
+  catch (e) {
+    if (e?.code !== 'ENOENT') {
+      throw new Error(`no master answers at the ssh control socket '${controlPath}' for`
+        + ` '${dest}', and the stale file there could not be cleared:`
+        + ` ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  // ── (c) OPEN IT ─────────────────────────────────────────────────
+  const auth = sshAuth(config, env);
+  const res = await runSsh(
+    cli, [...sshBaseArgs(controlPath, { master: 'yes', config }), ...extra, ...auth.args, '-N', '-f', '--', dest],
+    { timeoutMs: CONNECT_TIMEOUT_MS, env: auth.env, abort: signal });
+  if (res.code !== 0) {
+    const why = hostKeyChanged(res.stderr) ? changedKeyMessage(config)
+      : failureLine(res.stderr) || res.error?.message
+        || (res.signal ? `it was killed by ${res.signal} before answering`
+          + ` (the bound is ${CONNECT_TIMEOUT_MS} ms)` : `exit ${res.code}`);
+    throw Object.assign(new Error(`ssh could not open a master connection to '${dest}': ${why}`),
+      { stderr: res.stderr, exitCode: res.signal ? null : res.code });
+  }
+
+  // ── (d) PROVE THE MASTER **THIS CALL** IS RESPONSIBLE FOR ───────
+  // The criterion is not "does A master answer at this path" — that is what
+  // let a degraded call report the original master's health as its own. It
+  // is "did THIS call put one there", as two facts: ssh did not announce the
+  // degrade, and a socket exists now that did not exist a moment ago —
+  // guaranteed by (b), which leaves the path absent either way.
+  //
+  // WHAT IT GUARANTEES: a redundant or degraded master cannot report
+  // success, and neither can an exit 0 that created nothing.
+  //
+  // WHAT IT DOES NOT GUARANTEE: a concurrent `connect()` FROM ANOTHER
+  // PROCESS can bind at any point from (b) until (d)'s `lstat` — not merely
+  // until (c) — and a socket that appears in that whole window passes the
+  // `lstat` and the check identically. Nothing in `-O check`'s output
+  // identifies the owner: `Master running (pid=…)` is the MASTER's pid,
+  // which we never learn because `-f` daemonises it. So the loser of that
+  // race is caught only by the WORDING below — which holds for stock ssh
+  // and is what the fixture measures, but is not a proof: an operator
+  // wrapper that rewrites stderr, or a future OpenSSH rewording, and the
+  // loser reports a success it did not earn. Closing this properly needs a
+  // mechanism this module does not have.
+  //
+  // No in-process lock is taken: connect state lives in the socket, not in
+  // memory (see this file's header), and a lock would not cover two
+  // processes anyway.
+  if (SOCKET_TAKEN.test(allOf(res.stderr))) {
+    throw new Error(`ssh did not open the master to '${dest}': something else took the control`
+      + ` socket '${controlPath}' first, so this connection degraded to no multiplexing`
+      + ` — ${first(res.stderr)}`);
+  }
+  try { await fs.lstat(controlPath); }
+  catch {
+    throw new Error(`ssh reported success opening a master to '${dest}' but created no control`
+      + ` socket at '${controlPath}'`);
+  }
+  const check = await checkMaster(cli, controlPath, config, env, { abort: signal });
+  if (check.code !== 0 || check.signal !== null) {
+    // `exit ${code}` is the LAST resort, and it must not render `exit null`:
+    // a check that could not run has no exit status to report, so say what
+    // actually happened to it.
+    const why = first(check.stderr) || check.error?.message
+      || (check.signal ? `it was killed by ${check.signal} before answering`
+        : `exit ${check.code}`);
+    throw new Error(`ssh reported success opening a master to '${dest}' but the control socket`
+      + ` '${controlPath}' does not answer: ${why}`);
+  }
+  return { controlPath, detail: first(check.stderr) };
+}
+
+// IDEMPOTENT: "already closed" IS the requested state, and the measured wording for it
+// is exit 255 with `Control socket connect(…): No such file or directory`. The
+// fixture's own teardown depends on that.
+async function closeMaster(cli, config, controlPath, env) {
+  const dest = destFor(config);
+  const auth = sshAuth(config, env);
+  const res = await runSsh(
+    cli, [...sshBaseArgs(controlPath, { master: 'no', config }), ...auth.args, '-O', 'exit', '--', dest],
+    { timeoutMs: CHECK_TIMEOUT_MS, env: auth.env });
+  if (res.code === 0) return;
+  if (res.stderr.startsWith(NO_CONTROL_SOCKET)) return;
+  throw new Error(`ssh could not disconnect the master for '${dest}' (control socket`
+    + ` '${controlPath}'): ${first(res.stderr) || res.error?.message || `exit ${res.code}`}`);
+}
+
+// A REFUSED LOGIN OF THE FILE SHELLS IS KEPT UNTIL CONNECT, and answers every file
+// operation without another login: a server counts them, and may lock the account. In a
+// file, because Connect runs in the backend and the file shells in a launcher; every
+// launcher heeds it. It holds the answer, never the credential.
+const refusedPath = (config) => path.join(controlDir(), `${identityHash(config)}.refused`);
+
+async function readRefused(config) {
+  let text;
+  try { text = await fs.readFile(refusedPath(config), 'utf8'); }
+  catch (e) {
+    if (e.code === 'ENOENT') return null;
+    throw e;
+  }
+  const { code, message } = JSON.parse(text);
+  return new ProtocolError(code, message);
+}
+
+// Renamed into place: another launcher may be reading it.
+async function writeRefused(config, { code, message }) {
+  const file = refusedPath(config);
+  const partial = `${file}.${makeNonce()}`;
+  await fs.writeFile(partial, JSON.stringify({ code, message }), { mode: 0o600 });
+  await fs.rename(partial, file);
+}
+
 export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = {}) {
   // No I/O here, deliberately: the factory runs on the handshake path and, in
   // the backend, once per remote per card render (src/api.mjs).
@@ -1189,6 +1378,64 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
       };
     },
 
+    // ONE CONNECTION FOR ALL FILE SHELLS OF A POOL, never the one commands and
+    // terminals share: `MaxSessions` counts sessions per connection, so neither takes
+    // room from the other.
+    // - `FILE_KEEPALIVE`: a remote that went silent loses the connection, so a later
+    //   operation opens another.
+    // - `ProxyCommand=false`: a session the server refuses would otherwise have ssh log
+    //   in by itself. With it that client fails at once.
+    fileShells(config, { remoteId = null, loginShell } = {}) {
+      const auth = sshAuth(config, env);
+      const controlPath = path.join(controlDir(), `f${makeNonce()}`);
+      let opening = null;
+      const open = async (signal) => {
+        requireFits(controlPath);
+        await ensureControlDir();
+        const refused = await readRefused(config);
+        if (refused) throw refused;
+        await openMaster(argv0, config, controlPath, { env, signal, extra: FILE_KEEPALIVE });
+      };
+      const failure = async (e) => {
+        if (e instanceof ProtocolError) return e;
+        const line = LOGIN_REFUSED.map((p) => p.exec(allOf(e.stderr))?.[0]).find(Boolean);
+        if (!line) return openFailure((res) => this.classifyFailure(config, res), e);
+        const refusal = new ProtocolError('EUNKNOWN', `${authRefusedText(config, line)}`
+          + ' — correct the credential, then Disconnect and Connect on the card', { stderr: allOf(e.stderr) });
+        await writeRefused(config, refusal);
+        return refusal;
+      };
+      return {
+        open: (signal) => {
+          opening = open(signal).catch(async (e) => { throw await failure(e); });
+          return opening;
+        },
+        close: async () => {
+          if (!opening) return;
+          // What it left is closed too, also when it was cut short.
+          await opening.catch(() => {});
+          await closeMaster(argv0, config, controlPath, env);
+        },
+        plan: (token) => {
+          const { command, stdinHead } = commandDelivery(remoteCommand([
+            CHDIR_SHELL, '-c', CHDIR_SCRIPT, 'sh', '/', '--',
+            ...(remoteId !== null ? [`CC_REMOTE=${remoteId}`] : []),
+            `${TOKEN_VAR}=${token}`,
+            CHANNEL_SHELL,
+          ]), { loginShell, token });
+          return {
+            file: argv0[0],
+            args: [
+              ...argv0.slice(1), ...sshBaseArgs(controlPath, { master: 'no', config }), '-o', 'ProxyCommand=false',
+              ...auth.args, '--', destFor(config), command,
+            ],
+            env: auth.env,
+            ...(stdinHead ? { stdinHead } : {}),
+          };
+        },
+      };
+    },
+
     // A TERMINAL (systems-protocol.md §5, "pty exec"). `child`, because a far
     // program that dies by a signal reads as exit 255 through ssh — the same
     // code as a transport failure — while a trampoline that stays its parent
@@ -1293,172 +1540,19 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
       };
     },
 
-    // THE DEDICATED MASTER. `-N` (no remote command) + `-f` (background only
-    // AFTER authentication succeeds), so success is bounded by ConnectTimeout
-    // with no polling loop — and then it PROVES itself rather than trusting
-    // exit 0.
-    //
-    // IT IS IDEMPOTENT, and that is not free: a `ControlMaster=yes` over a LIVE
-    // ControlPath does NOT fail. ssh says `ControlSocket … already exists,
-    // disabling multiplexing`, connects normally and EXITS 0 — so the far side
-    // authenticates again and the backgrounded `ssh -N` owns no socket, while a
-    // trailing `-O check` inspects the ORIGINAL master and reports success.
-    // Hence the pre-check below: the only way not to spawn that is not to spawn
-    // it. (.wiki/gotchas/ssh-controlmaster-transport.md)
-    //
-    // This is the one operation that binds a socket, so it is the one that
-    // needs the control directory — and being async, it is allowed the I/O that
-    // `spawnPlan` and the factory are not.
+    // The master commands, terminals and reaps share.
     async connect(config) {
-      const dest = destFor(config);
       const controlPath = controlPathFor(config);
-      // FIRST, BEFORE ANY ssh RUNS. Not only about the socket we may be about
-      // to bind: on the already-connected path below we hand back a socket that
-      // lives in this directory, and a group- or world-accessible one is
-      // exactly where another local user can pre-create a socket at our
+      // BEFORE ANY ssh RUNS, also for a master that is up already: in a group- or
+      // world-accessible directory another local user can pre-create a socket at our
       // derivable path.
       await ensureControlDir();
-      // BEFORE ANY ssh DIAL: a credential the client cannot use is refused in
-      // plain words rather than as ssh's own banner or silence.
-      if (config?.password) await requireAskpassCapableSsh(argv0, env);
-      else if (config?.identityFile) await requireUsableKeyFile(config.identityFile);
-
-      // ── (a) IS ONE ALREADY LIVE? ────────────────────────────────────
-      const pre = await checkMaster(argv0, controlPath, config, env);
-      // A CHECK THAT DID NOT COMPLETE IS NOT A "NO". Any non-zero exit below is
-      // read as "no master" and licenses the unlink at (b) — so a check that
-      // could not run, or that was KILLED BEFORE IT ANSWERED, must never reach
-      // it: unlinking then would orphan a live master and re-authenticate,
-      // which is the very pair of legs this method exists to prevent.
-      //
-      // `signal` is the load-bearing half. `runSsh` collapses a signal death to
-      // `code: 1` for its other callers, and its own timeout kills the group —
-      // so a pre-check that merely TIMED OUT against a healthy master arrives
-      // here indistinguishable from a clean "no master" unless the signal is
-      // read. The ControlPath is left exactly as it was found.
-      if (pre.error || pre.code === null || pre.signal !== null) {
-        const why = pre.error?.message
-          ?? (pre.signal ? `it was killed by ${pre.signal} before answering`
-            + ` (the bound is ${CHECK_TIMEOUT_MS} ms)` : 'no exit status');
-        throw new Error(`could not ask '${argv0.join(' ')}' whether a master to '${dest}' is`
-          + ` live: ${why} — refusing to touch the control socket '${controlPath}'`
-          + ` (override the ssh invocation with ${SSH_ENV})`);
-      }
-      if (pre.code === 0) {
-        // IDEMPOTENT. Nothing is spawned and nothing authenticates — the master
-        // that is already there IS the requested state, exactly as "already
-        // closed" is `disconnect`'s.
-        return { controlPath, detail: first(pre.stderr) };
-      }
-
-      // ── (b) NOT LIVE. CLEAR A DEAD SOCKET OUT OF THE WAY ────────────
-      // ssh unlinks its socket on `-O exit` but NOT when the master dies, so a
-      // SIGKILL or a reboot leaves the file behind. `connect` reclaims it: this
-      // is the only path out, because `disconnect` reads every cold shape as
-      // "already disconnected" and never clears stray files. The path is ours
-      // and nothing else's — inside the 0700 directory just ensured — and (a)
-      // has just proved nothing is listening on it. A directory here fails with
-      // EISDIR and is reported with its errno; there is no recursive delete.
-      //
-      // ON EVERY PATH THAT REACHES (c) THE CONTROLPATH IS NOW ABSENT — that is
-      // the precondition (d)'s proof rests on. The errno branch does not reach
-      // (c) at all; it throws, and leaves whatever it found in place.
-      //
-      // It also makes failure self-healing, in the shape that matters: a
-      // `connect` that died leaving a DEAD socket is reclaimed here by the next
-      // one. (A failure that left a LIVE master is healed at (a) instead — the
-      // next `connect` reuses it and returns.)
-      try { await fs.unlink(controlPath); }
-      catch (e) {
-        if (e?.code !== 'ENOENT') {
-          throw new Error(`no master answers at the ssh control socket '${controlPath}' for`
-            + ` '${dest}', and the stale file there could not be cleared:`
-            + ` ${e instanceof Error ? e.message : String(e)}`);
-        }
-      }
-
-      // ── (c) OPEN IT ─────────────────────────────────────────────────
-      const auth = sshAuth(config, env);
-      const res = await runSsh(
-        argv0, [...sshBaseArgs(controlPath, { master: 'yes', config }), ...auth.args, '-N', '-f', '--', dest],
-        { timeoutMs: CONNECT_TIMEOUT_MS, env: auth.env });
-      if (res.code !== 0) {
-        if (hostKeyChanged(res.stderr)) {
-          throw new Error(`ssh could not open a master connection to '${dest}': ${changedKeyMessage(config)}`);
-        }
-        throw new Error(`ssh could not open a master connection to '${dest}': `
-          + `${failureLine(res.stderr) || res.error?.message
-            || (res.signal ? `it was killed by ${res.signal} before answering`
-              + ` (the bound is ${CONNECT_TIMEOUT_MS} ms)` : `exit ${res.code}`)}`);
-      }
-
-      // ── (d) PROVE THE MASTER **THIS CALL** IS RESPONSIBLE FOR ───────
-      // The criterion is not "does A master answer at this path" — that is what
-      // let a degraded call report the original master's health as its own. It
-      // is "did THIS call put one there", as two facts: ssh did not announce the
-      // degrade, and a socket exists now that did not exist a moment ago —
-      // guaranteed by (b), which leaves the path absent either way.
-      //
-      // WHAT IT GUARANTEES: a redundant or degraded master cannot report
-      // success, and neither can an exit 0 that created nothing.
-      //
-      // WHAT IT DOES NOT GUARANTEE: a concurrent `connect()` FROM ANOTHER
-      // PROCESS can bind at any point from (b) until (d)'s `lstat` — not merely
-      // until (c) — and a socket that appears in that whole window passes the
-      // `lstat` and the check identically. Nothing in `-O check`'s output
-      // identifies the owner: `Master running (pid=…)` is the MASTER's pid,
-      // which we never learn because `-f` daemonises it. So the loser of that
-      // race is caught only by the WORDING below — which holds for stock ssh
-      // and is what the fixture measures, but is not a proof: an operator
-      // wrapper that rewrites stderr, or a future OpenSSH rewording, and the
-      // loser reports a success it did not earn. Closing this properly needs a
-      // mechanism this module does not have.
-      //
-      // No in-process lock is taken: connect state lives in the socket, not in
-      // memory (see this file's header), and a lock would not cover two
-      // processes anyway.
-      if (SOCKET_TAKEN.test(allOf(res.stderr))) {
-        throw new Error(`ssh did not open the master to '${dest}': something else took the control`
-          + ` socket '${controlPath}' first, so this connection degraded to no multiplexing`
-          + ` — ${first(res.stderr)}`);
-      }
-      try { await fs.lstat(controlPath); }
-      catch {
-        throw new Error(`ssh reported success opening a master to '${dest}' but created no control`
-          + ` socket at '${controlPath}'`);
-      }
-      const check = await checkMaster(argv0, controlPath, config, env);
-      if (check.code !== 0 || check.signal !== null) {
-        // `exit ${code}` is the LAST resort, and it must not render `exit null`:
-        // a check that could not run has no exit status to report, so say what
-        // actually happened to it.
-        const why = first(check.stderr) || check.error?.message
-          || (check.signal ? `it was killed by ${check.signal} before answering`
-            : `exit ${check.code}`);
-        throw new Error(`ssh reported success opening a master to '${dest}' but the control socket`
-          + ` '${controlPath}' does not answer: ${why}`);
-      }
-      return { controlPath, detail: first(check.stderr) };
+      const opened = await openMaster(argv0, config, controlPath, { env });
+      await fs.rm(refusedPath(config), { force: true });
+      return opened;
     },
 
-    // IDEMPOTENT: "already closed" IS the requested state, and the measured
-    // wording for it is exit 255 with `Control socket connect(…): No such file
-    // or directory`. The fixture's own teardown depends on that.
-    //
-    // No `ensureControlDir` here: closing a socket needs no directory created,
-    // and creating one in order to tear something down would be absurd.
-    async disconnect(config) {
-      const dest = destFor(config);
-      const controlPath = controlPathFor(config);
-      const auth = sshAuth(config, env);
-      const res = await runSsh(
-        argv0, [...sshBaseArgs(controlPath, { master: 'no', config }), ...auth.args, '-O', 'exit', '--', dest],
-        { timeoutMs: CHECK_TIMEOUT_MS, env: auth.env });
-      if (res.code === 0) return;
-      if (res.stderr.startsWith(NO_CONTROL_SOCKET)) return;
-      throw new Error(`ssh could not disconnect the master for '${dest}' (control socket`
-        + ` '${controlPath}'): ${first(res.stderr) || res.error?.message || `exit ${res.code}`}`);
-    },
+    async disconnect(config) { await closeMaster(argv0, config, controlPathFor(config), env); },
 
     // PROTOCOL MUST 3. A remote command is not the ssh client's OS descendant:
     // killing the local slave leaves the remote process running, so the kill
@@ -1577,8 +1671,7 @@ export function createSshTransport({ cli, env = process.env, checkTimeoutMs } = 
         if (authLine) {
           return {
             code: 'EUNKNOWN',
-            message: `ssh could not authenticate to '${dest}' — the host is reachable but this`
-              + ` provider was refused. ${authAdvice(config)}: ${authLine}`,
+            message: authRefusedText(config, authLine),
             stderr: allOf(stderr),
           };
         }

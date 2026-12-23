@@ -10,7 +10,7 @@
 // stands in front of both under a terminal, was measured the same way.
 
 import { spawn } from 'node:child_process';
-import { appendFileSync, promises as fs, readFileSync, readdirSync } from 'node:fs';
+import { appendFileSync, existsSync, promises as fs, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -169,12 +169,15 @@ export async function stubWindowsSsh(t, { windows = true, cmd = false, gitBash =
       return text.split('\n').filter(Boolean).map(line => JSON.parse(line));
     },
     /** The remote command strings ssh was given, in order. */
-    async commands() { return (await this.argvs()).map(argv => argv.at(-1)); },
+    async commands() {
+      return (await this.argvs()).filter(argv => !argv.includes('-N') && !argv.includes('-O')).map(argv => argv.at(-1));
+    },
   };
 }
 
 export function sshMain(argv, { log, ranLog, windows, cmd, gitBash, ownConnections, sessions, shell, home, farBin, relays }) {
   appendFileSync(log, `${JSON.stringify(argv)}\n`);
+  if (argv.includes('-N') || argv.includes('-O')) { masterMain(argv); return; }
   if (!relays && !argv.includes('-tt')) return;
   if (!ownConnections && argv.includes('ControlPath=none')) { process.exitCode = 1; return; }
   if (windows && argv.includes('-tt')) { consoleMain(argv.at(-1), { ranLog, cmd, gitBash, sessions, home, farBin }); return; }
@@ -186,6 +189,16 @@ export function sshMain(argv, { log, ranLog, windows, cmd, gitBash, ownConnectio
     return;
   }
   follow(spawn(shell, ['-c', command], { stdio: 'inherit' }), windows ? 0 : 255);
+}
+
+// A master is the file at its ControlPath.
+function masterMain(argv) {
+  const file = argv.find(a => a.startsWith('ControlPath=')).slice('ControlPath='.length);
+  if (argv.includes('-N')) { writeFileSync(file, ''); return; }
+  if (!existsSync(file)) {
+    process.stderr.write(`Control socket connect(${file}): No such file or directory\r\n`);
+    process.exitCode = 255;
+  } else if (argv.includes('exit')) rmSync(file);
 }
 
 function consoleMain(command, { ranLog, cmd, gitBash, sessions, home, farBin }) {
