@@ -13,7 +13,7 @@ import { KIND_META as DOCKER_META, createDockerTransport } from './docker.mjs';
 import { createHostTransport } from './host.mjs';
 import { KIND_META as SSH_META, createSshTransport } from './ssh.mjs';
 import { asObject } from './config.mjs';
-import { CHANNEL_CAP } from '../channel.mjs';
+import { CHANNEL_CAP } from '../pool.mjs';
 
 /**
  * @typedef {object} Transport
@@ -28,36 +28,15 @@ import { CHANNEL_CAP } from '../channel.mjs';
  *                                   from store contents — see the note below.
  * @property {boolean} [mayBeWindows] Whether a target of this kind may run Windows.
  *                                   Then the baseline probe records `loginShell`,
- *                                   and unless that is `posix` cc's listing of `/`
- *                                   is completed (rootlisting.mjs). Absent means no.
+ *                                   and unless that is `posix` a listing of `/`
+ *                                   gets the drives (list.mjs). Absent means no.
  * @property {(raw:unknown) => {ok:true,config:object}|{ok:false,error:string}} validateConfig
  * @property {(config:object, req:ExecRequest) => SpawnPlan} spawnPlan  PURE. No I/O,
  *                                   no spawning — the core spawns it, which is what
  *                                   makes every kind's argv assertable with no
  *                                   docker and no ssh.
- * @property {(config:object, ctx:{remoteId:string|null, loginShell?:LoginShell})
- *            => (SpawnPlan & {maxPayloadBytes?:number, probeIdle?:boolean, serialOpen?:boolean,
- *                  login?:string, openFailed?:(end:{code:number, stderr:string, signal:AbortSignal})
- *                    => Promise<{hold:boolean, final:boolean}|null>})|null} [channelPlan]
- *   OPTIONAL, and PURE like `spawnPlan`. The argv of ONE long-lived shell on the
- *   target, which src/launcher/channel.mjs holds open and writes framed commands
- *   into instead of paying a process + daemon + container-exec setup per frame
- *   (measured: 84–94 ms → 3.5–4.4 ms per op). It must be INVARIANT across every
- *   op that may ride it — no cwd, no per-op env, no per-exec token — because the
- *   pool keys its channels on this argv, `env` and `stdinHead`, and a running shell
- *   has no per-op command line to put anything on. A `stdinHead` is written once,
- *   as the channel opens. `maxPayloadBytes` keeps a larger stdin payload off
- *   the channel; `probeIdle` has a channel that sat idle prove itself before it
- *   is handed an op; `serialOpen` opens one channel of a `login` at a time.
- *   `openFailed` reads the client of an open that exited by itself: `hold` opens
- *   no other channel of this `login` (default: argv and env) for
- *   CHANNEL_AUTH_HOLD_MS, `final` answers the waiting ops with that exit and
- *   stderr instead of releasing them to their own exec, and null is an ordinary
- *   failed open. `signal` aborts when the pool closes.
- *
- *   A KIND WITHOUT IT IS UNTOUCHED. Every call site treats an absent member as
- *   "no channel offered" and takes the per-op spawn path, which is why `host`
- *   is unaffected although `makeRunner` is shared by every kind.
+ * @property {(config:object, ctx:{remoteId:string|null, loginShell?:LoginShell}) => FileShells} fileShells
+ *   PURE. How one pool (src/launcher/pool.mjs) gets its shells on the target.
  * @property {(config:object, req:{command:string[], token:string, remoteId:string|null, nonce:string, loginShell?:LoginShell})
  *            => {file:string, args:string[], env?:Record<string,string>, typed?:Buffer}} [ptyPlan]
  *   OPTIONAL, and PURE. A TERMINAL's client: wraps `command` — the far-side
@@ -166,7 +145,7 @@ import { CHANNEL_CAP } from '../channel.mjs';
  * `nonce` is a second one, for the marks of a `marked` plan. Never the token: the
  * command can read that in its environment.
  *
- * `loginShell` is the stored `baseline.loginShell`, here and on `channelPlan`,
+ * `loginShell` is the stored `baseline.loginShell`, here and on `fileShells`,
  * `ptyPlan` and the `ExecHandle`.
  */
 
@@ -190,12 +169,22 @@ import { CHANNEL_CAP } from '../channel.mjs';
  *
  * `stdinHead` is bytes the far side takes off stdin before the command starts.
  * The core sends them first, whatever the request's `stdinMode`; after them the
- * command's stdin is what `stdinMode` says (`feedStdin` in run.mjs).
+ * command's stdin is what `stdinMode` says (`feedHead` in run.mjs).
  *
  * `client`: the child is a transport's client and not the command, so one killed by a
  * signal we did not send is a lost connection. `marked`: the far side prints the marks
  * of completion.mjs with the request's `nonce`, because this client's exit status does
  * not prove how the command ended.
+ */
+
+/**
+ * @typedef {{plan:(token:string) => SpawnPlan, open?:(signal:AbortSignal) => Promise<unknown>,
+ *            close?:() => Promise<unknown>}} FileShells
+ *
+ * `plan` is a `/bin/sh` at `/` that reads its commands from stdin, with `token` as
+ * CC_EXEC_TOKEN and `remoteId` as CC_REMOTE in its own environment. `open` makes what the
+ * shells share, or finds it there, before each of them; it rejects with the
+ * `ProtocolError` the waiting operations get. `close` undoes it, once.
  */
 
 /** @typedef {{connected:boolean, detail:string, fingerprint:string|null}} Reachability */
@@ -353,7 +342,7 @@ export function mirrorsByDefault(kind) {
 }
 
 /**
- * Does this kind hold channels open (`Transport.channelPlan`), so that a
+ * Does this kind show the size of its pool of file shells on the card, so that a
  * record's `maxChannels` means something? Read off `KIND_META.channelPool`
  * rather than by building a transport: `kindDescriptors()` runs on every card
  * poll, and a transport factory may throw on a malformed host env.

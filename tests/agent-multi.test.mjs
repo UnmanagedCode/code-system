@@ -19,7 +19,7 @@ async function twoAgents(t) {
   const agents = {};
   for (const id of ['one', 'two']) agents[id] = startAgent(t, { address: broker.address, remoteId: id, secret: secrets[id] });
   for (const id of ['one', 'two']) await connected(broker.sock, id);
-  const l = new Launcher(['--kind', 'agent'], { ...agentEnv(store), CODE_SYSTEM_CHANNEL: '0' });
+  const l = new Launcher(['--kind', 'agent'], agentEnv(store));
   t.after(() => l.kill());
   await l.hello();
   return { store, secrets, broker, agents, l };

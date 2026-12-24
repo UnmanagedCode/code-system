@@ -18,7 +18,7 @@ Sent once, before any other frame, in answer to cc's `hello`.
 
 ```json
 {"type":"hello","protocol":1,"provider":"code-system-docker/0.1.0",
- "capabilities":{"processGroupSignal":false,"remotes":true,"remoteDescriptors":true,"remoteListing":true,"pty":true}}
+ "capabilities":{"processGroupSignal":false,"remotes":true,"remoteDescriptors":true,"remoteListing":true,"pty":true,"listEntries":true}}
 ```
 
 | Capability | `docker` | `ssh` | `agent` | `host` |
@@ -28,6 +28,7 @@ Sent once, before any other frame, in answer to cc's `hello`.
 | `remoteDescriptors` | `true` always | `true` always | `true` always | at least one `--mirror`/`--exclude` |
 | `remoteListing` | `true` always | `true` always | `true` always | at least one `--remote` — derived from `remotes` in `src/launcher/main.mjs` |
 | `pty` | the probe, unless `--no-pty` | the probe, unless `--no-pty` | the probe, unless `--no-pty` | the probe, unless `--no-pty` |
+| `listEntries` | `true` always | `true` always | `true` always | `true` always |
 
 **`pty` is a fact about cc's host, not the target**: `true` iff python3 runs the
 vendored pty helper there, probed once per launcher (`probePtyHelper`,
@@ -168,8 +169,8 @@ request naming it passes configuration.
 
 ## `remoteId` routing
 
-Carried by the four **request** frames only — `exec`, `readFile`, `writeFile`,
-`describeRemote` — and by nothing else. `listRemotes` is a request frame that
+Carried by the **request** frames only — `exec`, `readFile`, `writeFile`,
+`listEntries`, `describeRemote` — and by nothing else. `listRemotes` is a request frame that
 carries **none** and is not routed (above). An id is bound to one remote for its
 whole lifetime; `signal`, `close`, `detach`, `data` and `end` are addressed by
 `id` alone and we never look for a `remoteId` on them
@@ -202,11 +203,11 @@ a torn write" for `atomic: true`.
 | record whose `baseline.state` is `unknown` | **served** — absence of evidence is not evidence |
 | `docker` record whose container is **stopped** | `ENOREMOTE`, id-addressed, naming the container and that this provider is attach-only |
 | `docker` record whose container **does not exist** | `ENOREMOTE`, id-addressed, naming the **configured** container |
-| path or non-placeholder `cwd` outside a fenced remote's root | `EACCES`, id-addressed |
+| path (any one of a `listEntries`) or non-placeholder `cwd` outside a fenced remote's root | `EACCES`, id-addressed |
 | `describeRemote` without `remoteDescriptors` | `EUNSUPPORTED`, id-addressed |
 | `listRemotes` | **not routed** — never `ENOREMOTE`; see "Remote enumeration" above |
 | `detach` for a live **`exec`** id | the operation ENDS: deadline cancelled, **no further frames** for it (`exit` included), the command and anything it backgrounded **left running**, and **nothing reaped** — here or at shutdown |
-| `detach` for a `readFile`/`writeFile` id, or an unknown one | **dropped** — `exec` ids only |
+| `detach` for a `readFile`/`writeFile`/`listEntries` id, or an unknown one | **dropped** — `exec` ids only |
 | a frame for an unknown or already-settled id | **dropped**, not an error |
 | an unknown frame **type** | **ignored** — the contract's extension point |
 | a malformed line, or one past `MAX_LINE_BYTES` | `EPROTO`, **id-less**, then exit non-zero |
@@ -378,7 +379,7 @@ launcher ─ python3 ptyHelper.py (host pty) ─ client ─▶ far side:
 - **The client ends after `STARTED` with no `EXIT`**: `error` `ETRANSPORT`, never an
   `exit`; the far side is reaped. An `exec` terminal (`host`, `agent`) takes its client's
   exit status and signal.
-- **No other operation asks for a tty.** `spawnPlan`, `channelPlan`, `reap`,
+- **No other operation asks for a tty.** `spawnPlan`, `fileShells`, `reap`,
   `connect`, `disconnect` and the checks keep docker's no-`-t` and ssh's `-T`.
 
 ### The trampoline's marker
@@ -470,7 +471,7 @@ and ssh's exit status is 0 for any command that ran; a login that fails still gi
 
 `resize` resizes the host pty (the client relays it as SIGWINCH). With
 `ptyResizeRelay` the core also runs `stty -F <tty> cols C rows R` on the target
-through the kind's own exec path (`makeRunner`, the channel when one is idle),
+in one of the remote's file shells,
 coalesced to the latest size and bounded at 5 s; input is held until it lands.
 A failed relay warns once on stderr and releases the input. `close` and
 shutdown abort a relay still in flight, so its detached client cannot outlive
@@ -534,217 +535,101 @@ argv token (measured).
 `CC_EXEC_TOKEN` is the per-exec nonce `reap` finds this exec's container-side
 processes by (`docs/architecture.md` → Shutdown and reaping).
 
-### The held-open channel
+### The file shells
 
-Instead of one `docker exec` or ssh session per frame, the provider holds **one
-shell per (target, identity, remote)** open and writes framed commands into it.
-The timings, the pool's rules (the wait queue, demand growth, idle probe, idle
-close, open backoff) and the idle watchdog are in `docs/architecture.md` → "The
-held-open channel". `docker`, `ssh` and `agent` do this; `host` does not. `CODE_SYSTEM_CHANNEL=0` removes it entirely.
-How many shells one remote's pool may hold is the record's `maxChannels`, else
-`CHANNEL_CAP.default` (`src/launcher/channel.mjs`), read per request frame — see
-the architecture doc for raising, lowering and an out-of-range value. `ssh`'s
-argv is under "`ssh` — what goes on the wire", `agent`'s under its own section;
-`docker`'s is:
+cc's short file operations run in shells held open on the target instead of a process
+each. How many, and what becomes of a lost one: `docs/architecture.md` → "The file
+shells". Each kind's argv is one `/bin/sh` with `CC_REMOTE` and a `CC_EXEC_TOKEN` of its
+own in its environment. `docker`'s is
 
 ```
-<docker-cli> exec -i -w / [-u <user>] [-e CC_REMOTE=<id>] -- <container> /bin/sh
+<docker-cli> exec -i -w / [-u <user>] [-e CC_REMOTE=<id>] -e CC_EXEC_TOKEN=<tok> -- <container> /bin/sh
 ```
 
-| Element | Rule |
-|---|---|
-| `-i` | **always** — the channel's stdin *is* the command stream |
-| `-w /` | cc's placeholder cwd, the only one an admitted frame may carry |
-| `-u <user>` | the remote's `config.user`, exactly as `spawnPlan` emits it; absent entirely when unset |
-| `-e CC_REMOTE` | on the **channel**, not per op: ops inherit it from the shell. Absent entirely when the channel is unrouted |
-| `CC_EXEC_TOKEN` | **never here.** It rides as each op's own command prefix (below): a channel-wide token would let a late reap kill the op now running on the channel |
+`ssh`'s is under "`ssh` — what goes on the wire", `agent`'s in its own section.
 
-The argv is **invariant across every op that may ride it**, which is what makes a
-channel possible: a running shell has no per-op command line. That is also the
-pool's key.
-
-**One op at a time per channel**, written as a single compound command — the
-shell cannot execute any of it before it has parsed all of it, which is what
-makes the ready marker's guarantee independent of the shell's input-buffer size:
+**One operation at a time**, written as one compound command, so the shell has read all
+of it before any of it runs (`commandFor`, `src/launcher/shell.mjs`):
 
 ```sh
-{ printf '\nCCRDY-<nonce>\n'; { head -c <n> 2>&3 3>&- | CC_EXEC_TOKEN=<tok> /bin/sh -c '<script>' 2>&3 3>&-; rc=$?; } 3>&2 2>/dev/null; printf '\nCCEND-<nonce> %s\n' "$rc"; printf '\nCCEND-<nonce>\n' >&2; }
+{ { { <script>
+} < /dev/null 2>&3 3>&-; rc=$?; } 3>&2 2>/dev/null; printf '\nCCEND-<nonce> %s\n' "$rc"; printf '\nCCEND-<nonce>\n' >&2; }
 ```
 
-The idle probe (`ssh`) is the same framing with `:` as the whole op: no token, no
-script, no payload.
-
-With no stdin payload there is no `CCRDY` clause, and the inner group is
-`{ CC_EXEC_TOKEN=<tok> /bin/sh -c '<script>' < /dev/null 2>&3 3>&-; rc=$?; }` —
-matching the spawn path's `stdin: 'ignore'`, and keeping the channel's own
-command stream out of reach of the op.
-
-**An admitted `exec` frame is sent without that `sh`, and without cc's `env`**: behind
-`env LC_ALL=C` its argv is the program itself, so the shell starts it with both
-variables as its prefix, `CC_EXEC_TOKEN=<tok> LC_ALL=C '<word>' … < /dev/null 2>&3 3>&-`.
-The scripts of `readFile` and `writeFile`, and the liveness probe `true`, which is a
-builtin, keep the `/bin/sh -c` form. cc can tell the difference in two cases:
-
-| Case | On a channel | On its own exec |
-|---|---|---|
-| the target lacks the program | exit 127 with the shell's `<program>: not found` (or `command not found`), which cc reads as `EUNKNOWN` | exit 127, `env: … No such file or directory`: `ENOENT` |
-| one word is longer than the target's limit for an argument, or for a path | the tool's own `File name too long` as long as the word fits an argument | the same words, or exit 126 with `Argument list too long`, because quoting makes the script one longer argument |
+With a payload it starts with `printf '\nCCRDY-<nonce>\n';`, has no `< /dev/null`, and ends
+with `[ "$rc" = 0 ] || exit;`.
 
 | Element | Rule |
 |---|---|
-| `<nonce>` | **per call**, from `fileops.mjs`'s `makeNonce`. Never a fixed string: a command that echoed one could otherwise settle its own call early |
-| leading `\n` on every marker | puts the marker at the start of a line. The scanner matches the marker **without** it and drops at most one newline directly in front: bash writes that newline on its own, so a leftover writer can land between the two. Bytes that land there stay part of the op's output |
-| `CCRDY` | emitted **only** when a payload follows. The payload is released when it comes back, and not before — see below |
-| `head -c <n>` | the payload is framed by **exact byte count**, known host-side, unspoofable by content. No delimiter anywhere |
-| `3>&2 2>/dev/null` with `2>&3 3>&-` | the held shell's own stderr is discarded while the op runs; the op (and `head`) write to the real one, and never see fd 3. A message that a command cannot start still reaches the op's stderr. When an op is killed, bash would otherwise write the whole command there, token and script included, and its "No such file or directory" text would classify the op as `ENOENT`. `dash` writes only `Killed` |
-| `CC_EXEC_TOKEN=<tok>` | a **command prefix**, so it reaches that op's whole process tree and nothing else. `reap` and `reapscript.mjs` are unmodified |
-| stdout sentinel | carries the exit code; the call settles on the **AND** of both streams' sentinels |
-| stderr sentinel | bare |
+| `<nonce>` | fresh per operation, so nothing an operation prints can end it early |
+| `CCRDY` | only with a payload, which is sent when this comes back: dash reads ahead in its input and would take a payload sent with the command for script text |
+| payload | the script reads exactly its bytes, with `head -c` |
+| `CCEND` on stdout | carries the status. The operation is over when **both** streams have their mark |
+| newline in front of a mark | puts it at the start of a line; one newline directly before a mark is dropped from the output |
+| `3>&2 2>/dev/null`, `2>&3 3>&-` | the script writes to the real stderr, the shell's own is discarded: bash prints the whole command there when something is killed |
+| `exit` after a failed payload | what the script left unread is never taken for a command |
 
-**The ready marker is load-bearing, not belt-and-braces.** Measured: dash
-over-reads its command stream, so writing the command and the payload
-back-to-back lets the shell swallow the payload into its own buffer, where it is
-parsed as script text while `head` gets nothing
-(`.wiki/gotchas/docker-channel.md`).
+Opening a shell runs `:` in it; what its client says when that fails goes through
+`classifyFailure`, so a stopped container is `ENOREMOTE` here too.
 
-**What the marker does NOT guarantee is that the op CONSUMES the payload**, and
-`head -c <n>` limits how much is read without failing on less. A
-`buildWriteScript` refusal that happens before or inside `base64 -d` leaves
-`head` to die of EPIPE with the remainder still unread — in the *channel's*
-stdin, where the shell reads it as script text. So **a channel whose payload op
-exits non-zero is retired** rather than returned to the pool. A successful
-payload op provably drained, so exit 0 is the whole condition; no byte threshold
-is involved. (A short write has no payload: the line it reads is always read.) A payload that arrives short is caught by the write script's own
-size check ("`readFile` / `writeFile`" below).
+#### Which frames ride them
 
-**A channel whose op exits 128 or more is retired too**, whatever the op: it, or
-a child whose status it passed on, died by signal, and may have left a writer on
-the channel's output. A lower status keeps the channel.
-`docs/architecture.md` → "The held-open channel" has both reasonings.
+| Frame | What runs |
+|---|---|
+| `exec` with `fileOp: true` | `( exec <argv, each word quoted> )`. Nothing looks at the argv; the frame's other fields are not read, as cc sends `cwd: "/"`, `stdin: "ignore"`, and no `env`, `timeoutMs` or `pty` with the mark (`systems-protocol.md` §5) |
+| `readFile`, `writeFile` | the scripts under "`readFile` / `writeFile`" below |
+| `listEntries` | the list script (next section) |
+| anything else | a process of its own |
 
-#### Which frames ride it
+A marked command answers like any `exec`, but its output arrives when it has ended. A
+program the target lacks is exit 127 with the shell's own `not found`, not `ENOENT`.
 
-**By exact command vector, never by argv FORM** — `project_bash` sends
-`{argv:['bash','--noprofile','--norc','-c',…]}` and every `worktrees.ts` git call
-is argv-form too, so a form rule would put `git clone` on a shared sequential
-shell. A frame rides the channel only if **every** envelope condition holds *and*
-its argv matches exactly one row. The table lives in
-`src/launcher/admission.mjs`; drift de-admits a row rather than mis-routing it.
-
-**Envelope:** `type: 'exec'`; `argv` present and no `shell`; `cwd` exactly `/`;
-no `env`; `stdin: 'ignore'`; no `timeoutMs`; no `killGraceMs`.
-
-**Vector table** (`env LC_ALL=C` is prepended by cc's `#derive` to every
-derivation; only the marked operands are free):
-
-| cc op | admitted argv | free operands |
+| Frame for such an id | Marked `exec` | `readFile`, `writeFile`, `listEntries` |
 |---|---|---|
-| `stat` | `env LC_ALL=C stat -L -c '%f %s %.3Y' -- <p>` | `<p>` |
-| `lstat` | `env LC_ALL=C find <p> -maxdepth 0 -printf '%y\t%m\t%s\t%T@\t%l\n'` | `<p>` |
-| `readDir` | `env LC_ALL=C find <operand> -mindepth 1 -maxdepth 1 -printf '%y\t%m\t%s\t%T@\t%l\t%f\n'` | `<operand>`: `<p>/.`, and `/./.` for `/` |
-| `readlink` | `env LC_ALL=C readlink -v -- <p>` | `<p>` |
-| `realpath` | `env LC_ALL=C realpath -e -- <p>` | `<p>` |
-| `mkdir` | `env LC_ALL=C mkdir [-p] -- <p>` | `<p>` |
-| `chmod` | `env LC_ALL=C chmod <4 octal digits> -- <p>` | the mode, `<p>` |
-| `unlink` | `env LC_ALL=C unlink -- <p>` | `<p>` |
-| `removeEntry` | `env LC_ALL=C rm -d -- <p>` | `<p>` |
-| `symlink` | `env LC_ALL=C ln -sfnT -- <target> <p>` | `<target>`, `<p>` |
-| `readDirs` | `env LC_ALL=C sh -c <READ_DIRS_SCRIPT> sh '%y\t%m\t%s\t%T@\0%l\0%f\0' 1000 <request>…` | one or more `<request>`: `L<abs path>` or `S<abs path>`; the request to list `/` is `L/.`. Over the operand-count or byte bound in `admission.mjs` the frame takes its own exec, with no drift line |
-| liveness probe | `true` (no prefix, no operands) | — |
-| `removeTree` | `env LC_ALL=C rm -rf -- <p>` | **REFUSED — excluded by name** |
+| `close` | ended on the target; no frame | the same |
+| `signal` | ended on the target; `exit` with `code: 1` and that signal, and `descendantsMaySurvive` if it had started | dropped |
+| `detach` | the id is forgotten and the command finishes | dropped |
 
-The `-printf` formats are **two-character escape sequences** (`find` interprets
-them), compared byte-for-byte, as is the `readDirs` script. `removeTree` is
-excluded because `rm -rf` recurses, so nothing in the frame bounds its runtime,
-and cc fences it with neither `maxBufferBytes` nor `timeoutMs`. `readDirs` output
-is fenced by cc (`maxBufferBytes`): past it cc sends `signal`.
+A lost shell answers `ETRANSPORT`: the operation may have taken effect, and is not tried
+again.
 
-#### Short forms
+#### `listEntries`
 
-Some operations have a cheaper command, a **short form**, that a held channel is sent
-in place of the one described elsewhere in this document (**today's command**). It
-answers the same bytes, exit status and error text, or ends in today's command.
+`{type:'listEntries', id, remoteId?, paths:[{path, list?}], maxEntries?}` looks up, or
+looks up and lists, many paths with one script around one `find`
+(`systems-protocol.md` §6.1; `src/launcher/list.mjs`). Per path, in order: an `entry`
+frame per child, then its `pathResult`; `end` behind the last. An entry is `mode` (type
+bits included), `size`, `mtimeSec`, `mtimeNsec` and, for a symlink, `targetB64`; a child
+has its `nameB64` too. Names and targets are the bytes they are.
+
+| Case | `pathResult` |
+|---|---|
+| found, or listed | `entry` |
+| more than `maxEntries` children | `entry`, `over: true`, and no `entry` frames |
+| a folder that cannot be read | `entry`, `code`, `message` |
+| not there | `code`, `message` |
+| a child that vanished meanwhile | left out |
+| a `find` that did not run or was killed, output that is not whole | `error` `EUNKNOWN` for the whole request, never a short answer |
+
+A `code` is read from the text behind the last `: ` of `find`'s message, so a path cannot
+decide it. An entry dated before 1970 is sent with a negative `mtimeSec`, which cc
+refuses.
+
+What the script prints is fields with a NUL behind each: a head per request (`m` not
+there, `s` looked up, `l` listed, `o` too many, `x` cannot be opened), `d` a drive, `r` and
+the records of the one `find`, `e` its status, `f` a folder it could not list, and a done
+mark with the call's nonce. The header of `list.mjs` is its one full description.
+
+**The drives of a Windows host.** Git Bash resolves `/c` but a listing of `/` does not name
+it, and cc takes a listing as complete.
 
 | | |
 |---|---|
-| Where | a held channel only. The per-op exec (`CODE_SYSTEM_CHANNEL=0`, a released op, one over the channel's bounds) is always sent today's command |
-| Runs in | the operation's own process tree, which carries its `CC_EXEC_TOKEN`, so a reap ends it. The atomic write alone runs in the held shell, behind a commit step (below) |
-| **Fallback** | today's command stands behind the form in the same script. When the form cannot answer, it prints `CCOLD-<nonce>` and today's command runs; only what follows the mark is the answer. The nonce is per call, so no file content or name can forge it |
-| Second dispatch | an answer that cannot be read as the form's is discarded, and today's command runs as an op of its own |
-| Seen in | the census field `fell_back` (`docs/architecture.md` → "The channel census line") |
-
-| Operation | Form | Not offered | Falls back when |
-|---|---|---|---|
-| `readDirs` | one `find` for every requested path, translated on the host (`src/launcher/listingforms.mjs`) | a path other than `/` and `/.` that has an empty, `.` or `..` segment, a slash at its end or a newline | a folder cannot be read or searched; `find` fails for any reason; for a listing of `/` with drives, `/proc/mounts` cannot be read |
-| `readDir` of `/` on a host whose drives are added | one `find` over `/` and those drives | every other `readDir` | `find` fails for any reason; `/proc/mounts` cannot be read |
-| `readFile` of a whole file | one `tar` of that file, unpacked on the host (`src/launcher/fileforms.mjs`, `shortRead`) | a remote whose stored `baseline.loginShell` is not `git-bash` or `cmd`; a frame with a `length`, or an `offset` other than 0 | the path is not a readable regular file; `tar` is missing or fails for any reason, a file that changed while it was read and one whose archive is over `SHORT_READ_ARCHIVE_KIB` included |
-| `writeFile` with `atomic` | `printf` to the temp file by the held shell, then `chmod` and `mv` (`src/launcher/fileforms.mjs`, `shortWrite`) | a remote whose stored `baseline.loginShell` is not `git-bash` or `cmd`; `exclusive` and plain writes; a path as in the first row; a body over `SHORT_WRITE_MAX_BYTES` as the shell reads it | always by second dispatch: the parent is missing or not writable, the target is a folder, `printf`, `chmod` or `mv` fails, or the shell is not Git Bash (`NOT_GIT_BASH`; that remote is then not offered it again for the life of the launcher) |
-
-**The short read** answers only from an archive that is whole: a header whose checksum
-holds, all of the data, the zero block behind it and exit status 0. The mode is the
-archive's, with the type bits of a regular file. `tar` is not a requirement on any host.
-The bound is the archive's: the file padded to whole
-blocks, its header, the end blocks and a long name's own entry. So the largest file read
-this way is a little smaller than the bound. One that does not fit costs the bound
-extra, then goes as today. One that was killed is
-refused as today's read is, and is not dispatched again.
-
-**The commit step.** The held shell carries no token, so nothing can kill what it runs
-itself. A short write is therefore one command in which that shell
-
-1. checks the folder and the target, writes `<path>.<pid>.<seq>.tmp` and sets its mode;
-2. prints `CCRDY-<nonce>` and reads one line, whatever came of step 1;
-3. only when that line is `go`, runs `mv -f`; otherwise deletes the temp file;
-4. prints `CCDONE-<nonce>` when the `mv` succeeded.
-
-The provider answers the marker with `go`, or with `no` when cc has closed the
-operation; a lost channel is an end of input. So a write that was given up before its
-commit cannot land later, however long a step hung. `chmod`, `mv` and `rm` carry the
-token. The body is part of a command that the shell parses whole or not at all, so a
-cut connection cannot shorten it, and it needs no size check. A `chmod` or `mv` ended
-by a signal fails the write as today's command does, and is not dispatched again.
-
-What cc can see of a short listing: its stdout arrives after the command has ended,
-in pieces of `CHUNK_BYTES`, so a killed one forwards none and cc's `maxBufferBytes`
-is reached only then. A folder's attributes and its entries come from one `find`, so
-they are of one moment; an automount folder answers with the mounted folder's
-attributes.
-
-#### The listing of `/` on a Windows host
-
-Git Bash resolves `/c` but does not name it in a listing of `/`, and cc reads a
-listing as complete (systems-protocol.md §7). So on a host that may be Windows the
-provider completes cc's two listings of `/` (`completeRootListing`,
-`src/launcher/rootlisting.mjs`).
-
-| | |
-|---|---|
-| Hosts | a kind with `Transport.mayBeWindows` (ssh) whose stored `baseline.loginShell` is not `posix`, an absent one included. Every other remote is sent cc's exact command |
-| Commands | `readDir` with the operand `/./.`; `readDirs` with a request `L/.`, one over the channel's bounds included. Any other command is sent as it came |
-| What is sent | the shell function `FIND_FUNCTION` in front: `env LC_ALL=C sh -c '<function>⏎find "$@"' sh <cc's find arguments>`, or cc's `readDirs` script with the function before it. On a channel both have a short form in front (above), which adds the same mounts in its one `find` |
-| What is added | each top-level mount in the host's `/proc/mounts` that the listing lacks, once, in the format cc asked for. cc's count (`-printf .`) includes them |
+| Hosts | a kind with `Transport.mayBeWindows` (ssh) whose stored `baseline.loginShell` is not `posix`, an absent one included |
+| Requests | a path with `list` that spells `/` (`/`, `/.`, `/./.`). A looked-up `/` gets no drives |
+| Added | each top-level mount in the host's `/proc/mounts` that the listing lacks, once |
 | Left out | a mount that cannot be stat'd, such as a drive that is not ready; a mount below another folder; a name `/proc/mounts` escapes |
-| Failure | a failing `find` keeps its exit code and stderr; an unreadable `/proc/mounts` fails the listing. Neither answers without the drives |
-| A command of cc's that lists `/` (an `/./.` or `L/.` word behind `env LC_ALL=C`) and matches no row of the table | `error` `EUNKNOWN`; nothing is run |
-
-`readFile` and `writeFile` ride the channel too, admitted by **provenance**: they
-reach it through `makeRunner`, whose only callers are `fileops.mjs` and the
-backend's baseline probe, and `fileops.mjs` authors those scripts itself. They
-never enter `session.mjs`'s `#execs` map, never emit an `exit` frame and never
-accept `detach`.
-
-**Routing is invisible on the wire**: an admitted frame and a refused one produce
-the same frame types, the same decoded streams and the same `exit` — with one
-addition an admitted frame alone can see:
-
-| Frame | When | Meaning |
-|---|---|---|
-| `{type:'error', id, code:'ETIMEDOUT', message}` | an admitted `exec`, `readFile` or `writeFile` found every channel of its remote busy and none came free within `CHANNEL_WAIT_MS` (`src/launcher/channel.mjs`) | the operation **never started**. The message holds no FS errno token (`.wiki/gotchas/refusal-message-errno-tokens.md`) |
-| `{type:'exit', id, code:1, signal:<sig>, timedOut:false}` | a `signal` frame named an admitted `exec` still **queued** for a channel | withdrawn; it never ran, so no `descendantsMaySurvive` |
-| nothing | `close` or `detach` named an admitted `exec` still queued | withdrawn; it never ran |
-
-An admitted op whose remote has no live channel and cannot open one takes the
-per-op spawn, so a stopped container still answers `ENOREMOTE` as above.
+| `/proc/mounts` cannot be read | the request fails; it never answers without the drives |
 
 ### How a docker failure becomes a code
 
@@ -799,7 +684,7 @@ card's credentials add, before `--`:
 is **never** in argv. `kinds/askpass.sh` answers only a prompt matching
 `*[Pp]assword*`; every other prompt gets exit 1, so ssh fails instead of
 hanging. Every invocation (`connect`, `reachability`, `disconnect`, `reap`,
-`spawnPlan`, `ptyPlan`, `channelPlan`) takes both halves from `sshAuth` in `kinds/ssh.mjs`. A password
+`spawnPlan`, `ptyPlan`, `fileShells`) takes both halves from `sshAuth` in `kinds/ssh.mjs`. A password
 remote's `connect` first runs `<cli> -V` and refuses below OpenSSH 8.4; a key
 remote's `connect` refuses a missing, unreadable or group/world-accessible file.
 The ControlPath hash appends `\0password` or `\0key:<path>` when a credential is
@@ -811,7 +696,7 @@ string never begins with `'`. Win32-OpenSSH, when Git for Windows' `bash.exe` is
 its default shell, drops every argument after the first word of a command that
 begins with `'`; a POSIX login shell skips the blank, so Linux targets parse the
 same argv. `remoteCommand` in `kinds/ssh.mjs` is the one function that builds
-the string, for `spawnPlan`, `ptyPlan`, `channelPlan` and `reap` alike.
+the string, for `spawnPlan`, `ptyPlan`, `fileShells` and `reap` alike.
 
 **One spelling, exact on every host this provider serves** (`wireQuote` and
 `remoteCommand` in `kinds/ssh.mjs`). It is `shellQuote`'s, except for these. A
@@ -852,7 +737,7 @@ on the stored `baseline.loginShell`, which the baseline probe records for ssh:
 | `cmd` | any | **the starter**; the string on stdin |
 | any but `posix` | over `LONG_COMMAND_MAX` bytes on stdin | nothing: `error` `EUNKNOWN` naming the size and the limit |
 
-Execs, file operations, held channels and the kill relay all go this way. A
+Execs, file shells and the kill relay all go this way. A
 **terminal** differs (`ptyPlan`), because its stdin is its keyboard:
 
 | `loginShell` | Command string | Sent |
@@ -906,7 +791,7 @@ exec /bin/bash
 
   The first line undoes what `~/.bashrc` may have left that would change how the script
   ends. An exec with a CR in any word goes as the `exec` line, like the kill relay and
-  the held channel.
+  a file shell.
 
 **A terminal on a Windows host** (`terminalStarter`) is given one string, whichever of
 the two shells answers. Only the nonce and a byte count change in it:
@@ -976,12 +861,6 @@ this fixed command:
 - It costs a `/bin/sh`, a subshell and a `head` on the target, for these
   commands only. On a Windows host the `/bin/sh` is one process start more than
   the login shell parsing the script itself (inferred, not measured).
-- **BusyBox limit:** its `head -c` reads past its count, so a payload behind a
-  long command is lost there. That needs a `writeFile` to a path thousands of
-  characters long, off the channel, before the host has a verdict; the write
-  changes nothing and answers `ETRANSPORT` when the decoded data comes up short,
-  or `EUNKNOWN` with `base64`'s own message when what is left does not decode.
-
 The words, in order (each quoted, then joined; the wire string has the one
 leading space in front of the first):
 
@@ -1016,7 +895,7 @@ printf "\001CC%s-%s;" "$1" "$2" 2>/dev/null; printf "\001CC%s-%s;" "$1" "$2" >&2
   that shell's group, whoever leads it. `kill 0` works, and still gives 143; `kill -- -$$` finds no group.
 - A command that kills its parent shell is reported as a lost connection.
 
-`CHDIR_SCRIPT`, for the held channel only, which frames each operation itself, is byte for
+`CHDIR_SCRIPT`, for a file shell only, which frames each operation itself, is byte for
 byte:
 
 ```
@@ -1071,58 +950,34 @@ script, which `shift`s them off before `env` runs, and never begin with `-`.
 | `env` absent (`null`) | no `-i`: the target keeps its own PATH/HOME/toolchain, except that `cd` updates `PWD`/`OLDPWD` and a non-dash `/bin/sh` may change `SHLVL`. The two plumbing variables ride as `env` operands |
 | `env` supplied | `-i` — a **replacement**, as §5 requires. `CC_REMOTE` and `CC_EXEC_TOKEN` are the last entries, so the provider's binding beats a frame-supplied one |
 | `<command…>` | `argv` form: the argv verbatim. `shell` form: `/bin/bash -lc <shell>` — the same interpreter the baseline probe requires |
-| stdin | nothing in argv. `stdin:'ignore'` already gives ssh a closed stdin, and `'pipe'` is how `writeFile`'s payload arrives and EOF propagates. A long command precedes both (above) |
+| stdin | nothing in argv. `stdin:'ignore'` already gives ssh a closed stdin, and `'pipe'` passes the command's stdin on, its end included. A long command precedes both (above) |
 | `detached` | never. The remote command is not an OS descendant of the client, so a group kill does not reach it |
 
-**The held-open channel** ("The held-open channel" above) is one more dial, on a
-**connection of its own**:
+**A file shell** ("The file shells" above) is a session on a **connection of its own**, one
+per pool:
 
 ```
 <ssh-cli> -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5
-          -o ControlPath=none -o ControlMaster=no -o ControlPersist=600 [-p <port>]
-          [<credential options>] -- <user>@<host> "<ONE quoted remote command>"
+          -o ControlPath=<dir>/f<nonce> -o ControlMaster=no -o ControlPersist=600 [-p <port>]
+          -o ProxyCommand=false [<credential options>] -- <user>@<host> "<ONE quoted remote command>"
 ```
 
 The remote command is built as above, from the words
-`/bin/sh -c <CHDIR_SCRIPT> sh / -- [CC_REMOTE=<id>] /bin/sh`.
+`/bin/sh -c <CHDIR_SCRIPT> sh / -- [CC_REMOTE=<id>] CC_EXEC_TOKEN=<tok> /bin/sh`.
 
 | Element | Rule |
 |---|---|
-| `ControlPath=none` | the channel is never a session on the shared master, so it takes none from the server's `MaxSessions` for that connection, and needs no live master. Each channel authenticates once |
-| `<dir>` | `/`, the only cwd an admitted frame may carry |
-| `CC_REMOTE` | on the channel, not per op; absent when the channel is unrouted |
-| `CC_EXEC_TOKEN` | never here; each op carries its own |
-| payload | a `writeFile` payload over `CHANNEL_MAX_PAYLOAD_BYTES` (`kinds/ssh.mjs`) takes its own session instead |
-| opening | one at a time per login in a launcher, at any cap, whichever remotes share it; remotes waiting for a channel take turns, one with none first |
-| refused login | see below: not repeated for `CHANNEL_AUTH_HOLD_MS` |
-| client still opening, control check | killed when the launcher ends |
-| idle probe | an idle channel unused for `CHANNEL_PROBE_AFTER_MS` answers a round trip within `CHANNEL_PROBE_MS` before it is given an op, else it is closed. All such channels of a remote are probed at once; the op takes the first to answer, or a new channel |
+| `ControlPath` | new for every pool, in the directory `connect` uses, so no session is taken from commands and terminals |
+| `ProxyCommand=false` | a session the server refuses (`MaxSessions`) ends the client with exit 255 at once; ssh would otherwise log in by itself |
+| the connection | opened by the four steps below with `ServerAliveInterval=15` and `ServerAliveCountMax=3`; `-O exit` closes it with the pool |
+| refused login | `Permission denied (…)`, or `Received disconnect from …: Too many authentication failures`, on any line of ssh's stderr: `error` `EUNKNOWN` saying to correct the credential, then Disconnect and Connect. It is kept in `<identityHash>.refused` beside the sockets (0600, no password in it), and every later file operation gets it without a dial, in every launcher, until `connect` succeeds |
+| any other failure | classified as below, kept nowhere, tried again by the next operation |
 
-**A channel whose client exits without opening.** Exit 255 is a failure to
-connect, whatever stderr says; any other exit is the ordinary failed open
-(backoff, per-op path). Where a live channel serves the same remote with the same
-credential, waiting ops are served by it. With none:
+The identity is that of the ControlPath of commands: cards with the same user, host, port
+and kind of credential share a refusal, and Connect on any of them clears it.
 
-| Master (`-O check`, asked only now) | Waiting ops |
-|---|---|
-| live | run over the master |
-| none | get this failure, classified as a per-op exec's that never started: the same code and message, and no exit code |
-| the check does not answer in `CHECK_TIMEOUT_MS` | take the per-op path |
-
-- **Held**, in addition, when stderr has a refusal on **any** line:
-  `Permission denied (…)`, or `Received disconnect from …: Too many
-  authentication failures`. No channel is opened for that login for
-  `CHANNEL_AUTH_HOLD_MS` (`src/launcher/channel.mjs`) in this launcher; meanwhile
-  ops that find no channel open take the per-op path. No other failure holds.
-- **A login** is the channel's argv up to the remote command (the ssh
-  invocation, its options, port, key file, `<user>@<host>`) and the password,
-  hashed. The remote's id is no part of it, so cards on one account share the
-  hold.
-- A changed connection setting or card password is another login, tried at once.
-  A change outside the card (ssh config, agent, key file contents, the server)
-  waits the hold out, or a launcher restart.
-
-**`connect` is four steps, in this order, and it is idempotent.** Steps 1, 3 and
+**`connect` is four steps, in this order, and it is idempotent.** Once a master is up it
+removes a kept refusal. Steps 1, 3 and
 4 each spawn ssh — **three spawns**, in two invocation shapes (`-O check` twice,
 `-N -f` once); steps 2 and 4 each also do one filesystem operation.
 
@@ -1192,12 +1047,11 @@ table is in `docs/architecture.md` → "How a spawned command's end is known"):
   `error` frame.
 - A mux warning in front of a refusal the table knows gives `ETRANSPORT` with ssh's last
   line and not the named code.
-- An op that waits on a channel whose own login failed is answered as "no start".
 
 **Exit 255 on its own classifies nothing**, so every row below is guarded on
 ssh's own wording **plus an empty stdout**. For an exec, the 255 rows and the two
 `cmd.exe` rows are read only when the command did not start, and the 125 cwd and 127 rows
-only when it did (`classifyFailure`'s `started`). The kill relay, a channel's open and a
+only when it did (`classifyFailure`'s `started`). The kill relay, a file shell's open and a
 terminal have no such fact, and every row is read. The measured collision — including
 the remote command's own exit status, which ssh forwards verbatim — is tabulated
 once, in `.wiki/gotchas/ssh-controlmaster-transport.md` §1.
@@ -1303,7 +1157,7 @@ Every plan runs **`node src/agent/bridge.mjs`** (`process.execPath`, absolute):
 | Plan | argv after `bridge.mjs` |
 |---|---|
 | `spawnPlan` | `--socket <store>/agent/broker.sock --remote <id> --key <keyId> --cwd <cwd> [--stdin] [--env CC_REMOTE=<id>] --env CC_EXEC_TOKEN=<token> -- <command>` — `<command>` is `/bin/bash -lc <shell>` for the shell form, argv verbatim otherwise; a frame `env` **replaces** through `env -i -- K=V… <command>` (the `--` stops a key starting `-` becoming an `env` option) |
-| `channelPlan` | `… --cwd / --stdin [--env CC_REMOTE=<id>] -- /bin/sh` — invariant per (remote, secret); a channel op carries its token as its env prefix |
+| `fileShells` | `… --cwd / --stdin [--env CC_REMOTE=<id>] --env CC_EXEC_TOKEN=<token> -- /bin/sh` |
 | `ptyPlan` | `… --cwd / --pty [--env CC_REMOTE=<id>] --env CC_EXEC_TOKEN=<token> -- <trampoline>`; `ptyMode: 'exec'` (the agent is the far parent, so the program leads its session and its exit status, signal included, is exact); `ptyResizeRelay: false` |
 
 - **The secret is in no plan.** `--key` is its key id (`keyIdOf` in
@@ -1354,20 +1208,15 @@ Admin messages carry no standalone errno token
 (`.wiki/gotchas/refusal-message-errno-tokens.md`). A command can forge the line
 on its own stderr; that only mislabels its own failure.
 
-## `readFile` / `writeFile` — derived over `exec`
+## `readFile` / `writeFile` — scripts in a file shell
 
-Both are derived from `exec` in `src/launcher/fileops.mjs`, **once for every
+Both are built in `src/launcher/fileops.mjs`, **once for every
 kind**. The target must satisfy cc's POSIX/GNU baseline anyway (cc's own derived
 operations are `exec` frames against that toolchain), so `base64` is already
 required and a `docker cp` / `scp` path would buy no capability — only a second
 code path to keep correct.
 
-Each script runs under `/bin/sh -c` through the **argv** form, not the `shell`
-form: `bash -lc` is a *login* shell whose profile output would arrive before the
-script's own, and the reads parse the first line.
-
-**read** — one round trip, which on a known Windows host has a short form in front
-("Short forms" above):
+**read** — one round trip:
 
 1. exists? (`-e`, which follows symlinks, so a broken link is `ENOENT`) → dir?
    → readable?
@@ -1421,23 +1270,23 @@ of the file. The payload is then chunked at `CHUNK_BYTES` into `data` frames —
 both ends MUST chunk — followed by `end`.
 
 **write** — payload buffered from `data` frames, then one round trip on `end`,
-with the base64 riding on the command's **stdin** (never argv). A small atomic write on
-a known Windows host has a short form ("Short forms" above):
+with the base64 riding on the shell's **stdin** behind the ready mark (never argv), and
+the script reading exactly its bytes:
 
 | Mode | Script |
 |---|---|
-| `atomic` | `mkdir -p` the parent if missing, decode to `<path>.<pid>.<seq>.tmp`, check the size, `chmod`, `mv -f` over — the rename is what makes `mode` **preserving** |
+| `atomic` | `mkdir -p` the parent if missing, decode to `<path>.<pid>.<seq>.tmp`, read the line behind the payload, `chmod`, `mv -f` over — the rename is what makes `mode` **preserving**. For mode 0644 a `umask` around the decoder replaces `chmod`: in a folder with a default ACL such a file gets what the folder's rule gives. Every other mode is exact |
 | `exclusive` | `set -C` (noclobber) around the redirect, so the create is atomic (a pre-check gives the common case a clean `EEXIST` first); check the size; delete the file it created if the decode or the check fails |
 | plain | decode to `/tmp/cc-write-<random>` (mode 0600), check the size, `cat` over the target, delete the temp file. Writing over the target keeps its mode, inode and symlink, as `fs.writeFile` does |
 | `atomic` + `exclusive` | **refused** — an atomic write ends in a rename, which overwrites by definition |
 
-**Every mode checks that the whole payload arrived** (`stat -c %s` against the
-decoded size the host put in the script): `atomic` and plain before they touch
-the target, `exclusive` on the new file it received into, which is visible while
-it is being received and is deleted if the check fails. A transfer
-cut mid-way is an ordinary end of input on the far side, and `base64 -d` exits 0
-when the cut falls on a 4-character boundary, so its exit status proves nothing.
-The check fails closed: a `stat` that cannot answer refuses the write.
+**Every mode checks that the whole payload arrived.** `atomic` sends a last line behind the
+payload and publishes only when the script has read it. The others compare
+`stat -c %s` with the decoded size the host put in the script: plain before it touches
+the target, `exclusive` on the new file it received into, which is visible while it is
+being received and is deleted if the check fails. A transfer cut mid-way is an ordinary
+end of input on the far side, and `base64 -d` exits 0 when the cut falls on a 4-character
+boundary, so its exit status proves nothing. Both checks fail closed.
 
 | Incomplete payload | Target afterwards |
 |---|---|
@@ -1460,9 +1309,7 @@ is what protects against that.
 
 **A write succeeds only when the script reports completion**: exit status 0 AND
 the line `CCDONE-<nonce>`, which the script prints after its last step, matched
-anywhere in stdout (a login shell may print a banner). The exit status alone is
-not enough, because some ssh servers report 0 for a script killed by SIGKILL.
-Exit 0 without the line answers the script's own tagged refusal if stderr
+anywhere in stdout. Exit 0 without the line answers the script's own tagged refusal if stderr
 carries one, and otherwise `ETRANSPORT`: the write did not report completion,
 and the target may or may not have been written.
 
@@ -1481,12 +1328,11 @@ Two sources, and they are read differently:
 conditions and tag them, so the same words without a tag are something else's: a login
 profile's, the transport's, a killed tool's. cc creates a file it is told is absent.
 
-**An operation whose client is killed by a signal the launcher did not send** (`docker`,
-`ssh`, the agent bridge) is `ETRANSPORT`, whatever is on stderr: nobody knows how far the
-script got. An `exec` over such a client (`SpawnPlan.client`) is the same `error` frame,
-without an `exitCode`. Both are then reaped by token, once, unless the marks show that the
-command never started: an `ssh` client killed before the start mark, with nothing on
-stdout, reaps nothing.
+**An operation whose shell is lost** is `ETRANSPORT`, whatever is on stderr: nobody knows how
+far the script got. An `exec` whose client (`SpawnPlan.client`) is killed by a signal the
+launcher did not send is the same `error` frame, without an `exitCode`. Both are then
+reaped by token, once, unless an exec's marks show that the command never started: an `ssh` client
+killed before the start mark, with nothing on stdout, reaps nothing.
 
 **A read that printed its header and then did not finish** is classified by
 what is on stderr:
@@ -1560,7 +1406,7 @@ link is left alone. Two gaps are **stated rather than claimed away**:
 `close` is a hard kill by contract, so a write cancelled mid-flight can leave
 residue. These are accepted, not defects. The rows differ by whether the
 far-side script outlives the transfer: if it does, its size check cleans up; if
-it is SIGKILLed (the `reap` relay winning the race, usual on the channel; a
+it is SIGKILLed (the `reap` relay winning the race, which is usual; a
 `host` group kill; an agent ending its session; the container or host dying), it
 cannot.
 
@@ -1574,10 +1420,6 @@ cannot.
   Adding a SIGTERM grace so a trap could clean up would weaken `close` from a
   hard kill to tidy a file, and a kind's `reap` SIGKILLs processes without
   removing files.
-- **A short write** ("Short forms" above) that is cancelled or loses its channel before
-  its commit leaves the target unchanged, and its temp file only if the held shell or
-  its `rm` is killed. A step stuck on a drive that does not answer keeps that one shell
-  on the host until the drive does.
 - **An abort landing after the far-side publish completed** reports the write as
   failed although the target was fully written. cc treats `close` as *abandon*,
   so no caller reads that answer.
@@ -1636,7 +1478,7 @@ only and re-derived at every start.
 | `GET /api/registration` | `{state, rows:[{id,state,httpStatus,message}], checkedAt}` — `blocked`/`unreachable` messages are rendered verbatim |
 | `POST /api/registration/retry` | the only retry; user-driven |
 | `GET /api/agent/broker` | the agent listener: `{listen, dialDefault, running, pid?, address?, error?, refusals:[{remoteId, reason, peer, at}]}`. `listen` is `CODE_SYSTEM_AGENT_LISTEN` (or its default); `dialDefault` is `127.0.0.1:<port>`, the port the broker actually holds when it runs; `error` is why it does not (its `broker-error.json`, or no agent remote exists); `refusals` are agents refused for a remote id no agent card has (`unknown-remote`, `not-an-agent-remote`), the last few. Never a secret |
-| `GET /api/kinds` | `{kinds:[{kind,label,configFields,mirrorByDefault,channelCap}], mirrorDefaults:{root,exclude}}` — the card UI's form definition, per registered kind, plus the Advanced group's prefill from `src/mirror.mjs`'s `DEFAULT_MIRROR`. **`mirrorByDefault`** is always a boolean, read from the kind's `KIND_META` (`true` for docker, ssh and agent): whether a new remote's create form starts with the mirror box ticked. **`channelCap`** is `CHANNEL_CAP` (`{min, default, max}`, `src/launcher/channel.mjs`) for a kind with a channel pool (`KIND_META.channelPool`) and `null` otherwise; the cap field's bounds and placeholder come from it. A `configFields` entry may carry **`advanced: true`** (docker's `user`; ssh's `port`, `password`, `identityFile`): render it in the card's Advanced group instead of the connection block. A field may also carry **`credential: true`** (ssh's `identityFile`, additive on the descriptor): REST still serves it, but the MCP views withhold it. It is otherwise an ordinary config field — same validator, same store, same reset-on-change. `GET /api/health` keeps a **plain** kind-name list: a liveness probe has no use for descriptors or defaults |
+| `GET /api/kinds` | `{kinds:[{kind,label,configFields,mirrorByDefault,channelCap}], mirrorDefaults:{root,exclude}}` — the card UI's form definition, per registered kind, plus the Advanced group's prefill from `src/mirror.mjs`'s `DEFAULT_MIRROR`. **`mirrorByDefault`** is always a boolean, read from the kind's `KIND_META` (`true` for docker, ssh and agent): whether a new remote's create form starts with the mirror box ticked. **`channelCap`** is `CHANNEL_CAP` (`{min, default, max}`, `src/launcher/pool.mjs`) for a kind with a channel pool (`KIND_META.channelPool`) and `null` otherwise; the cap field's bounds and placeholder come from it. A `configFields` entry may carry **`advanced: true`** (docker's `user`; ssh's `port`, `password`, `identityFile`): render it in the card's Advanced group instead of the connection block. A field may also carry **`credential: true`** (ssh's `identityFile`, additive on the descriptor): REST still serves it, but the MCP views withhold it. It is otherwise an ordinary config field — same validator, same store, same reset-on-change. `GET /api/health` keeps a **plain** kind-name list: a liveness probe has no use for descriptors or defaults |
 | `GET /api/remotes` | every stored remote, each with a live `reachability`, a `baseline` and its `mirror`. An ssh remote's `baseline` also carries `loginShell` (`posix`, `git-bash` or `cmd`; absent means not determined), which decides how a command string is sent. A record `readRemote` refuses appears as `{remoteId, broken:{reason,message}}` under its **filename stem**, rather than being hidden; `reason` is one of `unreadable`, `malformed`, `too-deep` (nested past `MAX_RECORD_DEPTH` in `src/store.mjs`), `schema` or `id-mismatch` (the record's `remoteId` is not its filename). A record whose `kind` names no registered kind — including a name inherited from `Object.prototype` such as `constructor` or `__proto__`, which the lookup never falls through to — is listed with `reachability: {connected: false, detail: "unknown kind '<kind>'", fingerprint: null}`, never a 500. Its `kinds` field is the **descriptor array**, the same shape `GET /api/kinds` serves, and it carries the same `mirrorDefaults` |
 | `POST /api/remotes` | create — validates the `remoteId` charset, delegates `config` to the kind, and validates `mirror` with `src/mirror.mjs` (**400**, message quoting the offending value and an exclude entry's index). An **absent** `mirror` stores `DEFAULT_MIRROR` for a kind with `mirrorByDefault` (docker, ssh, agent) and `null` otherwise; an explicit `mirror: null` stores `null`. The default applies at creation only: a `PATCH` that omits `mirror` keeps the stored value, and no stored record is re-defaulted. Optional **`maxChannels`**, the remote's channel cap: absent or `null` stores no key (the default applies); otherwise a whole number inside `CHANNEL_CAP`, else **400** quoting the value (`validateMaxChannels`; a numeric string is refused). A non-null value on a kind with no channel pool is **400** `kind '<k>' has no channel pool, so maxChannels does not apply`. Checked before any write. Created **`enabled: false`**. 400 / 409 |
 | `PATCH /api/remotes/:id` | edit everything **except** `remoteId`; a changed `config` resets `baseline` to `unknown` **and `enabled` to `false`**; a label-only edit preserves both. **A `mirror` change resets neither** — it names the same target — and an omitted `mirror` preserves the stored one. An invalid `mirror` is a 400 and writes nothing. **`maxChannels`**: absent keeps the stored value, `null` removes the key, a value is checked as on POST (400, writes nothing); it **resets neither the gate nor the baseline**. A `config` on a record whose stored kind no transport answers to is **409** `{error: "unknown kind '<k>'"}` and writes nothing. The Advanced group is **not** uniformly reset-free: an Advanced-rendered *config* field (docker `user`) is a config change and resets both |

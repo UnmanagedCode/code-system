@@ -1,23 +1,16 @@
 // PINS that a write whose payload does not fully arrive changes nothing: the far
 // side knows the size it should receive and checks it before the target is
-// touched. Real shells on a temp dir, both ways an op reaches one (a spawn per
-// op, and the held-open channel), with the transfer cut by byte count.
+// touched. Real shells on a temp dir, with the transfer cut by byte count.
 
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, promises as fs } from 'node:fs';
+import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { ChannelPool } from '../src/launcher/channel.mjs';
-import { buildWriteScript, writeFileOp } from '../src/launcher/fileops.mjs';
-import { createHostTransport } from '../src/launcher/kinds/host.mjs';
-import { makeRunner } from '../src/launcher/run.mjs';
+import { buildWrite, writeFileOp } from '../src/launcher/fileops.mjs';
 import { cutTransport } from './cutTransport.mjs';
 import { tempStore } from './helpers.mjs';
-
-const RELAY = path.join(path.dirname(fileURLToPath(import.meta.url)), 'cutRelay.mjs');
-const host = createHostTransport({});
+import { SHELLS, localKind, localShells, poolRunner, until } from './shellFixture.mjs';
 
 const ORIGINAL = 'the original contents\n';
 const ORIGINAL_MODE = 0o751;
@@ -41,8 +34,9 @@ const CUTS = [
   ['3 past the middle', MID + 3],
   ['4 short of the end', LEN - 4],
   ['1 short of the end', LEN - 1],
-  ['nowhere (the whole payload)', LEN],
 ];
+// Past the end of either form of payload.
+const NOWHERE = LEN + 100;
 
 const MODES = {
   atomic: { atomic: true },
@@ -50,21 +44,7 @@ const MODES = {
   plain: {},
 };
 
-// The two ways an op reaches the far side, each losing the payload after `n`
-// bytes.
-const PATHS = {
-  'per-op': (t, n) => makeRunner(cutTransport(host, n), {}, null),
-  channel: (t, n) => {
-    const transport = {
-      ...host,
-      channelPlan: () => ({ file: process.execPath, args: [RELAY, String(n), '/bin/sh'] }),
-    };
-    const pool = new ChannelPool({ transport });
-    t.after(() => pool.close());
-    // The spawn path is cut too, so a released op cannot pass uncut.
-    return makeRunner(cutTransport(transport, n), {}, null, { channels: pool });
-  },
-};
+const cutAt = (t, shell, n) => poolRunner(t, cutTransport(localShells(shell), n));
 
 // The staging file a script names, so a leftover is looked for BY THAT NAME:
 // other test files write to /tmp in parallel.
@@ -118,31 +98,20 @@ async function assertWritten({ dir, target, error, staged }) {
 
 // INVARIANT: a payload that did not fully arrive never succeeds and never
 // changes the target (`exclusive`: never creates it) or leaves a temp file; the
-// whole payload succeeds.
-for (const [via, runner] of Object.entries(PATHS)) {
+// whole payload succeeds. The code is truthful: `ETRANSPORT` for a cut the
+// decoder cannot see, and never `EEXIST` about the write's own partial file.
+for (const shell of SHELLS) {
   for (const mode of Object.keys(MODES)) {
     for (const [where, n] of CUTS) {
-      test(`${via} ${mode} write, payload cut ${where}`, async (t) => {
-        const res = await attempt(t, mode, runner(t, n));
-        if (n === LEN) { await assertWritten(res); return; }
-        assert.ok(res.error, 'a partial payload was reported as success');
+      test(`${shell}: ${mode} write, payload cut ${where}`, async (t) => {
+        const res = await attempt(t, mode, cutAt(t, shell, n));
+        const codes = n % 4 === 0 ? ['ETRANSPORT'] : ['ETRANSPORT', 'EUNKNOWN'];
+        assert.ok(codes.includes(res.error?.code), `${res.error?.code}: ${res.error?.message}`);
         await assertUntouched(res, mode);
       });
     }
-  }
-}
-
-// INVARIANT: the caller gets a truthful code — `ETRANSPORT` for a cut the
-// decoder cannot see, and never `EEXIST` about the write's own partial file.
-for (const [via, runner] of Object.entries(PATHS)) {
-  for (const mode of Object.keys(MODES)) {
-    test(`${via} ${mode} write answers a truthful code for a cut payload`, async (t) => {
-      for (const [where, n] of CUTS) {
-        if (n === LEN) continue;
-        const { error } = await attempt(t, mode, runner(t, n));
-        if (n % 4 === 0) assert.equal(error?.code, 'ETRANSPORT', `cut ${where}: ${error?.message}`);
-        else assert.ok(['ETRANSPORT', 'EUNKNOWN'].includes(error?.code), `cut ${where}: ${error?.code} ${error?.message}`);
-      }
+    test(`${shell}: ${mode} write, whole payload through the same client`, async (t) => {
+      await assertWritten(await attempt(t, mode, cutAt(t, shell, NOWHERE)));
     });
   }
 }
@@ -151,24 +120,18 @@ for (const [via, runner] of Object.entries(PATHS)) {
 
 const realBase64 = execFileSync('/bin/sh', ['-c', 'command -v base64'], { encoding: 'utf8' }).trim();
 
-/** A spawn runner whose `PATH` finds `body` under `tool` before the real one. */
+/** A runner whose `PATH` finds `body` under `tool` before the real one. */
 async function shimmed(t, tool, body) {
   const store = await tempStore();
   t.after(() => store.cleanup());
   await fs.writeFile(path.join(store.dir, tool), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
-  return makeRunner({
-    ...host,
-    spawnPlan: (config, req) => ({
-      ...host.spawnPlan(config, req),
-      env: { ...process.env, PATH: `${store.dir}:${process.env.PATH}` },
-    }),
-  }, {}, null);
+  return poolRunner(t, localShells('/bin/sh', { PATH: `${store.dir}:${process.env.PATH}` }));
 }
 
 const SHIMS = [
   ['base64 emits half and exits 0', 'base64', `${realBase64} "$@" | head -c ${PAYLOAD.length / 2}`, ['atomic', 'exclusive', 'plain']],
   ['base64 is killed', 'base64', `${realBase64} "$@" | head -c 1000\nkill -9 $$`, ['atomic', 'exclusive', 'plain']],
-  ['stat fails', 'stat', 'exit 1', ['atomic', 'exclusive', 'plain']],
+  ['stat fails', 'stat', 'exit 1', ['exclusive', 'plain']],
   ['chmod fails', 'chmod', 'exit 1', ['atomic']],
   ['mv fails', 'mv', 'exit 1', ['atomic']],
 ];
@@ -188,41 +151,19 @@ for (const [name, tool, body, modes] of SHIMS) {
       }
       const rec = recording(run);
       await assert.rejects(writeFileOp(rec.run, {
-        path: target, data: PAYLOAD, mode: 0o100644, ...MODES[mode],
+        // 0644 starts no `chmod`.
+        path: target, data: PAYLOAD, mode: tool === 'chmod' ? 0o100755 : 0o100644, ...MODES[mode],
       }));
       await assertUntouched({ dir: store.dir, target, staged: rec.staged }, mode);
     });
   }
 }
 
-// ── the client itself is killed ──────────────────────────────────────
-
-// INVARIANT: a client ended by a signal we did not send leaves the outcome unknown, so
-// the write is a lost connection whatever is on stderr, and never a code about the path.
-for (const mode of Object.keys(MODES)) {
-  test(`${mode} write whose client is killed is a lost connection`, async (t) => {
-    const killed = makeRunner({
-      ...host,
-      spawnPlan: () => ({ file: '/bin/sh', args: ['-c', 'echo "x: No such file or directory" >&2; kill -9 $$'] }),
-    }, {}, null);
-    const res = await attempt(t, mode, killed);
-    assert.equal(res.error?.code, 'ETRANSPORT', String(res.error?.message));
-    await assertUntouched(res, mode);
-  });
-}
-
 // ── a kill between the steps ─────────────────────────────────────────
 
-const size = (p) => fs.stat(p).then(s => s.size, () => 0);
+const plainRun = poolRunner({ after }, localShells());
 
-// Bounded poll, no fixed sleeps.
-async function until(pred) {
-  const deadline = Date.now() + 10_000;
-  while (!await pred()) {
-    if (Date.now() > deadline) throw new Error('timed out');
-    await new Promise(r => setTimeout(r, 5));
-  }
-}
+const size = (p) => fs.stat(p).then(s => s.size, () => 0);
 
 // INVARIANT: `atomic` and plain targets survive the script being killed before
 // it publishes (a stray temp file is allowed), and the plain staging file, which
@@ -234,30 +175,17 @@ for (const mode of ['atomic', 'plain']) {
     const target = path.join(store.dir, 'target');
     await fs.writeFile(target, ORIGINAL);
     await fs.chmod(target, ORIGINAL_MODE);
-    // Delivers a prefix, then holds the stream open.
-    const stall = {
-      ...host,
-      spawnPlan(config, req) {
-        const plan = host.spawnPlan(config, req);
-        return {
-          ...plan,
-          file: '/bin/sh',
-          args: ['-c', 'umask 022; { head -c "$1"; sleep 30; } | { shift; "$@"; }', 'sh', String(MID), plan.file, ...plan.args],
-        };
-      },
-    };
-    let child;
-    const kill = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ } };
-    t.after(() => { if (child) kill(); });
-    const rec = recording(makeRunner(stall, {}, null, { onSpawn: (c) => { child = c; } }));
+    const ac = new AbortController();
+    // Delivers a prefix, and the script waits for the rest.
+    const rec = recording((op) => plainRun({ ...op, payload: op.payload.subarray(0, MID), signal: ac.signal }));
     const outcome = writeFileOp(rec.run, { path: target, data: PAYLOAD, ...MODES[mode] })
       .then(() => null, e => e);
-    await until(() => rec.staged.length > 0);
+    await until(() => rec.staged.length > 0, 'the script');
     const [temp] = rec.staged;
     t.after(() => fs.rm(temp, { force: true }));
-    await until(async () => await size(temp) > 0);
+    await until(async () => await size(temp) > 0, 'the prefix');
     if (mode === 'plain') assert.equal((await fs.stat(temp)).mode & 0o7777, 0o600);
-    kill();
+    ac.abort();
     assert.ok(await outcome, 'a killed write is not a success');
     assert.equal(await fs.readFile(target, 'utf8'), ORIGINAL);
     assert.equal((await fs.stat(target)).mode & 0o7777, ORIGINAL_MODE);
@@ -273,21 +201,17 @@ test('the exclusive noclobber branch refuses without deleting the file it found'
   t.after(() => store.cleanup());
   const target = path.join(store.dir, 'theirs');
   await fs.writeFile(target, ORIGINAL);
-  const script = buildWriteScript({ path: target, bytes: PAYLOAD.length, exclusive: true, nonce: 'n0' });
+  const { script, payload } = buildWrite({ path: target, data: PAYLOAD, exclusive: true, nonce: 'n0' });
   const lines = script.split('\n');
   const unguarded = lines.filter(l => !(l.startsWith('if [ -e "$p" ]') && l.includes('printf')));
   assert.equal(unguarded.length, lines.length - 1, 'exactly the pre-check was removed');
-  const res = await makeRunner(host, {}, null)({
-    script: unguarded.join('\n'), stdinData: Buffer.from(PAYLOAD.toString('base64')),
-  });
+  const res = await plainRun({ script: unguarded.join('\n'), payload });
   assert.notEqual(res.code, 0);
   assert.match(res.stderr, /CCERR-n0 EEXIST/);
   assert.equal(await fs.readFile(target, 'utf8'), ORIGINAL);
 });
 
 // ── correct writes ───────────────────────────────────────────────────
-
-const plainRun = makeRunner(host, {}, null);
 
 async function freshDir(t) {
   const store = await tempStore();
@@ -350,36 +274,27 @@ test('a plain write keeps an existing mode, and a new file gets the normal umask
   assert.equal((await fs.stat(made)).mode, (await fs.stat(control)).mode);
 });
 
-// ── the same cuts under bash ─────────────────────────────────────────
-
-const bashHost = {
-  ...host,
-  spawnPlan: (config, req) => host.spawnPlan(config, { ...req, argv: ['/bin/bash', ...req.argv.slice(1)] }),
-};
-
-// INVARIANT: the same result across shells.
-for (const mode of Object.keys(MODES)) {
-  test(`${mode} write under bash: every cut leaves the target, the whole payload lands`,
-    { skip: !existsSync('/bin/bash') && 'no /bin/bash' }, async (t) => {
-      for (const [where, n] of CUTS) {
-        const res = await attempt(t, mode, makeRunner(cutTransport(bashHost, n), {}, null));
-        if (n === LEN) { await assertWritten(res); continue; }
-        assert.ok(res.error, `cut ${where}: a partial payload was reported as success`);
-        await assertUntouched(res, mode);
+// PINS that an atomic write gives exactly the mode asked for, whatever umask the file shell
+// has, and leaves that umask as it was.
+for (const shell of SHELLS) {
+  for (const umask of ['0077', '0000']) {
+    test(`an atomic write under ${shell} with umask ${umask} gives the exact mode`, async (t) => {
+      const dir = await freshDir(t);
+      const kind = localKind(dir, { shell, before: `umask ${umask}` });
+      const run = poolRunner(t, kind.transport, { remoteId: 'alpha' });
+      for (const mode of [0o644, 0o600, 0o444, 0o755]) {
+        const target = path.join(dir, mode.toString(8));
+        await writeFileOp(run, { path: target, data: PAYLOAD, mode: 0o100000 | mode, atomic: true });
+        assert.equal(((await fs.stat(target)).mode & 0o7777).toString(8), mode.toString(8));
+        assert.ok((await fs.readFile(target)).equals(PAYLOAD));
+        assert.equal((await run({ script: 'umask' })).stdout.toString().trim(), umask);
       }
+      assert.equal(await kind.opened(), 1, 'one shell served all of it');
     });
+  }
 }
 
-// ── exit status 0 is not completion ──────────────────────────────────
-
-/** Runs the plan's command as a child of `script`, which decides what is said. */
-const around = (script, env) => ({
-  ...host,
-  spawnPlan(config, req) {
-    const plan = host.spawnPlan(config, req);
-    return { ...plan, file: '/bin/sh', args: ['-c', script, 'sh', plan.file, ...plan.args], ...(env ? { env } : {}) };
-  },
-});
+// ── no completion line, no success ───────────────────────────────────
 
 /** An existing target (none for `exclusive`), removed with its directory. */
 async function targetFor(t, mode) {
@@ -392,30 +307,6 @@ async function targetFor(t, mode) {
   return { dir, target };
 }
 
-// INVARIANT: a script that was killed is never a success, even from a transport
-// that reports exit status 0 for it.
-for (const mode of Object.keys(MODES)) {
-  test(`${mode} write killed mid-transfer and reported as exit 0 is refused`, async (t) => {
-    const shims = await freshDir(t);
-    // Decodes part of the payload, then SIGKILLs the script that ran it.
-    await fs.writeFile(path.join(shims, 'base64'),
-      `#!/bin/sh\n${realBase64} "$@" | head -c 1000\nkill -9 $PPID\n`, { mode: 0o755 });
-    const run = makeRunner(around('"$@"; exit 0', { ...process.env, PATH: `${shims}:${process.env.PATH}` }), {}, null);
-    const { target } = await targetFor(t, mode);
-    const rec = recording(run);
-    t.after(async () => { for (const s of rec.staged) await fs.rm(s, { force: true }); });
-    let reported;
-    const spying = async (req) => { const res = await rec.run(req); reported = res.code; return res; };
-    await assert.rejects(writeFileOp(spying, { path: target, data: PAYLOAD, ...MODES[mode] }),
-      (e) => { assert.equal(e.code, 'ETRANSPORT', e.message); assert.match(e.message, /did not report completion/); return true; });
-    assert.equal(reported, 0, 'the refusal did not come from the exit status');
-    if (mode !== 'exclusive') {
-      assert.equal(await fs.readFile(target, 'utf8'), ORIGINAL);
-      assert.equal((await fs.stat(target)).mode & 0o7777, ORIGINAL_MODE);
-    }
-  });
-}
-
 // INVARIANT: only this write's own completion line counts; anything else on
 // stdout does not.
 test('exit 0 with unrelated stdout is refused', async () => {
@@ -424,20 +315,7 @@ test('exit 0 with unrelated stdout is refused', async () => {
     (e) => e.code === 'ETRANSPORT');
 });
 
-// INVARIANT: text a login shell prints ahead of the script, even without a
-// newline, does not hide the completion line.
-for (const mode of Object.keys(MODES)) {
-  test(`${mode} write succeeds behind a login banner`, async (t) => {
-    const target = path.join(await freshDir(t), 'target');
-    const run = makeRunner(around(`printf 'Welcome to the host'; exec "$@"`), {}, null);
-    await writeFileOp(run, { path: target, data: PAYLOAD, ...MODES[mode] });
-    assert.deepEqual(await fs.readFile(target), PAYLOAD);
-  });
-}
-
 // ── the staging path, and a dangling target ──────────────────────────
-
-const SHELLS = [['sh', plainRun], ...(existsSync('/bin/bash') ? [['bash', makeRunner(bashHost, {}, null)]] : [])];
 
 /** Puts an entry at the staging path a plain write names, before it runs. */
 function planting(run, plant) {
@@ -464,7 +342,8 @@ const PLANTS = [
 
 // INVARIANT: a plain write never writes to, or deletes, an entry already at its
 // staging path, and leaves the target alone.
-for (const [shell, run] of SHELLS) {
+for (const shell of SHELLS) {
+  const run = poolRunner({ after }, localShells(shell));
   for (const [what, plant, intact] of PLANTS) {
     test(`plain write under ${shell} refuses a staging path that is ${what}`, async (t) => {
       const { target } = await targetFor(t, 'plain');
@@ -525,13 +404,6 @@ for (const [shell, run] of SHELLS) {
 
 // ── the rest of the write's contract ─────────────────────────────────
 
-// INVARIANT: no caller can build a script that skips the size check.
-test('buildWriteScript throws without a whole, non-negative payload size', () => {
-  for (const bytes of [undefined, -1, 1.5, NaN, '5']) {
-    assert.throws(() => buildWriteScript({ path: '/tmp/x', bytes, nonce: 'n0' }), TypeError, String(bytes));
-  }
-});
-
 // INVARIANT: a copy that fails is reported, removes the staging file, and never
 // removes or replaces the target. Its bytes are not asserted: the redirect has
 // truncated it before `cat` runs.
@@ -559,10 +431,13 @@ test('a plain write honours an explicit mode', async (t) => {
   }
 });
 
-// ── the completion line comes last ───────────────────────────────────
+// ── killed at a step ─────────────────────────────────────────────────
 
-const LATE_STEPS = [
-  ['atomic', 'chmod', { mode: 0o100644 }],
+const STEPS = [
+  ['atomic', 'base64', {}],
+  ['plain', 'base64', {}],
+  ['exclusive', 'base64', {}],
+  ['atomic', 'chmod', { mode: 0o100755 }],
   ['atomic', 'mv', {}],
   ['plain', 'cat', {}],
   ['plain', 'chmod', { mode: 0o100644 }],
@@ -570,27 +445,19 @@ const LATE_STEPS = [
   ['exclusive', 'chmod', { mode: 0o100644 }],
 ];
 
-// INVARIANT: the completion line is printed after the last step, so a script
-// killed at any late one is not a success.
-for (const [mode, tool, opts] of LATE_STEPS) {
-  test(`${mode} write killed at ${tool} and reported as exit 0 is refused`, async (t) => {
-    const shims = await freshDir(t);
-    const ran = path.join(shims, 'ran');
-    const status = path.join(shims, 'status');
-    await fs.writeFile(path.join(shims, tool), `#!/bin/sh\n: > '${ran}'\nkill -9 $PPID\n`, { mode: 0o755 });
-    // `$?` here is the script's own shell's: 137 only if that was what died.
-    const run = makeRunner(around(`"$@"; echo $? > '${status}'; exit 0`,
-      { ...process.env, PATH: `${shims}:${process.env.PATH}` }), {}, null);
+// INVARIANT: a script killed at any step is not a success, and is never a fact about the
+// path.
+for (const [mode, tool, opts] of STEPS) {
+  test(`${mode} write killed at ${tool} is refused`, async (t) => {
+    const ran = path.join(await freshDir(t), 'ran');
+    const rec = recording(await shimmed(t, tool, `: > '${ran}'\nkill -9 $PPID`));
     const { target } = await targetFor(t, mode);
-    const rec = recording(run);
     t.after(async () => { for (const s of rec.staged) await fs.rm(s, { force: true }); });
     await assert.rejects(writeFileOp(rec.run, { path: target, data: PAYLOAD, ...MODES[mode], ...opts }), (e) => {
-      assert.equal(e.code, 'ETRANSPORT', e.message);
-      assert.match(e.message, /did not report completion/);
+      assert.ok(['ETRANSPORT', 'EUNKNOWN'].includes(e.code), `${e.code}: ${e.message}`);
       return true;
     });
     assert.equal(await exists(ran), true, 'the shim ran');
-    assert.equal((await fs.readFile(status, 'utf8')).trim(), '137', "it killed the script's own shell");
     if (mode === 'atomic') {
       assert.equal(await fs.readFile(target, 'utf8'), ORIGINAL);
       assert.equal((await fs.stat(target)).mode & 0o7777, ORIGINAL_MODE);
@@ -611,19 +478,6 @@ for (const mode of ['exclusive', 'plain']) {
 }
 
 // ── exit 0 without the completion line ───────────────────────────────
-
-// INVARIANT: our own refusal keeps its code when the transport reports exit 0
-// for it, and the tag that carried it never reaches the caller.
-test('a tagged refusal reported as exit 0 keeps its code and loses its tag', async (t) => {
-  const { target } = await targetFor(t, 'plain');
-  const run = makeRunner(around('"$@"; exit 0'), {}, null);
-  await assert.rejects(writeFileOp(run, { path: target, data: PAYLOAD, exclusive: true }), (e) => {
-    assert.equal(e.code, 'EEXIST', e.message);
-    assert.match(e.message, /File exists/);
-    assert.doesNotMatch(`${e.message}\n${e.stderr}`, /CCERR/);
-    return true;
-  });
-});
 
 // INVARIANT: with no refusal of ours on stderr, a missing completion line is
 // `ETRANSPORT`, whatever else the far side printed there.

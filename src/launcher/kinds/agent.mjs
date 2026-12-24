@@ -34,7 +34,7 @@ export const KIND_META = {
   // answers null for this and still throws for a kind that forgot the key.
   identityField: null,
   mirrorByDefault: true,
-  // THIS KIND OFFERS `channelPlan` (see docker.mjs's flag).
+  // See docker.mjs's flag.
   channelPool: true,
   configFields: [
     {
@@ -132,13 +132,18 @@ export function createAgentTransport() {
       return { file: process.execPath, args, env: undefined, detached: false, client: true };
     },
 
-    // INVARIANT per (remote, secret): no cwd, no token. A channel op carries its
-    // token as its own env prefix (channel.mjs).
-    channelPlan(config, { remoteId = null } = {}) {
-      const args = [...bridgeHead(config, remoteId, '/'), '--stdin'];
-      if (remoteId !== null) args.push('--env', `CC_REMOTE=${remoteId}`);
-      args.push('--', '/bin/sh');
-      return { file: process.execPath, args };
+    fileShells(config, { remoteId = null } = {}) {
+      return {
+        plan: (token) => ({
+          file: process.execPath,
+          args: [
+            ...bridgeHead(config, remoteId, '/'), '--stdin',
+            ...(remoteId !== null ? ['--env', `CC_REMOTE=${remoteId}`] : []),
+            '--env', `${TOKEN_VAR}=${token}`,
+            '--', '/bin/sh',
+          ],
+        }),
+      };
     },
 
     // The agent is the far parent, so the trampoline can `exec` the program:

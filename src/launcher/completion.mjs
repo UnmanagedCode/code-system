@@ -129,9 +129,6 @@ export class Completion {
   }
 }
 
-/** Stands in for the marks of a command whose connection failed before it was sent. */
-export const unsent = (stderr) => ({ started: false, sawStdout: false, code: null, before: stderr });
-
 const lastLine = (text) => text.replace(/\r/g, '').trim().split('\n').at(-1).trim();
 
 const lost = () => ({
@@ -142,10 +139,10 @@ const lost = () => ({
 
 /**
  * How a command that nobody on this side stopped has ended. One for an `exec` frame
- * (session.mjs) and for a file operation (run.mjs).
+ * (session.mjs) and for the baseline probe (run.mjs).
  *
  * @param {object} o
- * @param {Completion|ReturnType<typeof unsent>|null} o.marks  null when the far side prints none
+ * @param {Completion|null} o.marks  null when the far side prints none
  * @param {boolean} o.client  the child is a transport's client, so a signal that killed
  *   it says nothing about the command
  * @param {((res:object) => {code:string, message:string, stderr?:string, reason?:string}|null)|undefined} o.classify

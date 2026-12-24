@@ -25,7 +25,6 @@ import { shellQuote } from '../src/launcher/fileops.mjs';
 import { safeKill, stubSshCli as stubSsh, unmarked } from './helpers.mjs';
 import { stubWindowsSsh } from './windowsSsh.mjs';
 import { PROBE_SCRIPT, probeBaseline } from '../src/baseline.mjs';
-import { readFileOp, writeFileOp } from '../src/launcher/fileops.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import { ptyTrampolineArgv } from '../src/launcher/kinds/ptyscript.mjs';
 import { reapScriptFor } from '../src/launcher/kinds/reapscript.mjs';
@@ -74,7 +73,7 @@ const RUN_SCRIPT = 'trap : HUP INT QUIT TERM; printf "\\001CC%s+" "$1" >&2; { if
   + ' 3>&2 2>/dev/null; printf "\\001CC%s-%s;" "$1" "$2" 2>/dev/null; printf "\\001CC%s-%s;" "$1" "$2" >&2; exit "$2"';
 const runWire = (dir, rest) => ` ${['/bin/sh', '-c', RUN_SCRIPT, 'sh', 'ab12', dir, ...rest].map(shellQuote).join(' ')}`;
 
-// The held channel's cwd trampoline, byte for byte. Hard-coded rather than imported so
+// A file shell's cwd trampoline, byte for byte. Hard-coded rather than imported so
 // any drift in the shipped script reds the whole-argv test.
 const CHDIR_SCRIPT = '[ -n "$1" ] && cd -P -- "$1" 2>/dev/null || { printf "code-system: cannot change'
   + ' directory to %s: %s\\n" "$1" "$(cd -P -- "$1" 2>&1)" >&2; exit 125; }; shift; exec /usr/bin/env "$@"';
@@ -630,18 +629,18 @@ test('a nested ssh that is refused is the command\'s own exit; our own refusal i
   await withTmpdir(t);
   const refusal = 'me@inner: Permission denied (publickey).';
   const far = await stubWindowsSsh(t, { windows: false });
-  const run = (cli) => makeRunner(createSshTransport({ cli }), CONFIG, 'r1', { loginShell: 'posix' });
-  const nested = await run(far.cli)({ script: `echo '${refusal}' >&2; exit 255` });
+  const run = (cli, script) => makeRunner(createSshTransport({ cli }), CONFIG, 'r1')({ script, loginShell: 'posix' });
+  const nested = await run(far.cli, `echo '${refusal}' >&2; exit 255`);
   assert.deepEqual([nested.code, nested.stderr], [255, `${refusal}\n`]);
 
   const refused = await stubSsh(t, { execStdout: '', execExit: 255, execStderr: `${refusal}\n` });
-  const own = await run(refused.cli)({ script: 'true' }).catch(e => e);
+  const own = await run(refused.cli, 'true').catch(e => e);
   assert.equal(own.code, 'EUNKNOWN');
   assert.match(own.message, /could not authenticate/);
 });
 
 // PINS: each row of the classifier is read on its own side of the start mark only, and on
-// both where nobody knows (a channel's open, the relay, a terminal).
+// both where nobody knows (a file shell, the relay, a terminal).
 test('classifyFailure: a row is read only on its own side of the start', () => {
   const before = [
     { code: 255, stderr: 'ssh: Could not resolve hostname x: Name or service not known\n' },
@@ -673,27 +672,6 @@ test('spawnPlan: a leading-dash argv[0] lands after env\'s terminator', async (t
 });
 
 // ── U9: the `exclusive` guards, both of them ─────────────────────────
-
-// PINS that BOTH guards survive. The `[ -e "$p" ]` pre-check is a plain `test`
-// that no shell can ignore, so it already prevents the routine truncating-write
-// outcome; what `set -C` uniquely buys is the CHECK-THEN-ACT RACE — a file
-// created between the pre-check and the redirect. Dropping either leaves the
-// other looking sufficient, which is why both are asserted here.
-//
-// This is `fileops.mjs`'s shared code, inherited by this kind unchanged; the
-// residual exposure (that race, on a target shell ignoring noclobber) is
-// documented in docs/protocol.md → "What `exclusive` does and does not
-// guarantee".
-test('the inherited exclusive write keeps BOTH its pre-check and its `set -C`', async () => {
-  const { buildWriteScript } = await import('../src/launcher/fileops.mjs');
-  const script = buildWriteScript({ bytes: 1, path: '/tmp/x', exclusive: true, nonce: 'abc123' });
-  assert.match(script, /if \[ -e "\$p" \]/, 'the pre-check no shell can ignore');
-  assert.match(script, /^set -C$/m, 'and the noclobber guard that closes the race');
-  assert.ok(script.indexOf('set -C') < script.indexOf('} > "$p"'),
-    'the guard must precede the redirect it protects');
-  // Not shell-wide in the plain branch, or every plain write would refuse.
-  assert.doesNotMatch(buildWriteScript({ bytes: 1, path: '/tmp/x', nonce: 'abc123' }), /^set -C$/m);
-});
 
 // ── U12: classifyFailure ─────────────────────────────────────────────
 
@@ -1883,32 +1861,23 @@ test('reap: its remote command does not begin with a single quote and round-trip
   }
 });
 
-// PINS that file ops and the baseline probe reach ssh through spawnPlan (via
-// run.mjs) and so inherit the invariant, with the words they intend.
-test('file ops and the baseline probe reach ssh through the same builder', async (t) => {
+// PINS that the baseline probe reaches ssh through spawnPlan (via run.mjs) and so
+// inherits the invariant, with the words it intends.
+test('the baseline probe reaches ssh through the builder of an exec', async (t) => {
   await withTmpdir(t);
   const stub = await captureSsh(t);
-  const tr = createSshTransport({ cli: stub.cli });
-  await probeBaseline(tr, { remoteId: 'r1', config: CONFIG }, null);
-  const run = makeRunner(tr, CONFIG, 'r1', { loginShell: 'posix' });
-  await readFileOp(run, { path: '/x' }).catch(() => {});
-  await writeFileOp(run, { path: '/x', data: Buffer.from('hi') }).catch(() => {});
-  const all = await stub.captured();
-  assert.equal(all.length, 3, 'one ssh invocation per op');
+  await probeBaseline(createSshTransport({ cli: stub.cli }), { remoteId: 'r1', config: CONFIG }, null);
+  const [s] = await stub.captured();
   const head = ['/bin/sh', '-c', RUN_SCRIPT, 'sh'];
-  all.forEach((s, i) => {
-    assert.notEqual(s[0], "'");
-    // The probe always asks as if nothing were known, behind the cmd.exe guard.
-    const w = shellTokens(i === 0 ? s.slice(s.indexOf('\n') + 1) : s);
-    assert.deepEqual(w.slice(0, 4), head);
-    assert.deepEqual(w.slice(5, 8), ['/', '--', 'CC_REMOTE=r1']);
-    assert.match(w[8], /^CC_EXEC_TOKEN=./);
-    // The command can read its token, and must not be able to print a mark with it.
-    assert.ok(w[4].length > 0 && !w[8].includes(w[4]));
-    assert.deepEqual(w.slice(9, 11), ['/bin/sh', '-c']);
-    if (i === 0) assert.equal(w[11], PROBE_SCRIPT);
-  });
-  assert.equal(new Set(all.map((s, i) => shellTokens(i === 0 ? s.slice(s.indexOf('\n') + 1) : s)[4])).size, 3, 'a nonce per op');
+  assert.notEqual(s[0], "'");
+  // It always asks as if nothing were known, behind the cmd.exe guard.
+  const w = shellTokens(s.slice(s.indexOf('\n') + 1));
+  assert.deepEqual(w.slice(0, 4), head);
+  assert.deepEqual(w.slice(5, 8), ['/', '--', 'CC_REMOTE=r1']);
+  assert.match(w[8], /^CC_EXEC_TOKEN=./);
+  // The command can read its token, and must not be able to print a mark with it.
+  assert.ok(w[4].length > 0 && !w[8].includes(w[4]));
+  assert.deepEqual(w.slice(9), ['/bin/sh', '-c', PROBE_SCRIPT]);
 });
 
 // PINS quoting safety on the exec path: hostile argv survives the real
@@ -1946,70 +1915,57 @@ test('spawnPlan: a long command to a host known not to be Windows is the plain a
   }
 });
 
-// ── the held-open channel: channelPlan ───────────────────────────────
+// ── file shells ─────────────────────────────────────────────────────
 
-const channelPlan = (config = CONFIG, ctx = { remoteId: 'r1' }, env) =>
-  createSshTransport({ cli: ['ssh', '-F', '/cfg'], ...(env ? { env } : {}) }).channelPlan(config, { loginShell: 'posix', ...ctx });
+const shellPlan = (config = CONFIG, { remoteId = 'r1', env } = {}) =>
+  createSshTransport({ cli: ['ssh', '-F', '/cfg'], ...(env ? { env } : {}) }).fileShells(config, { remoteId, loginShell: 'posix' }).plan('tok');
 
-// The channel's remote command: the trampoline at `/`, then the held shell.
+// The remote command: the trampoline at `/`, then the shell.
 const heldShell = (...assignments) => wire('/', ['--', ...assignments, '/bin/sh']);
 
-// PINS the whole channel argv: a connection of its own (never a session on the
-// master), no tty, one remote element that starts with a space, CC_REMOTE and no
-// per-op token, and nothing per-op that would split the pool's buckets.
-test('channelPlan: the whole argv, its own connection, CC_REMOTE and no token', () => {
-  const p = channelPlan();
+// PINS the whole argv: a session on a connection that is not the commands' one and that
+// may not log in by itself, no tty, one remote element, the remote and the reap's token.
+test('fileShells: the whole argv', () => {
+  const p = shellPlan();
   assert.equal(p.file, 'ssh');
+  const at = p.args.findIndex(a => a.startsWith('ControlPath='));
+  const socket = p.args[at].slice('ControlPath='.length);
+  assert.notEqual(socket, controlPathFor(CONFIG));
   assert.deepEqual(p.args, [
     '-F', '/cfg', '-T',
     '-o', 'BatchMode=yes',
     '-o', 'StrictHostKeyChecking=accept-new',
     '-o', 'ConnectTimeout=5',
-    '-o', 'ControlPath=none',
+    '-o', `ControlPath=${socket}`,
     '-o', 'ControlMaster=no',
     '-o', 'ControlPersist=600',
-    '--', DEST, heldShell('CC_REMOTE=r1'),
+    '-o', 'ProxyCommand=false',
+    '--', DEST, heldShell('CC_REMOTE=r1', 'CC_EXEC_TOKEN=tok'),
   ]);
   assert.equal(p.env, undefined);
-  assert.equal(p.probeIdle, true);
-  assert.equal(p.serialOpen, true);
-  assert.ok(Number.isInteger(p.maxPayloadBytes) && p.maxPayloadBytes > 0);
-  assert.equal(channelPlan(CONFIG, { remoteId: null }).args.at(-1), heldShell(), 'unrouted');
-  assert.equal(JSON.stringify(p).includes('CC_EXEC_TOKEN'), false);
+  assert.equal(shellPlan(CONFIG, { remoteId: null }).args.at(-1), heldShell('CC_EXEC_TOKEN=tok'), 'unrouted');
 });
 
-// PINS that each credential reaches a channel as it reaches every other
-// invocation, and that a password is only ever in the client's environment.
-test('channelPlan: password, key and port remotes', () => {
-  const env = { PATH: '/usr/bin' };
-  const pw = channelPlan({ ...CONFIG, password: 'pw with $x' }, { remoteId: 'r1' }, env);
+// PINS that each credential reaches a shell as it reaches every other invocation, and
+// that a password is only ever in the client's environment.
+test('fileShells: password, key and port remotes', () => {
+  const pw = shellPlan({ ...CONFIG, password: 'pw with $x' }, { env: { PATH: '/usr/bin' } });
   assert.equal(pw.env.CODE_SYSTEM_SSH_PASSWORD, 'pw with $x');
   assert.equal(pw.env.SSH_ASKPASS_REQUIRE, 'force');
   assert.ok(pw.args.includes('BatchMode=no'));
   assert.ok(pw.args.includes('NumberOfPasswordPrompts=1'));
   assert.equal(JSON.stringify(pw.args).includes('pw with'), false);
-  const key = channelPlan({ ...CONFIG, identityFile: '/k/id' });
+  const key = shellPlan({ ...CONFIG, identityFile: '/k/id' });
   assert.ok(runIndex(key.args, ['-i', '/k/id']) !== -1);
   assert.ok(key.args.includes('IdentitiesOnly=yes'));
-  const port = channelPlan({ ...CONFIG, port: 2222 });
+  const port = shellPlan({ ...CONFIG, port: 2222 });
   assert.ok(runIndex(port.args, ['-p', '2222']) !== -1);
 });
 
-// PINS what the far login shell makes of the remote string: the held shell
-// starts at `/`, knows its remote, and reads commands from its stdin.
-test('channelPlan: the remote string, through a real shell, holds a shell at / that knows its remote', () => {
-  const run = spawnSync('/bin/sh', ['-c', channelPlan().args.at(-1)],
-    { input: 'pwd; printf "%s\\n" "$CC_REMOTE"\n', encoding: 'utf8', cwd: os.tmpdir() });
+// PINS what the far login shell makes of the remote string.
+test('fileShells: the remote string, through a real shell, is a shell at / that knows its remote', () => {
+  const run = spawnSync('/bin/sh', ['-c', shellPlan().args.at(-1)],
+    { input: 'pwd; printf "%s\\n" "$CC_REMOTE" "$CC_EXEC_TOKEN"\n', encoding: 'utf8', cwd: os.tmpdir() });
   assert.equal(run.status, 0, run.stderr);
-  assert.equal(run.stdout, '/\nr1\n');
-});
-
-// PINS what a refused login is held for: the account and how it is dialled,
-// never the remote's id, and no password in clear.
-test('channelPlan: login names the account and credential, not the card', () => {
-  const of = (over = {}, remoteId = 'r1') => channelPlan({ ...CONFIG, ...over }, { remoteId }, {}).login;
-  assert.equal(of(), of({}, 'another'));
-  const others = [{ host: 'other' }, { user: 'other' }, { port: 2222 }, { identityFile: '/k/id' }, { password: 'one' }, { password: 'two' }];
-  assert.equal(new Set([of(), ...others.map(o => of(o))]).size, others.length + 1);
-  assert.doesNotMatch(of({ password: 'hunter2' }), /hunter2/);
+  assert.equal(run.stdout, '/\nr1\ntok\n');
 });

@@ -14,10 +14,12 @@ import path from 'node:path';
 import { assertCutWritesLeaveTarget } from './cutRows.mjs';
 import { cutOutputTransport, cutTransport } from './cutTransport.mjs';
 import { Launcher, safeKill, writeRecord } from './helpers.mjs';
+import { answered, assertCancelsLeaveNothing } from './liveShells.mjs';
 import { assertUnfinishedReadsRefused } from './readRows.mjs';
+import { poolRunner } from './shellFixture.mjs';
 import {
   BRIDGE, NEEDS_PYTHON, agentEnv, agentRecord, agentStore, agentWorld, alive, connected, newSecret,
-  startAgent, startBroker, status, waitFor,
+  pidsWithEnv, startAgent, startBroker, status, waitFor,
 } from './agentFixture.mjs';
 import { keyIdOf } from '../src/agent/protocol.mjs';
 import { MAX_FILE_BYTES, CHUNK_BYTES } from '../src/launcher/protocol.mjs';
@@ -26,7 +28,7 @@ const skip = NEEDS_PYTHON;
 const E = ['env', 'LC_ALL=C'];
 
 async function launcher(t, store, extra = {}) {
-  const l = new Launcher(['--kind', 'agent'], { ...agentEnv(store), CODE_SYSTEM_CHANNEL: '0', ...extra });
+  const l = new Launcher(['--kind', 'agent'], { ...agentEnv(store), ...extra });
   t.after(() => l.kill());
   await l.hello();
   return l;
@@ -208,7 +210,7 @@ test('a bridge killed under an exec is ETRANSPORT, and the far process is reaped
 // PINS the same for a file operation: a write whose bridge is killed is not the far
 // tools' failure.
 test('a bridge killed mid-write is ETRANSPORT', { skip }, async (t) => {
-  const w = await agentWorld(t);
+  const w = await agentWorld(t, { remoteId: `cut-write-${process.pid}` });
   const l = await launcher(t, w.store);
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-e2e-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
@@ -219,9 +221,10 @@ test('a bridge killed mid-write is ETRANSPORT', { skip }, async (t) => {
   l.send({ type: 'data', id: 'w', seq: 0, dataB64: Buffer.from('payload').toString('base64') });
   l.send({ type: 'end', id: 'w' });
   const bridge = await waitFor(() => bridgesOf(l.pid)[0], { what: 'the bridge' });
-  const far = () => readdirSync('/proc').filter(p => /^\d+$/.test(p) && Number(p) !== bridge).some((p) => {
-    try { return readFileSync(`/proc/${p}/cmdline`, 'latin1').startsWith('/bin/sh\0-c\0') && readFileSync(`/proc/${p}/cmdline`, 'latin1').includes(fifo); } catch { return false; }
-  });
+  // The agent's file shell, and the script in it.
+  const far = () => pidsWithEnv('CC_REMOTE', w.remoteId).filter(p => {
+    try { return readFileSync(`/proc/${p}/cmdline`, 'latin1') === '/bin/sh\0'; } catch { return false; }
+  }).length > 1;
   await waitFor(far, { what: 'the far script' });
   process.kill(bridge, 'SIGKILL');
   const end = await l.waitFor(f => f.id === 'w' && ['error', 'writeFileResult'].includes(f.type), { timeoutMs: 15_000 });
@@ -349,8 +352,8 @@ for (const [name, last] of [['no trailing newline', 'printf working >&2'], ['a t
   });
 }
 
-// C2 (run.mjs path). PINS the same on the single funnel fileops and the
-// baseline probe run through: run.mjs passes the stderr tail to classifyFailure.
+// C2 (run.mjs path). PINS the same on the path the baseline
+// probe runs through: run.mjs passes the stderr tail to classifyFailure.
 test('a lost link after 2500 bytes of stderr is ETRANSPORT through run.mjs', { skip }, async (t) => {
   const w = await cutWorld(t);
   const prior = process.env.CODE_SYSTEM_STORE;
@@ -374,9 +377,8 @@ test('a write whose payload is cut leaves the target alone', { skip }, async (t)
   process.env.CODE_SYSTEM_STORE = w.store;
   t.after(() => { if (prior === undefined) delete process.env.CODE_SYSTEM_STORE; else process.env.CODE_SYSTEM_STORE = prior; });
   const { createAgentTransport } = await import('../src/launcher/kinds/agent.mjs');
-  const { makeRunner } = await import('../src/launcher/run.mjs');
   const tr = createAgentTransport();
-  const runner = (transport) => makeRunner(transport, { secret: w.secret }, w.remoteId);
+  const runner = (transport) => poolRunner(t, transport, { remoteId: w.remoteId, config: { secret: w.secret } });
   await assertCutWritesLeaveTarget(runner(tr), (n) => runner(cutTransport(tr, n)));
 });
 
@@ -388,9 +390,8 @@ test('a read that fails or is cut short is refused', { skip }, async (t) => {
   process.env.CODE_SYSTEM_STORE = w.store;
   t.after(() => { if (prior === undefined) delete process.env.CODE_SYSTEM_STORE; else process.env.CODE_SYSTEM_STORE = prior; });
   const { createAgentTransport } = await import('../src/launcher/kinds/agent.mjs');
-  const { makeRunner } = await import('../src/launcher/run.mjs');
   const tr = createAgentTransport();
-  const runner = (transport) => makeRunner(transport, { secret: w.secret }, w.remoteId);
+  const runner = (transport) => poolRunner(t, transport, { remoteId: w.remoteId, config: { secret: w.secret } });
   await assertUnfinishedReadsRefused(runner(tr), (n) => runner(cutOutputTransport(tr, n)));
 });
 
@@ -466,23 +467,28 @@ test('a rotated secret drops the stale session and ops are ENOREMOTE', { skip },
   assert.equal(st.lastRefusal.reason, 'wrong-secret', 'the agent still on the old secret is refused');
 });
 
-// PINS the channel arm: cc's derivations ride the held-open far shell.
-test('with the channel on, derivations ride it (census > 0)', { skip }, async (t) => {
+// PINS that marked commands share a file shell: one bridge carries them all.
+test('marked commands share one bridge', { skip }, async (t) => {
   const w = await agentWorld(t);
-  const l = await launcher(t, w.store, { CODE_SYSTEM_CHANNEL: '1' });
+  const l = await launcher(t, w.store);
+  const bridges = new Set();
   for (let i = 0; i < 12; i++) {
-    l.send({ type: 'exec', id: `d${i}`, remoteId: w.remoteId, cwd: '/', stdin: 'ignore', argv: [...E, 'realpath', '-e', '--', '/tmp'] });
-    const end = await settled(l, `d${i}`);
-    assert.equal(end.code, 0);
+    exec(l, `d${i}`, w.remoteId, { cwd: '/', argv: [...E, 'realpath', '-e', '--', '/tmp'], fileOp: true });
+    assert.equal((await answered(l, `d${i}`)).code, 0);
     assert.equal(textOf(l, `d${i}`), `${await fs.realpath('/tmp')}\n`);
+    for (const pid of bridgesOf(l.pid)) bridges.add(pid);
   }
-  l.closeStdin();
-  await l.exited;
-  const m = /channel carried (\d+) of (\d+) admitted ops/.exec(l.stderr);
-  assert.ok(m, l.stderr);
-  assert.ok(Number(m[1]) > 0, m[0]);
+  assert.equal(bridges.size, 1);
 });
 
+test('a running read, write, list and marked command each leave nothing once cancelled', { skip }, async (t) => {
+  // This machine is the target, so the remote's name tells its processes from others'.
+  const w = await agentWorld(t, { remoteId: `cancel-${process.pid}` });
+  const l = await launcher(t, w.store);
+  await assertCancelsLeaveNothing(l, w.remoteId, (script) => new Promise((resolve, reject) => {
+    execFile('/bin/sh', ['-c', script], (e, stdout) => (e ? reject(e) : resolve(stdout)));
+  }));
+});
 
 // Invariant: an agent remote is never asked its OS: a stored `/` with no verdict
 // goes out as stored, with the agent offline and online, and nothing runs on it.

@@ -12,16 +12,13 @@ import {
   CHUNK_BYTES, DEFAULT_KILL_GRACE_MS, MAX_FILE_BYTES, PROTOCOL_VERSION,
   REQUEST_FRAMES, classifySpawnError,
 } from './protocol.mjs';
-import { admits, derivedCommand } from './admission.mjs';
-import { Completion, unsent, verdict } from './completion.mjs';
+import { Completion, verdict } from './completion.mjs';
 import { makeNonce, readFileOp, shellQuote, writeFileOp } from './fileops.mjs';
-import { feedStdin, makeRunner, stdinFor } from './run.mjs';
-import { isWindows } from './hostos.mjs';
+import { listEntries } from './list.mjs';
+import { createPools } from './pool.mjs';
+import { feedHead, stdinFor } from './run.mjs';
 import { Terminals } from './terminal.mjs';
 import { withinRoot } from './remotes.mjs';
-import { completeRootListing } from './rootlisting.mjs';
-import { NOT_GIT_BASH, shortRead, shortWrite } from './fileforms.mjs';
-import { shortReadDirs, shortRootReadDir } from './listingforms.mjs';
 
 // THE ONE CWD A FENCE MUST NOT REFUSE, and it is cc's placeholder, not a
 // location: every derived operation (`stat`, `readDir`, `realpath`, `mkdir`,
@@ -45,46 +42,16 @@ const HEAD_BYTES = 512;
 
 const tailOf = (prev, b) => (prev + b.toString('utf8')).slice(-HEAD_BYTES);
 
-// THE TWO DIAGNOSTIC LINES A BOUND RUN READS BACK, and the only reason they are
-// constants: `tests/conformance-docker.mjs` matches on them to turn admission
-// drift into a red run, and it must match the text this file writes rather than
-// a copy of it.
-export const ADMISSION_DRIFT_WARNING =
-  'a derivation-shaped exec matched no admission row and took the per-op spawn path';
-export const CHANNEL_CENSUS_PREFIX = 'channel carried';
-
-// How often the periodic census line may go out. One a minute is fine enough to
-// watch a burst and coarse enough to be noise-free; a line is written only when
-// the counters changed since the last one, so an idle launcher writes nothing.
-export const CHANNEL_CENSUS_INTERVAL_MS = 60_000;
-
-/**
- * THE CENSUS LINE, the one place it is composed. `phase` is `interim` (the
- * periodic line) or `final` (the shutdown line). The format is documented in
- * docs/architecture.md → "The channel census line", and read back by
- * tests/launcherDiagnostics.mjs.
- *
- * @param {ReturnType<import('./channel.mjs').ChannelPool['stats']> & {fellBack:number}} c
- * @param {'interim'|'final'} phase
- */
-export function censusLine(c, phase) {
-  const n = (v) => (v === Infinity ? 'inf' : String(v));
-  return `code-system launcher: ${CHANNEL_CENSUS_PREFIX} ${c.carried} of ${c.admitted}`
-    + ` admitted ops on ${c.channels} channels | ${phase}`
-    + ` released=${n(c.released)} waited=${n(c.waited)} expired=${n(c.expired)} withdrawn=${n(c.withdrawn)}`
-    + ` open_failed=${n(c.openFailed)} idle_closed=${n(c.idleClosed)} live=${n(c.live)} peak=${n(c.peak)}`
-    + ` queued=${n(c.queued)} wait_p50_ms=${n(c.waitP50Ms)} wait_p95_ms=${n(c.waitP95Ms)}`
-    + ` wait_max_ms=${n(c.waitMaxMs)} op_p50_ms=${n(c.opP50Ms)} op_p95_ms=${n(c.opP95Ms)}`
-    + ` fell_back=${n(c.fellBack)}`;
-}
-
 const sleep = (ms) => new Promise(r => setTimeout(r, ms).unref?.());
 
 function errMsg(e) { return e instanceof Error ? e.message : String(e); }
 
-// A remote known to be a Windows machine (kinds/index.mjs → `LoginShell`), whose file
-// operations are offered a short form.
-const onWindows = (remote) => isWindows(remote?.loginShell);
+// `bytes` as frames: one frame with all of it could breach the line ceiling.
+function* chunks(type, bytes) {
+  for (let at = 0; at < bytes.length; at += CHUNK_BYTES) {
+    yield { type, dataB64: bytes.subarray(at, at + CHUNK_BYTES).toString('base64') };
+  }
+}
 
 export class Session {
   #transport;
@@ -95,35 +62,14 @@ export class Session {
   #warn;
   #version;
   #reapDeadlineMs;
-  // The held-open channel pool, or null for a kind that offers none (and for
-  // every launcher run with CODE_SYSTEM_CHANNEL=0). Owned by main.mjs, closed
-  // here at shutdown.
-  #channels;
-  // ONE-SHOT. Admission failing closed is safe and SILENT, and this is a
-  // performance change: if cc changes one flag in a derivation, that row
-  // de-admits, every op quietly returns to the per-op spawn, and every test
-  // still passes. So the first frame that is unambiguously a cc derivation and
-  // matches no row says so, once, on the launcher's stderr — which cc keeps only
-  // a bounded tail of and prints only when the provider dies, so the bound run
-  // redirects that stream to a file of its own and reads the alarm there
-  // (tests/conformance-docker.mjs).
-  #driftWarned = false;
-  // The periodic census timer, and the snapshot its last line reported.
-  #censusTimer = null;
-  #censusLast = null;
-  // Short forms that ended in today's command (fallback.mjs).
-  #fellBack = 0;
-  // The remotes whose shell turned out not to be Git Bash, by id.
-  #notGitBash = new Set();
+  // The file shells of every remote.
+  #pools;
 
   #execs = new Map();
   #writes = new Map();
-  // id → {ac, config, handle} for an IN-FLIGHT derived file operation. It is the
-  // "is this id still live" check, the kill handle `close` needs, AND the
-  // (config, handle) pair `reap` needs: the body runs detached so one round trip
-  // does not serialise every other id, so dropping bookkeeping alone would
-  // leave the far-side command running. A file operation is as much a far-side
-  // process as an `exec` is, so it gets the same reap treatment.
+  // The operations in the file shells that cc still listens to: marked commands, reads,
+  // writes and lists. id → {ac, exec, signalled}. `ac` ends one wherever it is; the pool
+  // does the rest, reap included.
   #fileOps = new Map();
   // Every open pty exec (src/launcher/terminal.mjs).
   #terminals;
@@ -135,11 +81,10 @@ export class Session {
     // DIAGNOSTIC, never fatal and never a frame. Everything but frames goes to
     // stderr, of which cc keeps a bounded tail (MUST 1).
     warn = (msg) => { try { process.stderr.write(`${msg}\n`); } catch { /* nobody listening */ } },
-    version = '0.1.0', reapDeadlineMs = REAP_DEADLINE_MS, channels = null,
+    version = '0.1.0', reapDeadlineMs = REAP_DEADLINE_MS,
     // The probed python3 that runs the pty helper, or null when `pty` is not
     // advertised.
     ptyInterpreter = null,
-    censusIntervalMs = CHANNEL_CENSUS_INTERVAL_MS,
   }) {
     this.#transport = transport;
     this.#source = source;
@@ -149,25 +94,12 @@ export class Session {
     this.#warn = warn;
     this.#version = version;
     this.#reapDeadlineMs = reapDeadlineMs;
-    this.#channels = channels;
+    this.#pools = createPools({ transport, reap: (lost) => this.#reap(lost) });
     this.#terminals = new Terminals({
-      transport, write, warn, channels, interpreter: ptyInterpreter,
+      transport, write, warn, pools: this.#pools, interpreter: ptyInterpreter,
       reap: (config, handle) => this.#reap({ config, handle }),
     });
-    if (channels) {
-      this.#censusLast = JSON.stringify(this.#census());
-      this.#censusTimer = setInterval(() => {
-        const c = this.#census();
-        const key = JSON.stringify(c);
-        if (key === this.#censusLast) return;
-        this.#censusLast = key;
-        this.#warn(censusLine(c, 'interim'));
-      }, censusIntervalMs);
-      this.#censusTimer.unref?.();
-    }
   }
-
-  #census() { return { ...this.#channels.stats(), fellBack: this.#fellBack }; }
 
   // Frames are handled STRICTLY IN ARRIVAL ORDER. Resolving a remote is an
   // await (the store is read fresh from disk), and a `signal` for an id can
@@ -189,6 +121,13 @@ export class Session {
     this.#write({ type: 'error', ...(id ? { id } : {}), code, message, ...extra });
   }
 
+  #failWith(id, e) {
+    this.#fail(id, e?.code ?? 'EUNKNOWN', errMsg(e), {
+      ...(e?.exitCode != null ? { exitCode: e.exitCode } : {}),
+      ...(e?.stderr ? { stderr: e.stderr } : {}),
+    });
+  }
+
   async handle(f) {
     if (!this.#greeted) {
       if (f.type !== 'hello') {
@@ -201,7 +140,7 @@ export class Session {
       return;
     }
 
-    // THE ROUTING GATE, on the four REQUESTS only. Every follow-on frame is
+    // THE ROUTING GATE, on the `REQUEST_FRAMES` only. Every follow-on frame is
     // addressed by an id already bound to a remote, so re-checking one would
     // ask a question the id has already answered.
     let remote = null;
@@ -219,12 +158,12 @@ export class Session {
       // THE ROOT SCOPE. A path or a cwd belonging to another target is refused,
       // never served.
       if (remote.root) {
-        const reach = f.type === 'exec' ? f.cwd : f.path;
-        if (typeof reach === 'string'
-          && !(f.type === 'exec' && reach === PLACEHOLDER_CWD)
-          && !withinRoot(remote.root, reach)) {
+        const reached = f.type === 'exec' ? [f.cwd].filter(cwd => cwd !== PLACEHOLDER_CWD)
+          : f.type === 'listEntries' && Array.isArray(f.paths) ? f.paths.map(p => p?.path) : [f.path];
+        const outside = reached.find(p => typeof p === 'string' && !withinRoot(remote.root, p));
+        if (outside !== undefined) {
           this.#fail(String(f.id), 'EACCES',
-            `'${reach}' is not on remote '${remote.remoteId}' (rooted at '${remote.root}')`);
+            `'${outside}' is not on remote '${remote.remoteId}' (rooted at '${remote.root}')`);
           return;
         }
       }
@@ -233,6 +172,8 @@ export class Session {
     switch (f.type) {
       case 'exec':
         if (f.pty !== undefined && f.pty !== null) return this.#terminals.open(f, remote);
+        // One of cc's own short file commands (systems-protocol.md §5).
+        if (f.fileOp === true) return this.#markedExec(f, remote);
         return this.#exec(f, remote);
       // A `signal` or `detach` naming a terminal finds no exec and is dropped:
       // cc never sends either for a pty id, and §5 lets a provider ignore them.
@@ -246,6 +187,7 @@ export class Session {
       case 'writeFile': return this.#writeOpen(f, remote);
       case 'data': return this.#writeData(f);
       case 'end': return this.#writeEnd(f);
+      case 'listEntries': return this.#listEntries(f, remote);
       case 'describeRemote': return this.#describeRemote(f, remote);
       case 'listRemotes': return this.#listRemotes(f);
       // UNKNOWN TYPES ARE IGNORED — the extension point that lets the contract
@@ -295,30 +237,7 @@ export class Session {
       token,
       nonce: makeNonce(),
       loginShell: remote?.loginShell,
-      // Whether `argv` is cc's listing of `/` with the drives added.
-      drives: false,
     };
-    const verdict = admits(f);
-    // Before the routing, so a channel and the per-op spawn send the same command.
-    // Any host not known to be something else: a host that is not Windows has
-    // nothing to add.
-    if (req.argv && this.#transport.mayBeWindows === true && req.loginShell !== 'posix') {
-      const asked = req.argv;
-      try { req.argv = completeRootListing(verdict.op, asked); }
-      catch (e) { this.#fail(id, e?.code ?? 'EUNKNOWN', errMsg(e)); return; }
-      req.drives = req.argv !== asked;
-    }
-
-    // THE HELD-OPEN CHANNEL, when this frame is one of cc's own derivations.
-    // Everything else — every user command, every frame carrying a deadline or a
-    // real cwd, and `removeTree` — falls through to the per-op spawn, unchanged.
-    if (this.#channels && this.#routeToChannel(f, id, remote, req, verdict)) return;
-    this.#spawnExec(f, id, remote, req);
-  }
-
-  // The per-op spawn: an `exec` frame as its own host-side child.
-  #spawnExec(f, id, remote, req) {
-    const { stdinMode, token } = req;
     let plan;
     try { plan = this.#transport.spawnPlan(remote?.config ?? {}, req); }
     catch (e) { this.#fail(id, classifySpawnError(e), errMsg(e)); return; }
@@ -368,7 +287,7 @@ export class Session {
       killGraceMs: typeof f.killGraceMs === 'number' ? f.killGraceMs : DEFAULT_KILL_GRACE_MS,
     };
     this.#execs.set(id, state);
-    if (plan.stdinHead) feedStdin(child, { head: plan.stdinHead, end: stdinMode === 'ignore' });
+    feedHead(child, plan, { end: stdinMode === 'ignore' });
 
     const marks = plan.marked ? new Completion(req.nonce) : null;
     for (const stream of ['stdout', 'stderr']) {
@@ -438,85 +357,7 @@ export class Session {
     }
   }
 
-  /**
-   * Try to put this `exec` frame on a channel. Answers whether the pool took it.
-   *
-   * REFUSING IS THE DEFAULT: `admits` fails closed. An admitted frame the pool
-   * takes may WAIT in its bucket's queue for a free channel; the pool may later
-   * RELEASE it (`null`), and then it takes the per-op spawn exactly as a refused
-   * frame does. A queued frame that cc closes or signals is WITHDRAWN through
-   * `state.ac` — it never reaches a channel, so a command cc abandoned can never
-   * run later. Once dispatched, it is a channel op like any other.
-   */
-  #routeToChannel(f, id, remote, req, verdict) {
-    if (!verdict.ok) {
-      if (verdict.drift) this.#warnDrift(f.argv);
-      return false;
-    }
-    // NO `timer`, `killGraceMs` OR `detached`, and their absence is the
-    // admission rule showing through: a frame carrying a `timeoutMs` or a
-    // `killGraceMs` fails the envelope, so a channel op can never time out or
-    // schedule a SIGTERM→SIGKILL grace, and `detached` is read only on the
-    // spawn path this state never takes. The idle watchdog in channel.mjs is
-    // what bounds a channel op.
-    const state = {
-      // What tells every other method on this class that there is no host-side
-      // child to signal: the op lives in a shell that is already running, and
-      // the only thing that reaches it is the kind's reap relay.
-      channel: true,
-      seq: 0,
-      // Set by `#terminate`, and it is set UNCONDITIONALLY there for the same
-      // reason `docker`'s spawnPlan is never `detached`: nothing we can signal
-      // from here reaches the far side's process tree, so every result we
-      // terminated must say descendants may survive.
-      orphaned: false,
-      closed: false,
-      terminated: false,
-      head: '',
-      errHead: '',
-      errTail: '',
-      config: remote?.config ?? {},
-      handle: { pid: null, token: req.token, remoteId: remote?.remoteId ?? null, loginShell: remote?.loginShell, startedAt: Date.now() },
-      // WITHDRAWS the op while it is queued; never aborted once `dispatched`.
-      ac: new AbortController(),
-      dispatched: false,
-      // Set by `#detach`: its command must be left running, lost or not.
-      spared: false,
-      // The signal a queued op was terminated with, for its `exit` frame.
-      signalName: null,
-      release: () => this.#spawnExec(f, id, remote, req),
-    };
-    // A listing may go as its short form; `req` keeps today's command, for the
-    // op's own exec.
-    const short = verdict.op === 'readDirs' ? shortReadDirs(req.argv, { drives: req.drives })
-      : verdict.op === 'readDir' && req.drives ? shortRootReadDir(req.argv) : null;
-    const argv = short?.argv ?? req.argv;
-    // The liveness probe alone has no command of its own behind `env LC_ALL=C`.
-    const command = derivedCommand(argv);
-    const run = this.#channels.tryRun({
-      config: state.config,
-      remoteId: state.handle.remoteId,
-      maxChannels: remote?.maxChannels,
-      loginShell: remote?.loginShell,
-      ...(command ? { argv: command } : { script: argv.map(shellQuote).join(' ') }),
-      token: req.token,
-      // STREAMED, not collected: the frames go out as the bytes arrive, exactly
-      // as the spawn path's stream handlers do, so a large `readDir` is not
-      // materialised here. A short form's stdout is: it has to be translated.
-      collect: short !== null,
-      onStdout: short ? null : (b) => this.#chunk(id, state, 'stdout', b),
-      onStderr: (b) => this.#chunk(id, state, 'stderr', b),
-      signal: state.ac.signal,
-      onDispatch: () => { state.dispatched = true; },
-      onLost: () => { if (!state.spared) void this.#reap(state); },
-    });
-    if (!run) return false;
-    this.#execs.set(id, state);
-    void this.#channelSettle(id, state, run, short);
-    return true;
-  }
-
-  // One piece of an exec's output, on either path: kept for the classifier, and sent.
+  // One piece of an exec's output: kept for the classifier, and sent.
   #chunk(id, state, type, b) {
     if (b.length === 0) return;
     const head = type === 'stdout' ? 'head' : 'errHead';
@@ -527,121 +368,10 @@ export class Session {
     if (!state.closed) this.#write({ type, id, seq: state.seq++, dataB64: b.toString('base64') });
   }
 
-  // The channel's equivalent of the spawn path's `close` handler, and it answers
-  // the same three questions in the same order: is the id still ours, is this
-  // the TRANSPORT's failure or the command's, and does the far side need reaping.
-  async #channelSettle(id, state, run, short) {
-    let res = null;
-    let err = null;
-    try { res = await run; }
-    catch (e) { err = e; }
-    if (state.closed) {
-      // `close`, `detach` or shutdown got here first. They own the reap.
-      return;
-    }
-    this.#execs.delete(id);
-    const answer = !err && res !== null && short ? this.#shortAnswer(res, short) : undefined;
-    if ((!err && res === null) || answer === null) {
-      // RELEASED: the pool could not serve it, or its short form answered nothing
-      // readable, so it runs on the spawn path, which registers it under the same id.
-      state.release();
-      return;
-    }
-    // In pieces, for `MAX_LINE_BYTES`.
-    for (let at = 0; at < (answer?.length ?? 0); at += CHUNK_BYTES) {
-      this.#chunk(id, state, 'stdout', answer.subarray(at, at + CHUNK_BYTES));
-    }
-    state.closed = true;
-    if (err?.notStarted && state.terminated) {
-      // A `signal` withdrew it from the queue: nothing ran, so nothing may
-      // survive. `code 1` mirrors the spawn path's `code ?? 1` for a signalled
-      // child.
-      this.#write({ type: 'exit', id, code: 1, signal: state.signalName, timedOut: false });
-      return;
-    }
-    if (err) {
-      // THE CHANNEL DIED WITH THIS OP IN FLIGHT. `ETRANSPORT` and never a
-      // retry: cc's `#derive` reads it through `spawnErrorCode` and keeps it out
-      // of the errno classifier, which is what stops a mutating derivation that
-      // LANDED being re-run and reported as `EEXIST`.
-      this.#fail(id, err?.code ?? 'ETRANSPORT', errMsg(err));
-      return;
-    }
-    // Not consulted for an op WE killed: that failure is ours, and reading it
-    // through the transport's vocabulary could only mislabel it.
-    const end = state.terminated ? { code: res.code } : verdict({
-      marks: res.unsent ? unsent(res.stderr) : null,
-      client: false,
-      classify: (r) => this.#transport.classifyFailure?.(state.config, r),
-      code: res.code,
-      signal: null,
-      stdout: state.head,
-      stderr: state.errHead,
-      stderrTail: state.errTail,
-    });
-    if (end.error) {
-      this.#failWith(id, end.error);
-    } else {
-      this.#write({
-        type: 'exit',
-        id,
-        code: res.code,
-        signal: null,
-        timedOut: false,
-        ...(state.orphaned ? { descendantsMaySurvive: true } : {}),
-      });
-    }
-  }
-
-  #failWith(id, error) {
-    this.#fail(id, error.code, error.message, {
-      ...(error.exitCode !== null ? { exitCode: error.exitCode } : {}),
-      ...(error.stderr ? { stderr: error.stderr } : {}),
-    });
-  }
-
-  // A listing's stdout as cc knows it, or null when it has to be asked again. One that
-  // failed without falling back, killed or never started, answers its status alone.
-  #shortAnswer(res, short) {
-    const { fellBack, out } = short.parse(res.stdout);
-    if (!fellBack && res.code !== 0) return Buffer.alloc(0);
-    if (fellBack || out === null) this.#fellBack += 1;
-    return out;
-  }
-
-  // ONE LINE, ONCE PER SESSION. A frame that passes the envelope AND opens
-  // `['env','LC_ALL=C',…]` is a cc derivation by construction — nothing a user
-  // command can produce reaches that shape — so matching no row is unambiguously
-  // cc-side drift rather than "something was refused". Silent in the healthy
-  // case, and it names the file to edit.
-  #warnDrift(argv) {
-    if (this.#driftWarned) return;
-    this.#driftWarned = true;
-    this.#warn(`code-system launcher: ${ADMISSION_DRIFT_WARNING} — the table in`
-      + ` src/launcher/admission.mjs may no longer match this cc: ${JSON.stringify(argv)}`);
-  }
-
   // SIGTERM now, SIGKILL after the grace — a script that traps or ignores
   // SIGTERM would otherwise never die.
   #terminate(state, signal, group) {
     state.terminated = true;
-    // A CHANNEL OP HAS NO HOST-SIDE CHILD AT ALL. It is a command inside a shell
-    // that is already running, so there is nothing here to signal and the kill
-    // has to go the only way it can: the kind's reap relay, by this op's own
-    // token. That relay reaches the op's process tree and spares the channel
-    // shell — which is the whole reason the token rides as the command's env
-    // prefix — so the op settles with its sentinel, and the pool retires the
-    // channel if the op ended by signal.
-    //
-    // A QUEUED channel op has not run at all: it is withdrawn, and nothing is
-    // reaped. A DISPATCHED one is never aborted.
-    if (state.channel) {
-      state.signalName = signal;
-      if (!state.dispatched) { state.ac.abort(); return; }
-      state.orphaned = true;
-      void this.#reap(state);
-      return;
-    }
     const reach = group && state.detached;
     // Without group reach we terminated the direct child only, so grandchildren
     // may still be running and every result we terminated must say so.
@@ -683,10 +413,12 @@ export class Session {
   }
 
   #signal(f) {
-    const state = this.#execs.get(String(f.id));
-    if (!state) return;
     // A POSIX signal NAME in SIG* form — never a bare name and never a number.
     const sig = typeof f.signal === 'string' ? f.signal : 'SIGTERM';
+    const op = this.#fileOps.get(String(f.id));
+    if (op?.exec) { op.signalled = sig; op.ac.abort(); return; }
+    const state = this.#execs.get(String(f.id));
+    if (!state) return;
     this.#terminate(state, sig, f.processGroup === true);
   }
 
@@ -697,16 +429,14 @@ export class Session {
     const state = this.#execs.get(id);
     if (state) {
       this.#execs.delete(id);
-      // Kills and reaps; a queued channel op, which never ran, is withdrawn.
       this.#terminate(state, 'SIGKILL', true);
       state.closed = true;
       this.#disarm(state);
     }
     this.#writes.delete(id);
-    // `close` means cc has stopped listening: kill the command HARD, then let
-    // the kind reap whatever it left on the far side. Without this the derived
-    // `sh -c` and its whole pipeline keep running.
-    this.#cancelFileOp(id);
+    const op = this.#fileOps.get(id);
+    this.#fileOps.delete(id);
+    op?.ac.abort();
   }
 
   // THE OPPOSITE OF `close`: the operation is over and NOTHING is to be killed
@@ -731,13 +461,10 @@ export class Session {
   // have is DROPPED — the same answer §4 gives every frame for a closed id.
   #detach(f) {
     const id = String(f.id);
+    if (this.#fileOps.get(id)?.exec) { this.#fileOps.delete(id); return; }
     const state = this.#execs.get(id);
     if (!state) return;
     state.closed = true;
-    // A QUEUED channel exec has not started, so there is nothing to leave
-    // running: withdraw it, or it would run later with nobody listening.
-    if (state.channel && !state.dispatched) state.ac.abort();
-    state.spared = true;
     // NOT HYGIENE. `state.closed` stops an expired deadline signalling and
     // answering, but `#terminate` sends the reap regardless, which would kill
     // the command this frame spares.
@@ -785,82 +512,72 @@ export class Session {
     return state.reaping;
   }
 
-  // ── the internal exec runner fileops rides on ──────────────────────
+  // ── operations in the file shells ──────────────────────────────────
 
-  // Registers the operation and returns the runner bound to it. The handle is
-  // MUTATED with the child's pid as soon as it spawns, so `reap` is handed the
-  // real far-side identity rather than a placeholder.
-  #openFileOp(id, remote) {
-    const token = randomBytes(12).toString('hex');
-    const handle = { pid: null, token, remoteId: remote?.remoteId ?? null, loginShell: remote?.loginShell, startedAt: Date.now() };
-    const ac = new AbortController();
-    const op = { ac, config: remote?.config ?? {}, handle };
+  // `work` gets the runner and answers the frames to send, without their id. Detached on
+  // purpose: a round trip must not serialise every other id behind it.
+  async #fileOp(id, remote, work, { exec = false } = {}) {
+    const op = { ac: new AbortController(), exec, signalled: null };
     this.#fileOps.set(id, op);
-    const runner = makeRunner(this.#transport, op.config, handle.remoteId, {
-      token,
-      onSpawn: (child) => { handle.pid = child.pid ?? null; },
-      // ADMITTED BY PROVENANCE, not by inspection. These scripts are authored by
-      // fileops.mjs itself — nothing frame-supplied reaches them except as a
-      // quoted operand — and they background nothing, so the `exit`-frame hazard
-      // (a survivor holding stdout open) cannot arise. `pid` stays null; `reap`
-      // works by token, not by pid.
-      channels: this.#channels,
-      // Captured at open: a file op uses the cap its frame resolved.
-      maxChannels: remote?.maxChannels,
-      loginShell: remote?.loginShell,
-      onLost: () => void this.#reap(op),
-    });
-    return { op, runner };
-  }
-
-  // Drop the operation and take the far side with it. Returns whether there was
-  // one, so `close` can stay quiet about ids it never had.
-  #cancelFileOp(id) {
-    const op = this.#fileOps.get(id);
-    if (!op) return false;
+    let frames = [];
+    let failure = null;
+    try { frames = await work((o) => this.#pools.run(remote, { ...o, signal: op.ac.signal })); }
+    catch (e) { failure = e; }
+    // cc closed it, or detached from it, while we were away.
+    if (this.#fileOps.get(id) !== op) return;
     this.#fileOps.delete(id);
-    op.ac.abort();
-    void this.#reap(op);
-    return true;
+    if (op.signalled && failure) {
+      this.#write({
+        type: 'exit', id, code: 1, signal: op.signalled, timedOut: false,
+        ...(failure.started ? { descendantsMaySurvive: true } : {}),
+      });
+      return;
+    }
+    if (failure) { this.#failWith(id, failure); return; }
+    for (const f of frames) this.#write({ ...f, id });
   }
 
-  // ── readFile ───────────────────────────────────────────────────────
+  // The subshell keeps a `cd` or an `export` from the next operation. Nothing here looks
+  // at what the command is.
+  #markedExec(f, remote) {
+    void this.#fileOp(String(f.id), remote, async (run) => {
+      const { code, stdout, stderr } = await run({ script: `( exec ${f.argv.map(shellQuote).join(' ')} )` });
+      const output = [...chunks('stdout', stdout), ...chunks('stderr', Buffer.from(stderr))];
+      return [...output.map((c, seq) => ({ ...c, seq })), { type: 'exit', code, signal: null, timedOut: false }];
+    }, { exec: true });
+  }
 
   #readFileOpen(f, remote) {
-    const id = String(f.id);
-    const { op, runner } = this.#openFileOp(id, remote);
-    // Detached on purpose: a round trip to a container must not serialise every
-    // other id behind it.
-    void this.#readFileBody(f, id, remote, runner, op.ac.signal);
-  }
-
-  async #readFileBody(f, id, remote, runner, signal) {
-    try {
-      const res = await readFileOp(runner, {
+    void this.#fileOp(String(f.id), remote, async (run) => {
+      const { size, mode, isBinary, data } = await readFileOp(run, {
         path: String(f.path),
         offset: typeof f.offset === 'number' ? f.offset : 0,
         length: typeof f.length === 'number' ? f.length : null,
-        signal,
-        short: onWindows(remote) ? shortRead : null,
-        onFellBack: () => { this.#fellBack += 1; },
       });
-      if (!this.#fileOps.has(id)) return; // cc closed it while we were away
-      this.#write({ type: 'readFileResult', id, size: res.size, mode: res.mode, isBinary: res.isBinary });
-      // BOTH ENDS MUST CHUNK: a payload riding as one frame breaches the line
-      // ceiling and dies EPROTO mid-transfer.
-      for (let at = 0, seq = 0; at < res.data.length; at += CHUNK_BYTES, seq++) {
-        this.#write({ type: 'data', id, seq, dataB64: res.data.subarray(at, at + CHUNK_BYTES).toString('base64') });
-      }
-      this.#write({ type: 'end', id });
-    } catch (e) {
-      if (!this.#fileOps.has(id)) return;
-      this.#fail(id, e?.code ?? 'EUNKNOWN', errMsg(e), {
-        ...(e?.exitCode !== null && e?.exitCode !== undefined ? { exitCode: e.exitCode } : {}),
-        ...(e?.stderr ? { stderr: e.stderr } : {}),
+      return [
+        { type: 'readFileResult', size, mode, isBinary },
+        ...[...chunks('data', data)].map((c, seq) => ({ ...c, seq })),
+        { type: 'end' },
+      ];
+    });
+  }
+
+  // One `entry` per child, then the path's own `pathResult` (systems-protocol.md §6.1).
+  #listEntries(f, remote) {
+    void this.#fileOp(String(f.id), remote, async (run) => {
+      const answers = await listEntries(run, {
+        paths: f.paths,
+        maxEntries: Number.isInteger(f.maxEntries) ? f.maxEntries : undefined,
+        // Any host not known to be something else: one that is not Windows lacks nothing.
+        mayBeWindows: this.#transport.mayBeWindows === true && remote?.loginShell !== 'posix',
       });
-    } finally {
-      this.#fileOps.delete(id);
-    }
+      return [
+        ...answers.flatMap(({ children, ...result }) => [
+          ...children.map((c) => ({ type: 'entry', ...c })), { type: 'pathResult', ...result },
+        ]),
+        { type: 'end' },
+      ];
+    });
   }
 
   // ── writeFile ──────────────────────────────────────────────────────
@@ -900,36 +617,12 @@ export class Session {
     if (!w) return;
     this.#writes.delete(id);
     if (w.failed) return;
-    const { op, runner } = this.#openFileOp(id, w.remote);
-    void this.#writeEndBody(w, id, runner, op.ac.signal);
-  }
-
-  async #writeEndBody(w, id, runner, signal) {
-    try {
-      await writeFileOp(runner, {
-        path: w.path,
-        data: Buffer.concat(w.chunks),
-        mode: w.mode,
-        atomic: w.atomic,
-        exclusive: w.exclusive,
-        signal,
-        short: onWindows(w.remote) && !this.#notGitBash.has(w.remote.remoteId) ? shortWrite : null,
-        onFellBack: (code) => {
-          this.#fellBack += 1;
-          if (code === NOT_GIT_BASH) this.#notGitBash.add(w.remote.remoteId);
-        },
+    void this.#fileOp(id, w.remote, async (run) => {
+      await writeFileOp(run, {
+        path: w.path, data: Buffer.concat(w.chunks), mode: w.mode, atomic: w.atomic, exclusive: w.exclusive,
       });
-      if (!this.#fileOps.has(id)) return;
-      this.#write({ type: 'writeFileResult', id, ok: true });
-    } catch (e) {
-      if (!this.#fileOps.has(id)) return;
-      this.#fail(id, e?.code ?? 'EUNKNOWN', errMsg(e), {
-        ...(e?.exitCode !== null && e?.exitCode !== undefined ? { exitCode: e.exitCode } : {}),
-        ...(e?.stderr ? { stderr: e.stderr } : {}),
-      });
-    } finally {
-      this.#fileOps.delete(id);
-    }
+      return [{ type: 'writeFileResult', ok: true }];
+    });
   }
 
   // ── describeRemote ─────────────────────────────────────────────────
@@ -1011,39 +704,17 @@ export class Session {
       state.closed = true;
       this.#disarm(state);
       // The host-side child (its group where the kind detached it) goes first,
-      // then the kind reaps whatever it left on the far side. A CHANNEL op has
-      // no host-side child; the reap is the whole of its kill — and a QUEUED one
-      // has not run, so it is withdrawn and needs no reap.
-      if (state.channel && !state.dispatched) { state.ac.abort(); continue; }
-      if (!state.channel) {
-        try {
-          if (state.detached && state.child.pid) process.kill(-state.child.pid, 'SIGKILL');
-          else state.child.kill('SIGKILL');
-        } catch { /* already gone */ }
-      }
+      // then the kind reaps whatever it left on the far side.
+      try {
+        if (state.detached && state.child.pid) process.kill(-state.child.pid, 'SIGKILL');
+        else state.child.kill('SIGKILL');
+      } catch { /* already gone */ }
       pending.push(this.#reap(state));
     }
     this.#execs.clear();
     this.#writes.clear();
-    // A derived file operation is a live child too — MUST 3 takes it with us,
-    // reap included.
-    for (const [, op] of this.#fileOps) {
-      op.ac.abort();
-      pending.push(this.#reap(op));
-    }
     this.#fileOps.clear();
-    if (this.#censusTimer) { clearInterval(this.#censusTimer); this.#censusTimer = null; }
-    if (this.#channels) {
-      // THE FINAL CENSUS LINE: beside the reap warnings already emitted here,
-      // answering "was the channel carrying ops" for any session that ended
-      // cleanly. Queued ops were withdrawn above, so they count as withdrawn.
-      this.#warn(censusLine(this.#census(), 'final'));
-      // The channels themselves need no reap token: a shell blocked on a
-      // `docker exec`'s stdin dies with its host client (measured), and closing
-      // stdin ends it cleanly. In-flight channel OPS are reaped above, by their
-      // own per-op tokens.
-      this.#channels.close();
-    }
+    pending.push(...this.#pools.close());
     if (pending.length === 0) return;
     await Promise.race([Promise.allSettled(pending), sleep(this.#reapDeadlineMs)]);
   }

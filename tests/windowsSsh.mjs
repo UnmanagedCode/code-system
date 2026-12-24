@@ -10,7 +10,7 @@
 // stands in front of both under a terminal, was measured the same way.
 
 import { spawn } from 'node:child_process';
-import { appendFileSync, promises as fs, readFileSync, readdirSync } from 'node:fs';
+import { appendFileSync, existsSync, promises as fs, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -125,8 +125,7 @@ export function cmdReads(s) {
  * stdin passed through, and logs every argv. `windows: false` hands the string
  * over unchanged, as a Linux host's sshd does. `cmd: true` makes cmd.exe the login
  * shell: the starter line runs a real bash on stdin, with `home` as its HOME, or
- * reports none when `gitBash` is false. `ownConnections: false` refuses every login
- * outside the shared connection, so no held channel can open. Killing it leaves the command running, as
+ * reports none when `gitBash` is false. Killing it leaves the command running, as
  * killing a real client does.
  *
  * UNDER `-tt` a Windows host is one with a console: its title comes first, the login
@@ -137,7 +136,7 @@ export function cmdReads(s) {
  * `sessions` is a shared connection with no room for this one: `own-login` gets in on
  * another, and `refused` does not. `shell` parses the string on a host with `windows: false`.
  */
-export async function stubWindowsSsh(t, { windows = true, cmd = false, gitBash = true, ownConnections = true, sessions = null, shell = '/bin/bash', tty = '/dev/cons0', relays = true } = {}) {
+export async function stubWindowsSsh(t, { windows = true, cmd = false, gitBash = true, sessions = null, shell = '/bin/bash', tty = '/dev/cons0', relays = true } = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-winssh-'));
   // Retried: a relay outlives the launcher that sent it, and may still write here.
   t.after(() => fs.rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
@@ -151,7 +150,7 @@ export async function stubWindowsSsh(t, { windows = true, cmd = false, gitBash =
   await fs.writeFile(path.join(farBin, 'tty'), `#!/bin/sh\necho ${tty}\n`, { mode: 0o755 });
   await fs.writeFile(bin, `#!${process.execPath}\n`
     + `import(${JSON.stringify(import.meta.url)}).then(m => m.sshMain(process.argv.slice(2),`
-    + ` ${JSON.stringify({ log, ranLog, windows, cmd, gitBash, ownConnections, sessions, shell, home, farBin, relays })}));\n`);
+    + ` ${JSON.stringify({ log, ranLog, windows, cmd, gitBash, sessions, shell, home, farBin, relays })}));\n`);
   await fs.chmod(bin, 0o755);
   return {
     cli: [bin],
@@ -169,14 +168,16 @@ export async function stubWindowsSsh(t, { windows = true, cmd = false, gitBash =
       return text.split('\n').filter(Boolean).map(line => JSON.parse(line));
     },
     /** The remote command strings ssh was given, in order. */
-    async commands() { return (await this.argvs()).map(argv => argv.at(-1)); },
+    async commands() {
+      return (await this.argvs()).filter(argv => !argv.includes('-N') && !argv.includes('-O')).map(argv => argv.at(-1));
+    },
   };
 }
 
-export function sshMain(argv, { log, ranLog, windows, cmd, gitBash, ownConnections, sessions, shell, home, farBin, relays }) {
+export function sshMain(argv, { log, ranLog, windows, cmd, gitBash, sessions, shell, home, farBin, relays }) {
   appendFileSync(log, `${JSON.stringify(argv)}\n`);
+  if (argv.includes('-N') || argv.includes('-O')) { masterMain(argv); return; }
   if (!relays && !argv.includes('-tt')) return;
-  if (!ownConnections && argv.includes('ControlPath=none')) { process.exitCode = 1; return; }
   if (windows && argv.includes('-tt')) { consoleMain(argv.at(-1), { ranLog, cmd, gitBash, sessions, home, farBin }); return; }
   if (cmd) { cmdMain(argv.at(-1), { ranLog, gitBash, home }); return; }
   const command = windows ? windowsParses(argv.at(-1)) : argv.at(-1);
@@ -186,6 +187,16 @@ export function sshMain(argv, { log, ranLog, windows, cmd, gitBash, ownConnectio
     return;
   }
   follow(spawn(shell, ['-c', command], { stdio: 'inherit' }), windows ? 0 : 255);
+}
+
+// A master is the file at its ControlPath.
+function masterMain(argv) {
+  const file = argv.find(a => a.startsWith('ControlPath=')).slice('ControlPath='.length);
+  if (argv.includes('-N')) { writeFileSync(file, ''); return; }
+  if (!existsSync(file)) {
+    process.stderr.write(`Control socket connect(${file}): No such file or directory\r\n`);
+    process.exitCode = 255;
+  } else if (argv.includes('exit')) rmSync(file);
 }
 
 function consoleMain(command, { ranLog, cmd, gitBash, sessions, home, farBin }) {

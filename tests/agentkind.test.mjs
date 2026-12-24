@@ -23,7 +23,7 @@ test('no plan carries the secret; every plan carries its key id', () => {
   const plans = [
     k.spawnPlan(CONFIG, req()),
     k.spawnPlan(CONFIG, req({ env: { A: 'b' }, stdinMode: 'pipe', shell: 'echo hi', argv: null })),
-    k.channelPlan(CONFIG, { remoteId: 'box' }),
+    k.fileShells(CONFIG, { remoteId: 'box' }).plan('t'),
     k.ptyPlan(CONFIG, { command: ['/bin/sh', '-c', 'x'], token: 't', remoteId: 'box' }),
   ];
   for (const p of plans) {
@@ -66,16 +66,13 @@ test('a frame env replaces through env -i --, with CC_REMOTE and the token last'
   assert.deepEqual(cmd.slice(3), ['PATH=/x', '-C=evil', 'CC_REMOTE=box', 'CC_EXEC_TOKEN=tok123', 'ls', '-la']);
 });
 
-// PINS: the channel plan is INVARIANT across ops — the pool keys channels on
-// its argv — so no cwd, no token; only the remote and its key.
-test('channelPlan is invariant across ops and carries no token', () => {
-  const a = k.channelPlan(CONFIG, { remoteId: 'box' });
-  assert.deepEqual(k.channelPlan(CONFIG, { remoteId: 'box' }), a);
-  assert.equal(a.args.some(x => x.startsWith('CC_EXEC_TOKEN=')), false);
-  assert.deepEqual(afterDashes(a.args), ['/bin/sh']);
-  assert.ok(a.args.includes('--stdin'));
-  assert.notDeepEqual(k.channelPlan({ secret: 'R'.repeat(43) }, { remoteId: 'box' }), a,
-    'a rotated secret is a different channel');
+// PINS: a shell at `/` that knows its remote, and holds the token the reap looks for.
+test('a file shell reads its commands from stdin at /, with its remote and its token', () => {
+  const { args } = k.fileShells(CONFIG, { remoteId: 'box' }).plan('tt');
+  assert.deepEqual(afterDashes(args), ['/bin/sh']);
+  assert.ok(args.includes('--stdin'));
+  assert.equal(args[args.indexOf('--cwd') + 1], '/');
+  assert.deepEqual(args.flatMap((a, i) => (a === '--env' ? [args[i + 1]] : [])), ['CC_REMOTE=box', 'CC_EXEC_TOKEN=tt']);
 });
 
 test('the pty plan runs the trampoline under --pty with the token, exec mode, no resize relay', () => {

@@ -1,37 +1,29 @@
-// A TRANSPORT WHOSE STDIN PAYLOAD ENDS EARLY — a connection that drops
-// mid-transfer, as the far side sees it: a clean end of input after `n` bytes.
-// Cut by byte count, never by timing.
-//
-// `cutTransport` wraps a piped request only; everything else is the real
-// transport's.
+// A CONNECTION THAT LOSES ITS TAIL, by byte count and never by timing: `real` with a
+// client between its file shells and the pool. Everything else is `real`'s.
 
-const CUT = 'n=$1; shift; head -c "$n" | "$@"';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-export function cutPlan(plan, n) {
-  return { ...plan, file: '/bin/sh', args: ['-c', CUT, 'sh', String(n), plan.file, ...plan.args] };
-}
+const RELAY = path.join(path.dirname(fileURLToPath(import.meta.url)), 'cutRelay.mjs');
 
-export function cutTransport(real, n) {
-  return {
-    ...real,
-    spawnPlan(config, req) {
-      const plan = real.spawnPlan(config, req);
-      return req.stdinMode === 'pipe' ? cutPlan(plan, n) : plan;
-    },
-  };
-}
+const wrapped = (real, client) => ({
+  ...real,
+  fileShells(...args) {
+    const shells = real.fileShells(...args);
+    return {
+      ...shells,
+      plan(token) {
+        const plan = shells.plan(token);
+        return { ...plan, ...client([plan.file, ...plan.args]) };
+      },
+    };
+  },
+});
 
-// The other direction: the far side's answer arrives `n` bytes long and the
-// exit status says 0, as it does for a connection or a server that loses the
-// tail and reports nothing.
-const CUT_OUTPUT = 'n=$1; shift; "$@" | head -c "$n"';
+/** The first payload ends after `n` bytes, and with it the shell's input. */
+export const cutTransport = (real, n) => wrapped(real, (argv) => (
+  { file: process.execPath, args: [RELAY, String(n), ...argv] }));
 
-export function cutOutputTransport(real, n) {
-  return {
-    ...real,
-    spawnPlan(config, req) {
-      const plan = real.spawnPlan(config, req);
-      return { ...plan, file: '/bin/sh', args: ['-c', CUT_OUTPUT, 'sh', String(n), plan.file, ...plan.args] };
-    },
-  };
-}
+/** The shell's output ends after `n` bytes, with exit status 0. */
+export const cutOutputTransport = (real, n) => wrapped(real, (argv) => (
+  { file: '/bin/sh', args: ['-c', 'n=$1; shift; "$@" | head -c "$n"', 'sh', String(n), ...argv] }));

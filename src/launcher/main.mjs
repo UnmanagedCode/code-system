@@ -21,7 +21,6 @@ import path from 'node:path';
 import {
   NdjsonDecoder, ProtocolError, REMOTE_ID_MAX, encodeFrame, remoteIdDefect,
 } from './protocol.mjs';
-import { createChannelPool } from './channel.mjs';
 import { probePtyHelper, pythonName } from './ptyhost.mjs';
 import { FlagRemoteSource, StoreRemoteSource } from './remotes.mjs';
 import { createTransport, isKnownKind } from './kinds/index.mjs';
@@ -189,6 +188,7 @@ export async function runLauncher(argv, { stdin = process.stdin, stdout = proces
     remoteDescriptors: transport.remoteDescriptors === true,
     remoteListing: remotes,
     pty: ptyInterpreter !== null,
+    listEntries: true,
   };
 
   // NOTHING BUT FRAMES GOES TO STDOUT (MUST 1). Everything diagnostic goes to
@@ -208,18 +208,11 @@ export async function runLauncher(argv, { stdin = process.stdin, stdout = proces
   // whenever cc dies reader-end-first.
   stdout.on('error', () => { void finish(0); });
 
-  // ONE POOL PER LAUNCHER PROCESS, built here and handed to the session, which
-  // closes it at shutdown. `createChannelPool` answers null for a kind that
-  // offers no `channelPlan` (`host`) and for CODE_SYSTEM_CHANNEL=0.
-  // Its two diagnostic lines go out through the session's own `warn` seam.
-  const channels = createChannelPool(transport);
-
   const session = new Session({
     transport,
     source,
     capabilities,
     write,
-    channels,
     ptyInterpreter,
     version: VERSION,
     // Diagnostics the session must report but must not die of — a failed reap.

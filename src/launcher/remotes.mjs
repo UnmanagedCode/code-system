@@ -22,7 +22,7 @@ import { LOGIN_SHELL_CAPABILITY } from './hostos.mjs';
  * determined.
  *
  * `maxChannels` is the record's channel cap, RAW: the pool sanitises it
- * (`channelCapOf` in channel.mjs), so a hand-edited value never reaches growth
+ * (`channelCapOf` in pool.mjs), so a hand-edited value never reaches growth
  * unchecked. Absent means the pool's default.
  *
  * `root` is a FENCE — a path outside it is refused EACCES — and is null for a

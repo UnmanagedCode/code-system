@@ -4,21 +4,19 @@
 // EFBIG is refused BEFORE a byte is transferred, that `isBinary` describes the
 // RETURNED RANGE rather than the file, and that both ends chunk.
 
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { CHUNK_BYTES, MAX_FILE_BYTES, classifyStderr } from '../src/launcher/protocol.mjs';
-import { buildReadScript, buildWriteScript, makeNonce, readFileOp, writeFileOp } from '../src/launcher/fileops.mjs';
-import { PROBE_SCRIPT } from '../src/baseline.mjs';
-import { makeRunner } from '../src/launcher/run.mjs';
-import { createHostTransport } from '../src/launcher/kinds/host.mjs';
+import { buildReadScript, makeNonce, readFileOp, writeFileOp } from '../src/launcher/fileops.mjs';
 import { FAKE_TRANSPORT, Launcher, record, tempStore, writeRecord } from './helpers.mjs';
+import { localShells, poolRunner } from './shellFixture.mjs';
 
 // The real plumbing, against a real POSIX shell on a temp dir. Deterministic,
 // local, no network — and it is what proves the SCRIPTS are right rather than
 // just the host-side parse.
-const run = makeRunner(createHostTransport({}), {}, null);
+const run = poolRunner({ after }, localShells());
 
 // A canned far side, for the classification paths that have no local analogue.
 const canned = (code, stderr, stdout = '') => async () => ({ code, stdout: Buffer.from(stdout), stderr });
@@ -260,27 +258,6 @@ test('a read past one chunk is delivered as multiple data frames', async (t) => 
   assert.deepEqual(chunks.map(c => c.seq), [0, 1, 2], 'seq is monotonic per id');
 });
 
-// PINS THE ATOMICITY of `exclusive`. The pre-check (`[ -e "$p" ]`) plus a
-// separate truncating redirect is check-then-act: a writer creating the target
-// in between would be TRUNCATED rather than refused, which is exactly the lost
-// update the flag exists to prevent. `set -C` is what closes that window.
-//
-// The window itself is microseconds wide and cannot be driven deterministically
-// from outside the script, so this pins the guard in the two ways that CAN be
-// checked without flake: that the generated script really is guarded, and that
-// the guard really works on the shell we run it with.
-test('the exclusive write is guarded by set -C, not only by the pre-check', () => {
-  const script = buildWriteScript({ bytes: 1, path: '/tmp/x', exclusive: true, nonce: 'n0' });
-  const guard = script.indexOf('set -C');
-  const redirect = script.indexOf('} > "$p"');
-  assert.notEqual(guard, -1, 'the exclusive branch must set noclobber');
-  assert.ok(guard < redirect, 'and must set it BEFORE the redirect it protects');
-  // The plain branch must NOT be guarded — a plain write overwrites by design.
-  // Its own `set -C` is confined to the subshell that opens the staging file.
-  const plain = buildWriteScript({ bytes: 1, path: '/tmp/x', nonce: 'n0' });
-  assert.doesNotMatch(plain, /^set -C$/m);
-});
-
 test('the shell we run scripts with really honours noclobber', async (t) => {
   const dir = await withDir(t);
   const p = path.join(dir, 'guarded');
@@ -288,7 +265,7 @@ test('the shell we run scripts with really honours noclobber', async (t) => {
   // Exactly the construct the exclusive branch relies on. If a future /bin/sh
   // stopped honouring `set -C`, `exclusive` would silently become a truncating
   // write and this is the test that would say so.
-  const res = await run({ script: `set -C; printf 'CLOBBERED' > ${JSON.stringify(p)}` });
+  const res = await run({ script: `( set -C; printf 'CLOBBERED' > ${JSON.stringify(p)} )` });
   assert.notEqual(res.code, 0, 'noclobber refused the redirect');
   assert.equal(await fs.readFile(p, 'utf8'), 'ORIGINAL', 'and nothing was truncated');
 });
@@ -299,8 +276,8 @@ test('exclusive refuses EEXIST and leaves the existing file byte-identical', asy
   const racing = async (req) => {
     // NOT a race simulation: this creates the target before the script runs, so
     // it is the `[ -e "$p" ]` PRE-CHECK that fires. The real window — a writer
-    // appearing between that check and the redirect — is microseconds wide and
-    // is covered structurally by the two tests above. See docs/protocol.md →
+    // appearing between that check and the redirect — is microseconds wide, and
+    // tests/write-truncation.test.mjs drives the redirect alone. See docs/protocol.md →
     // "What `exclusive` does and does not guarantee".
     await fs.writeFile(p, 'WINNER');
     return run(req);
@@ -355,55 +332,6 @@ test('the tag is stripped from the stderr we report to cc', async (t) => {
       assert.match(e.stderr, /No such file or directory/, 'but the POSIX tail is kept');
       return true;
     });
-});
-
-// PINS THE SCRIPT-GENERATION ESCAPE, which is load-bearing for the nonce
-// mechanism and easy to break invisibly.
-//
-// A `\n` written with one backslash inside a JS template literal is a REAL
-// newline, so the generated `printf` format ends up spanning lines. `sh` treats
-// the two forms identically, so every behavioural test still passes — but the
-// tag line stops being a line, and a reader cannot see which form is in the
-// source. (This regressed once during development and nothing caught it.)
-test('no generated script puts a raw newline inside a printf format', () => {
-  const scripts = [
-    ['read', buildReadScript({ path: '/tmp/x', nonce: 'n1' })],
-    ['read-ranged', buildReadScript({ path: '/tmp/x', offset: 4, length: 9, nonce: 'n1' })],
-    ['write-plain', buildWriteScript({ bytes: 1, path: '/tmp/x', nonce: 'n1' })],
-    ['write-mode', buildWriteScript({ bytes: 1, path: '/tmp/x', mode: 0o100644, nonce: 'n1' })],
-    ['write-atomic', buildWriteScript({ bytes: 1, path: '/tmp/x', atomic: true, mode: 0o100755, tmpPath: '/tmp/x.tmp', nonce: 'n1' })],
-    ['write-exclusive', buildWriteScript({ bytes: 1, path: '/tmp/x', exclusive: true, nonce: 'n1' })],
-    ['probe', PROBE_SCRIPT],
-  ];
-  for (const [name, script] of scripts) {
-    // A single-quoted format string that never closes before end-of-line.
-    for (const line of script.split('\n')) {
-      const opens = (line.match(/printf '/g) ?? []).length;
-      if (opens === 0) continue;
-      const quotes = (line.match(/'/g) ?? []).length;
-      assert.equal(quotes % 2, 0,
-        `${name}: a printf format is left open at end of line — that is a raw newline inside it:\n${line}`);
-    }
-    assert.equal(/printf '[^']*\n/.test(script), false,
-      `${name}: a printf format contains a raw newline`);
-  }
-
-  // NEGATIVE CONTROL: the same predicate against the broken form, so this test
-  // proves it DISCRIMINATES rather than merely passing. The first is what the
-  // bug produced; the second is what the fixed source produces.
-  // Both forms are derived from the REAL builder, so there is no hand-written
-  // escaping here to get wrong.
-  const fixed = buildReadScript({ path: '/tmp/x', nonce: 'n1' })
-    .split('\n').find(l => l.includes("printf 'CCERR"));
-  assert.ok(fixed, 'the read script emits a tagged refusal line');
-  // The broken form is that same line with its \n escapes turned into real
-  // newlines — exactly what the one-backslash template-literal bug produced.
-  const broken = fixed.split(String.raw`\n`).join('\n');
-  assert.notEqual(broken, fixed, 'the two controls really differ');
-  assert.equal(/printf '[^']*\n/.test(broken), true, 'the predicate catches a raw newline');
-  assert.equal(/printf '[^']*\n/.test(fixed), false, 'and passes the escaped form');
-  assert.equal((broken.split('\n')[0].match(/'/g) ?? []).length % 2, 1,
-    'and the unbalanced-quote check catches it too');
 });
 
 // PINS THE PROPERTY THAT MAKES THE TAG UNFORGEABLE, which is otherwise

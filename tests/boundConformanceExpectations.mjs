@@ -19,10 +19,7 @@
 
 export const MIN_CAUSE_CHARS = 60;
 
-// THE BATTERY'S OWN SIZE at the pin: 23 in-loop rows x 2 `CAPABILITY_CONFIGS`,
-// plus the 17 terminal-battery rows `[all capabilities]` runs and the one
-// SYSTEM_NO_PTY row the `--no-pty` configuration runs instead, plus 29
-// out-of-loop. Pinned ABSOLUTELY rather than derived from the run,
+// THE BATTERY'S OWN SIZE. Pinned ABSOLUTELY rather than derived from the run,
 // because every other guard here is RELATIVE — `compareOutcomes` walks observed
 // union listed, and the parse/tally cross-check compares two numbers that shrink
 // together. Measured: delete one unlisted PASSING row and decrement the tally to
@@ -32,7 +29,7 @@ export const MIN_CAUSE_CHARS = 60;
 // RED IN BOTH DIRECTIONS. A vanished row and a new row are the same event: the
 // harness moved, and this manifest was written against a battery that no longer
 // exists. Re-read it against the current suite rather than editing the number.
-export const EXPECTED_TOTAL = 93;
+export const EXPECTED_TOTAL = 102;
 
 const OUTCOMES = new Set(['skip', 'fail']);
 
@@ -85,6 +82,14 @@ export const EXPECTED = [
     cause: 'reference-only: systems-protocol-conformance.test.mjs skips it on IS_REFERENCE_PROVIDER,'
       + ' because a provider not advertising remoteListing may ignore the frame (systems-protocol.md'
       + ' \u00a72). The launcher\'s own absent-behaviour is pinned by tests/hostkind.test.mjs instead.',
+  },
+  {
+    name: 'a provider without listEntries refuses it EUNSUPPORTED, id-addressed',
+    outcome: 'skip',
+    reason: 'a provider that does not advertise a capability may ignore its frame (§2); the reference provider refuses it',
+    cause: 'reference-only: systems-protocol-conformance.test.mjs skips it on IS_REFERENCE_PROVIDER,'
+      + ' because it launches the reference provider\'s own --no-list-entries flag. src/launcher/main.mjs'
+      + ' always advertises listEntries, so there is no absent-behaviour here to observe.',
   },
   {
     name: 'every code in the taxonomy is produced by a real failure somewhere in this suite',
@@ -245,8 +250,8 @@ export const EXPECTED = [
   // src/launcher/main.mjs refuses these flags for STORE_BACKED kinds with exit 2
   // BEFORE ANY FRAME, so `sys.connect()` fails and §10's "fails that whole
   // configuration at the handshake" applies. The out-of-loop rows below launch
-  // their own provider with them — the two `listRemotes` rows included, since
-  // `withRemotes` passes `--remote`. This is not a gap to close: a flag-backed target
+  // their own provider with them, most of them through `withRemotes`, which passes
+  // `--remote`. This is not a gap to close: a flag-backed target
   // source on a shipped store-backed kind would be a second remote path around
   // the single ENOREMOTE chokepoint in StoreRemoteSource.lookup.
   ...[
@@ -259,6 +264,7 @@ export const EXPECTED = [
     'listRemotes enumerates exactly the configured targets; an unconfigured id refuses ENOREMOTE',
     'listRemotes is one id among many: answered beside an in-flight exec, never disturbing it',
     'bound views share their provider\'s terminal cap, and each terminal runs on its own remote',
+    'listEntries for an unknown remote is an id-addressed ENOREMOTE',
   ].map(name => ({
     name,
     outcome: 'fail',

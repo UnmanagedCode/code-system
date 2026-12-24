@@ -8,18 +8,19 @@
 //
 //   CODE_SYSTEM_DOCKER='["sudo","-n","docker"]' npm test    # runs
 
+import './privateTmp.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { ChannelPool } from '../src/launcher/channel.mjs';
 import { controlDir, controlPathFor, createSshTransport } from '../src/launcher/kinds/ssh.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import {
   authCount, bareSshConfig, controlPathProcs, resolveSshGate, run, setPassword, skipUnlessSsh,
   withSshTarget,
 } from './sshFixture.mjs';
+import { poolRunner } from './shellFixture.mjs';
 
 const PASSWORD = 'live pw \'quoted\' $x';
 // Well inside connect's own bound, so "fails cleanly" is not "waited out the timeout".
@@ -159,50 +160,45 @@ live('an alias-only remote keeps the pre-credentials ControlPath', async (t, g) 
   await fs.lstat(old);
 });
 
-// PINS that askpass answers for a channel too: a password remote's ops cost one
-// login, with no master.
-live('a password remote\'s ops on a held channel cost one login', async (t, g) => {
+// PINS that askpass answers for the file shells too.
+live('a password remote\'s file operations cost one login', async (t, g) => {
   const { target, transport } = await credentialTarget(t, g);
   const config = { host: target.ip, user: 'dev', password: PASSWORD };
-  const pool = new ChannelPool({ transport });
-  t.after(() => pool.close());
-  const runner = makeRunner(transport, config, 'alpha', { channels: pool });
+  const runner = poolRunner(t, transport, { remoteId: 'alpha', config });
   for (let i = 0; i < 5; i++) assert.equal((await runner({ script: 'id -un' })).stdout.toString(), 'dev\n');
   assert.equal(await authCount(g.cli, target.name, 'password for dev'), 1);
+});
+
+// PINS what a wrong password costs, counted by sshd: one login however many operations
+// there are, also while the connection of commands is up, and one more after a Connect.
+live('a wrong password for the file shells is refused once', async (t, g) => {
+  const { target, transport, closing } = await credentialTarget(t, g);
+  const right = { host: target.ip, user: 'dev', password: PASSWORD };
+  const wrong = { ...right, password: 'not the password' };
+  closing(right);
+  const op = poolRunner(t, transport, { remoteId: 'alpha', config: wrong });
+  const refused = async () => {
+    const res = await run([...g.cli, 'logs', target.name]);
+    return (`${res.stdout}${res.stderr}`.match(/Failed password for dev/g) ?? []).length;
+  };
+  const burst = async () => {
+    for (let i = 0; i < 5; i++) {
+      await assert.rejects(op({ script: 'id -un' }), (e) => e.code === 'EUNKNOWN' && /could not authenticate/.test(e.message));
+    }
+  };
+  await burst();
+  assert.equal(await refused(), 1);
+  // The same card as far as the refusal goes: a password's value is no part of that.
+  await transport.connect(right);
+  await burst();
+  assert.equal(await refused(), 2);
+  // Takes the refusal away again, which another run would find.
+  await transport.connect(right);
 });
 
 // ── registration, and the count proof ────────────────────────────────
 
 let ran = 0;
-// PINS what a wrong password costs with a channel, counted by sshd: one login
-// for an op with no master, and one altogether while a master carries the ops.
-live('a wrong password on a held channel is refused once', async (t, g) => {
-  const { target, transport, closing } = await credentialTarget(t, g);
-  const right = { host: target.ip, user: 'dev', password: PASSWORD };
-  const wrong = { ...right, password: 'not the password' };
-  closing(right);
-  const pool = new ChannelPool({ transport });
-  t.after(() => pool.close());
-  const op = () => makeRunner(transport, wrong, 'alpha', { channels: pool })({ script: 'id -un' });
-  const refused = async () => {
-    const res = await run([...g.cli, 'logs', target.name]);
-    return (`${res.stdout}${res.stderr}`.match(/Failed password for dev/g) ?? []).length;
-  };
-
-  await assert.rejects(op(), (e) => e.code === 'EUNKNOWN' && /could not authenticate/.test(e.message));
-  assert.equal(await refused(), 1, 'no master: the channel\'s login is the op\'s answer');
-
-  // The same ControlPath as the right password's: a password's value is no part of it.
-  await transport.connect(right);
-  const held = new ChannelPool({ transport });
-  t.after(() => held.close());
-  for (let i = 0; i < 5; i++) {
-    const res = await makeRunner(transport, wrong, 'alpha', { channels: held })({ script: 'id -un' });
-    assert.equal(res.stdout.toString().trim(), 'dev', res.stderr);
-  }
-  assert.equal(await refused(), 2, 'one more, and the master served every op');
-});
-
 for (const item of ROSTER) {
   test(`live: ${item.name}`, async (t) => {
     const g = await skipUnlessSsh(t);

@@ -256,7 +256,7 @@ export async function deleteRemote(id) {
 // `maxChannels` (the remote's channel cap) is the same kind of operator policy
 // and sits beside `mirror`. It is WRITTEN ONLY WHEN SET: absent is the one
 // spelling of "the default", so no record needs migrating and no `null` form
-// exists. src/launcher/channel.mjs `validateMaxChannels` checks it at the API.
+// exists. src/launcher/pool.mjs `validateMaxChannels` checks it at the API.
 export function makeRecord({
   remoteId, kind, label, config, enabled = false, mirror = null, maxChannels = null, baseline = null, createdAt,
 }) {

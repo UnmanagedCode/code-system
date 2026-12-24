@@ -509,8 +509,8 @@ describe('Max parallel channels', () => {
     expect(visibleText(tile)).not.toMatch(/never queued/);
   });
 
-  // Invariant: an ssh remote takes a cap, and its tip says what one costs there.
-  it('ssh holds Max parallel channels, its tip naming the login each one is', async () => {
+  // Invariant: an ssh remote takes a cap, and its tip says what that costs there.
+  it('ssh holds Max parallel channels, its tip naming the one login they share', async () => {
     const { tile } = await openAdd({ kinds: SSH_FIRST });
     const input = within(detailsOf(tile)).getByLabelText(LABEL);
     expect(document.getElementById(input.getAttribute('aria-describedby')!)!.textContent).toMatch(/one login/);

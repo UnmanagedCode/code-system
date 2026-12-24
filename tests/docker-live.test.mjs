@@ -22,20 +22,17 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { PROBE_SCRIPT, parseProbeOutput } from '../src/baseline.mjs';
-import { ChannelPool } from '../src/launcher/channel.mjs';
 import { createDockerTransport } from '../src/launcher/kinds/docker.mjs';
 import { buildReapScript } from '../src/launcher/kinds/reapscript.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import { SCHEMA } from '../src/store.mjs';
-import { shellQuote } from '../src/launcher/fileops.mjs';
-import { readDirsArgv } from './ccReadDirs.mjs';
 import { assertCutWritesLeaveTarget } from './cutRows.mjs';
-import { DERIVE, LSTAT, bareShellCount, blockingFifo } from './liveChannel.mjs';
+import { answered, assertCancelsLeaveNothing, bareShellCount, blockingFifo, holders, lookup, lookupOk } from './liveShells.mjs';
 import { cutOutputTransport, cutTransport } from './cutTransport.mjs';
 import { Launcher, safeKill, tempStore, writeRecord } from './helpers.mjs';
 import { assertUnfinishedReadsRefused } from './readRows.mjs';
+import { poolRunner } from './shellFixture.mjs';
 import { PTY_LIVE_ROWS, framesOf, openTerminal } from './ptyLiveRows.mjs';
 import {
   countingShim, inContainer, markerCount, resolveDockerCli, run, settle, skipUnlessDocker,
@@ -79,11 +76,6 @@ function launcherFor(t, store, cli, extraEnv = {}) {
   const l = new Launcher(['--kind', 'docker'], {
     CODE_SYSTEM_STORE: store.dir,
     CODE_SYSTEM_DOCKER: JSON.stringify(cli),
-    // PINNED TO THE SHIPPED DEFAULT, not inherited. `Launcher` spreads
-    // `process.env`, so an operator running the suite with the kill switch set
-    // would otherwise turn every channel row below into a test of something
-    // else — silently, and green. `extraEnv` can still override it.
-    CODE_SYSTEM_CHANNEL: '1',
     ...extraEnv,
   });
   t.after(() => l.kill());
@@ -790,269 +782,123 @@ live('a container stopped out of band reads as not running, and the provider nev
     'the provider never mutated the container');
 });
 
-// ── L13: the held-open channel, against a real container (card 2026-0021) ──
+// ── L13: the file shells, against a real container ───────────────────
 
-// The channel's own invocation, as the counting shim records it: the only
-// `docker exec` this provider ever makes with `-i -w /` and no per-op token.
-const isChannelCall = (c) => /^exec -i -w \/ /.test(c) && c.endsWith('/bin/sh');
+// A file shell's own invocation, as the counting shim records it.
+const isShellCall = (c) => /^exec -i -w \/ /.test(c) && c.endsWith('/bin/sh');
 
-/**
- * Drive admitted derivations until the channel is OPEN and idle, and answer how
- * many docker invocations that cost. Deterministic: it polls the shim's own log
- * rather than sleeping, and the caller measures from this point on.
- */
-async function warmChannel(l, shim) {
-  for (let i = 0; i < 60; i++) {
-    l.send(LSTAT(`warm${i}`, '/tmp'));
-    const exit = await l.waitFor(f => f.type === 'exit' && f.id === `warm${i}`);
-    assert.equal(exit.code, 0, `warm ${i} must succeed`);
-    const calls = await shim.calls();
-    // The channel is open AND idle once a channel call exists and the op that
-    // triggered it has settled.
-    if (calls.some(isChannelCall) && i > 0) return calls.length;
-  }
-  throw new Error(`the channel never opened: ${JSON.stringify(await shim.calls())}`);
-}
-
-// PINS TOKEN GRANULARITY on a SHARED channel: the token rides as the far-side
-// command's environment prefix, so `buildReapScript` — unmodified — kills that
-// op's process tree and nothing else. An op on another channel runs on and
-// answers, and so does the next one.
-live('an op on a shared channel is reaped by its own token, and no other op is touched', async (t, d) => {
+/** A box and a launcher over it with one file shell open and idle. */
+async function shellRig(t, d, over = {}) {
   const box = await withContainer(t, d.cli);
   const store = await tempStore();
   t.after(() => store.cleanup());
-  await writeRecord(store.dir, dockerRecord('alpha', box, { maxChannels: 2 }));
-  const dir = await tempDir(t);
-  const shim = await countingShim(dir, d.cli);
-  const markers = [newMarker(), newMarker()];
-  const fifos = [];
-  for (const m of markers) fifos.push(await blockingFifo(t, d.cli, box, m));
-
-  const l = launcherFor(t, store, shim.argv);
-  await l.hello();
-  await warmChannel(l, shim);
-
-  // Each `readFile` of a FIFO blocks on the far side until a writer appears, so
-  // the two hold a channel each.
-  for (const [n, fifo] of fifos.entries()) {
-    l.send({ type: 'readFile', id: `blocked${n}`, remoteId: 'alpha', path: fifo, length: 1 });
-    assert.equal(await settle(async () => (await markerCount(d.cli, box, markers[n])) > 0), true,
-      'the blocked op must really be running in the container before the reap is asserted');
-  }
-  assert.equal(await bareShellCount(d.cli, box), 2, 'on two channels');
-
-  l.send({ type: 'close', id: 'blocked0' });
-  assert.equal(await settle(async () => (await markerCount(d.cli, box, markers[0])) === 0), true,
-    "the op's own container-side tree is reaped");
-  assert.ok(await markerCount(d.cli, box, markers[1]) > 0, 'and the other op is untouched');
-  const before = await shim.calls().then(c => c.length);
-
-  const fed = await inContainer(d.cli, box, `printf x > ${fifos[1]}`);
-  assert.equal(fed.code, 0, fed.stderr);
-  await l.waitFor(f => f.type === 'end' && f.id === 'blocked1');
-  assert.equal(bytesOf(l.frames, 'blocked1').toString(), 'x', 'the other read answers');
-
-  l.send(LSTAT('after', '/tmp'));
-  const exit = await l.waitFor(f => f.type === 'exit' && f.id === 'after');
-  assert.equal(exit.code, 0);
-  assert.match(textOf(l.frames, 'after'), /^d\t\d+\t\d+\t[\d.]+\t\n$/, 'exactly its own line');
-  const calls = (await shim.calls()).slice(before);
-  assert.ok(calls.length <= 1 && calls.every(isChannelCall),
-    `at most a replacement channel was opened: ${JSON.stringify(calls)}`);
-});
-
-// A launcher with one channel to a box holding `/tmp/big`, whose listing sixteen times
-// over is past cc's 4 MiB fence. `wrapper` is the body of a `find` ahead of the real one.
-const BIG_ENTRIES = 900;
-const BIG_REQUESTS = 16;
-async function bigListing(t, d, wrapper = null) {
-  const box = await withContainer(t, d.cli);
-  const made = await inContainer(d.cli, box, [
-    'set -e', 'mkdir /tmp/big',
-    "t=$(head -c 4000 /dev/zero | tr '\\0' x)",
-    `i=0; while [ $i -lt ${BIG_ENTRIES} ]; do ln -s "$t" /tmp/big/l$i; i=$((i+1)); done`,
-    ...(wrapper ? [`printf '%s\\n' '#!/bin/sh' ${shellQuote(wrapper)} 'exec /usr/bin/find "$@"' > /usr/local/bin/find`,
-      'chmod 755 /usr/local/bin/find'] : []),
-  ].join('\n'));
-  assert.equal(made.code, 0, made.stderr);
-  const store = await tempStore();
-  t.after(() => store.cleanup());
-  await writeRecord(store.dir, dockerRecord('alpha', box, { maxChannels: 1 }));
+  await writeRecord(store.dir, dockerRecord('alpha', box, over));
   const shim = await countingShim(await tempDir(t), d.cli);
   const l = launcherFor(t, store, shim.argv);
   await l.hello();
-  await warmChannel(l, shim);
-  l.send({
-    type: 'exec', id: 'big', remoteId: 'alpha', cwd: '/', stdin: 'ignore',
-    argv: readDirsArgv(...Array(BIG_REQUESTS).fill('L/tmp/big')),
-  });
-  for (const id of ['q1', 'q2', 'q3']) l.send(LSTAT(id, '/tmp'));
-  return {
-    l,
-    box,
-    async queuedAnswerCleanly() {
-      for (const id of ['q1', 'q2', 'q3']) {
-        const done = await l.waitFor(f => (f.type === 'exit' || f.type === 'error') && f.id === id, { timeoutMs: 30_000 });
-        assert.equal(done.code, 0, JSON.stringify(done));
-        assert.match(textOf(l.frames, id), /^d\t\d+\t\d+\t[\d.]+\t\n$/, `${id} answers exactly its own question`);
-      }
-    },
-  };
+  await lookupOk(l, 'warm');
+  return { box, l, shim, warm: (await shim.calls()).length };
 }
 
-// PINS that a signal reaping a `readDirs` in the middle of its `find`, output already
-// written, leaves nothing of it to the ops queued behind it on the one channel. The
-// `find` says when it is that far, and waits there.
-live('a signalled `readDirs` leaves nothing of its output in the ops queued behind it', async (t, d) => {
-  const { l, box, queuedAnswerCleanly } = await bigListing(t, d,
-    'case "$*" in */tmp/big*) /usr/bin/find "$@"; : > /tmp/printed; sleep 60 ;; esac');
-  assert.equal(await settle(async () => (await inContainer(d.cli, box, '[ -e /tmp/printed ]')).code === 0, 30_000), true,
-    'the listing has printed and is still running');
-  l.send({ type: 'signal', id: 'big', signal: 'SIGKILL' });
-
-  const exit = await l.waitFor(f => f.type === 'exit' && f.id === 'big', { timeoutMs: 60_000 });
-  assert.equal(exit.descendantsMaySurvive, true);
-  await queuedAnswerCleanly();
-});
-
-// PINS cc's overflow path for `readDirs`: cc signals the op once 4 MiB of it have come
-// in, and by then a short listing has ended. It is whole, the signal changes nothing,
-// and the queued ops answer their own questions.
-live('a `readDirs` signalled past cc\'s 4 MiB fence is complete, and the ops behind it answer cleanly', async (t, d) => {
-  const { l, queuedAnswerCleanly } = await bigListing(t, d);
-  const counted = new Set();
-  let bytes = 0;
-  await l.waitFor((f) => {
-    if (f.id === 'big' && f.type === 'stdout' && !counted.has(f)) {
-      counted.add(f);
-      bytes += Buffer.from(f.dataB64, 'base64').length;
-    }
-    return bytes >= 4 * 1024 * 1024;
-  }, { timeoutMs: 60_000 });
-  l.send({ type: 'signal', id: 'big', signal: 'SIGKILL' });
-
-  const exit = await l.waitFor(f => f.type === 'exit' && f.id === 'big', { timeoutMs: 60_000 });
-  assert.deepEqual([exit.code, exit.descendantsMaySurvive], [0, undefined]);
-  const text = Buffer.concat(l.frames.filter(f => f.id === 'big' && f.type === 'stdout').map(f => Buffer.from(f.dataB64, 'base64'))).toString();
-  assert.equal(text.split('l\t777\t').length - 1, BIG_ENTRIES * BIG_REQUESTS, 'every entry');
-  assert.equal(text.split('#l0\0\0').length - 1, BIG_REQUESTS, 'every request closed');
-  await queuedAnswerCleanly();
-});
-
-// PINS "0 PROVIDERS LEFT IN BOX" for the channel itself. A `docker exec` child
-// is not an OS descendant, so a provider that exits without closing would leak
-// one idle `/bin/sh` per container per generation — the rig's measured standard.
-live('a launcher that ends leaves no held-open shell in the container', async (t, d) => {
-  const box = await withContainer(t, d.cli);
-  const store = await tempStore();
-  t.after(() => store.cleanup());
-  await writeRecord(store.dir, dockerRecord('alpha', box));
-  const dir = await tempDir(t);
-  const shim = await countingShim(dir, d.cli);
-
-  const l = launcherFor(t, store, shim.argv);
-  await l.hello();
-  await warmChannel(l, shim);
-  assert.ok(await bareShellCount(d.cli, box) > 0, 'a channel is held open before the shutdown');
-
-  l.closeStdin();
-  const { code } = await l.exited;
-  assert.equal(code, 0);
-  assert.equal(await settle(async () => (await bareShellCount(d.cli, box)) === 0), true,
-    'no channel survives the provider that opened it');
-  assert.match(l.stderr, /channel carried \d+ of \d+ admitted ops on \d+ channels/,
-    'and the census line says what it carried');
-});
-
-// PINS THAT ADMISSION IS NOT DEAD CODE, end to end and by COUNT: once a channel
-// is open, admitted derivations cost ZERO docker invocations. Deterministic —
-// the warm-up polls the shim's own log, and the count is taken from that point.
-live('once the channel is open, admitted derivations cost no docker invocation at all', async (t, d) => {
-  const box = await withContainer(t, d.cli);
-  const store = await tempStore();
-  t.after(() => store.cleanup());
-  await writeRecord(store.dir, dockerRecord('alpha', box));
-  const dir = await tempDir(t);
-  const shim = await countingShim(dir, d.cli);
-
-  const l = launcherFor(t, store, shim.argv);
-  await l.hello();
-  const baseline = await warmChannel(l, shim);
-
-  for (let i = 0; i < 10; i++) {
-    l.send(LSTAT(`n${i}`, '/tmp'));
-    const exit = await l.waitFor(f => f.type === 'exit' && f.id === `n${i}`);
-    assert.equal(exit.code, 0, `stderr=${textOf(l.frames, `n${i}`, 'stderr')}`);
-    assert.match(textOf(l.frames, `n${i}`), /^d\t/, 'and the answer is really find\'s');
+// PINS that a cancel ends the operation's own process tree and nothing of the one in the
+// shell beside it, which answers.
+live('a cancelled operation is reaped by its own token, and the one beside it is not touched', async (t, d) => {
+  const { box, l, shim } = await shellRig(t, d, { maxChannels: 2 });
+  const markers = [newMarker(), newMarker()];
+  const fifos = [];
+  for (const m of markers) fifos.push(await blockingFifo(t, d.cli, box, m));
+  for (const [n, fifo] of fifos.entries()) {
+    l.send({ type: 'readFile', id: `blocked${n}`, remoteId: 'alpha', path: fifo, length: 1 });
+    assert.equal(await settle(async () => (await markerCount(d.cli, box, markers[n])) > 0), true,
+      'the operation must really be running in the container before the reap is asserted');
   }
-  const calls = await shim.calls();
-  assert.equal(calls.length, baseline,
-    `ten admitted ops on an open channel cost nothing: ${JSON.stringify(calls.slice(baseline))}`);
-  assert.equal(calls.filter(isChannelCall).length, 1, 'and exactly one channel was ever opened');
+  assert.equal(await bareShellCount(d.cli, box), 2, 'in two shells');
+
+  l.send({ type: 'close', id: 'blocked0' });
+  assert.equal(await settle(async () => (await markerCount(d.cli, box, markers[0])) === 0), true, 'reaped');
+  assert.ok(await markerCount(d.cli, box, markers[1]) > 0, 'and the other is untouched');
+  const before = (await shim.calls()).length;
+
+  const fed = await inContainer(d.cli, box, `printf x > ${fifos[1]}`);
+  assert.equal(fed.code, 0, fed.stderr);
+  assert.equal((await answered(l, 'blocked1')).type, 'end');
+  assert.equal(bytesOf(l.frames, 'blocked1').toString(), 'x', 'the other read answers');
+  await lookupOk(l, 'after');
+  assert.equal((await shim.calls()).length, before, 'in the shell that is left');
 });
 
-// PINS THAT THE REFUSED PATH IS TODAY'S PATH. `removeTree` is excluded by name
-// and a `shell` frame fails the envelope, so each must still cost its own
-// `docker exec` — the fallback is real, not a claim.
-live('a removeTree and a shell frame each still cost their own docker exec', async (t, d) => {
-  const box = await withContainer(t, d.cli);
-  const store = await tempStore();
-  t.after(() => store.cleanup());
-  await writeRecord(store.dir, dockerRecord('alpha', box));
-  const dir = await tempDir(t);
-  const shim = await countingShim(dir, d.cli);
+live('a running read, write, list and marked command each leave nothing once cancelled', async (t, d) => {
+  const { box, l } = await shellRig(t, d);
+  await assertCancelsLeaveNothing(l, 'alpha', async (script) => (await inContainer(d.cli, box, script)).stdout);
+});
 
-  const l = launcherFor(t, store, shim.argv);
-  await l.hello();
-  const baseline = await warmChannel(l, shim);
+// PINS that a list longer than any one frame may be arrives whole, and leaves nothing to
+// the operations behind it in the one shell.
+live('a list of several MiB is complete, and the operations behind it answer cleanly', async (t, d) => {
+  const { box, l } = await shellRig(t, d, { maxChannels: 1 });
+  const [entries, requests] = [900, 4];
+  const made = await inContainer(d.cli, box, [
+    'set -e', 'mkdir /tmp/big',
+    "t=$(head -c 4000 /dev/zero | tr '\\0' x)",
+    `i=0; while [ $i -lt ${entries} ]; do ln -s "$t" /tmp/big/l$i; i=$((i+1)); done`,
+  ].join('\n'));
+  assert.equal(made.code, 0, made.stderr);
+  l.send({ type: 'listEntries', id: 'big', remoteId: 'alpha', paths: Array(requests).fill({ path: '/tmp/big', list: true }) });
+  await Promise.all(['q1', 'q2', 'q3'].map((id) => lookupOk(l, id)));
+  assert.equal((await answered(l, 'big')).type, 'end');
+  const children = l.frames.filter(f => f.id === 'big' && f.type === 'entry');
+  assert.equal(children.length, entries * requests);
+  assert.ok(children.every(f => Buffer.from(f.targetB64, 'base64').length === 4000));
+});
 
-  l.send(DERIVE('rt', ['env', 'LC_ALL=C', 'rm', '-rf', '--', '/tmp/cc-nothing-here']));
-  assert.equal((await l.waitFor(f => f.type === 'exit' && f.id === 'rt')).code, 0);
+// PINS "0 PROVIDERS LEFT IN BOX" for the file shells. A `docker exec` child is not an OS
+// descendant, so a provider that exits without ending them would leak them.
+live('a launcher that ends leaves no file shell in the container', async (t, d) => {
+  const { box, l } = await shellRig(t, d);
+  assert.equal(await bareShellCount(d.cli, box), 1, 'one is open before the shutdown');
+  l.closeStdin();
+  assert.equal((await l.exited).code, 0);
+  assert.equal(await settle(async () => (await bareShellCount(d.cli, box)) === 0), true);
+});
+
+// PINS what the shells are for, BY COUNT: with one open, neither a file operation nor a
+// marked command costs a docker invocation, and every unmarked command costs its own.
+live('operations in an open shell cost no docker invocation, and an unmarked command costs its own', async (t, d) => {
+  const { l, shim, warm } = await shellRig(t, d);
+  const argv = ['realpath', '-e', '--', '/tmp'];
+  for (let i = 0; i < 5; i++) {
+    await lookupOk(l, `n${i}`);
+    l.send({ type: 'exec', id: `m${i}`, remoteId: 'alpha', cwd: '/', stdin: 'ignore', argv, fileOp: true });
+    assert.equal((await answered(l, `m${i}`)).code, 0);
+    assert.equal(textOf(l.frames, `m${i}`), '/tmp\n');
+  }
+  assert.equal((await shim.calls()).length, warm);
+  l.send({ type: 'exec', id: 'own', remoteId: 'alpha', cwd: '/', stdin: 'ignore', argv });
   l.send({ type: 'exec', id: 'sh', remoteId: 'alpha', cwd: '/tmp', shell: 'printf shell' });
-  assert.equal((await l.waitFor(f => f.type === 'exit' && f.id === 'sh')).code, 0);
-
-  const calls = (await shim.calls()).slice(baseline);
-  assert.equal(calls.length, 2, `one docker exec each, and no more: ${JSON.stringify(calls)}`);
-  assert.equal(calls.some(isChannelCall), false, 'neither opened a second channel');
+  for (const id of ['own', 'sh']) assert.equal((await answered(l, id)).code, 0);
+  const calls = (await shim.calls()).slice(warm);
+  assert.equal(calls.length, 2, JSON.stringify(calls));
+  assert.equal(calls.some(isShellCall), false, 'neither opened a shell');
 });
 
-// PINS THE FAILURE ASYMMETRY at the box: the in-flight op fails `ETRANSPORT`
-// (never a retry — a mutating op that LANDED must not run twice), and the next
-// frame is served on a fresh channel with no second backoff layer of our own.
-live('killing the container-side channel shell fails the in-flight op with ETRANSPORT', async (t, d) => {
-  const box = await withContainer(t, d.cli);
-  const store = await tempStore();
-  t.after(() => store.cleanup());
-  await writeRecord(store.dir, dockerRecord('alpha', box));
-  const dir = await tempDir(t);
-  const shim = await countingShim(dir, d.cli);
+// PINS THE FAILURE ASYMMETRY at the box: the operation in flight fails `ETRANSPORT` and is
+// never tried again, as one that LANDED must not run twice; the next one is served.
+live('killing the container-side shell fails the operation in it with ETRANSPORT', async (t, d) => {
+  const { box, l } = await shellRig(t, d);
   const marker = newMarker();
   const fifo = await blockingFifo(t, d.cli, box, marker);
-
-  const l = launcherFor(t, store, shim.argv);
-  await l.hello();
-  await warmChannel(l, shim);
-
   l.send({ type: 'readFile', id: 'doomed', remoteId: 'alpha', path: fifo, length: 1_000_000 });
-  assert.equal(await settle(async () => (await markerCount(d.cli, box, marker)) > 0), true,
-    'the op must be in flight on the channel before the channel is killed');
+  assert.equal(await settle(async () => (await markerCount(d.cli, box, marker)) > 0), true, 'it runs');
 
-  // Kill the CHANNEL SHELL itself — every bare `/bin/sh` in the container.
+  // Every bare `/bin/sh` in the container.
   await inContainer(d.cli, box, [
     'for d in /proc/[0-9]*; do',
     '  c=$(tr \'\\0\' \'|\' < "$d/cmdline" 2>/dev/null)',
     '  [ "$c" = "/bin/sh|" ] && kill -9 "${d#/proc/}" 2>/dev/null',
     'done; true',
   ].join('\n'));
-
-  const err = await l.waitFor(f => f.type === 'error' && f.id === 'doomed');
-  assert.equal(err.code, 'ETRANSPORT',
-    'a dead channel is a TRANSPORT failure, kept out of cc\'s errno classifier');
-
-  l.send(LSTAT('next', '/tmp'));
-  assert.equal((await l.waitFor(f => f.type === 'exit' && f.id === 'next')).code, 0,
-    'and the very next frame is served, on the spawn path or a fresh channel');
+  assert.equal((await answered(l, 'doomed')).code, 'ETRANSPORT');
+  await lookupOk(l, 'next');
 });
 
 // A docker client that is one process holding the launcher's pipes, whatever `cli` starts:
@@ -1069,12 +915,12 @@ async function killableCli(t, cli) {
   return [process.execPath, file];
 }
 
-// The launcher's own children whose command line holds `needle`.
-async function clientsOf(l, needle) {
+// The launcher's own children whose command line matches `pattern`.
+async function clientsOf(l, pattern) {
   const hits = [];
   for (const pid of (await fs.readdir('/proc')).filter(p => /^\d+$/.test(p))) {
     const [stat, cmd] = await Promise.all(['stat', 'cmdline'].map(f => fs.readFile(`/proc/${pid}/${f}`, 'latin1').catch(() => '')));
-    if (Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]) === l.pid && cmd.includes(needle)) hits.push(Number(pid));
+    if (Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]) === l.pid && pattern.test(cmd)) hits.push(Number(pid));
   }
   return hits;
 }
@@ -1086,93 +932,63 @@ live('a docker client killed mid-write or mid-command is ETRANSPORT, and is reap
   const store = await tempStore();
   t.after(() => store.cleanup());
   await writeRecord(store.dir, dockerRecord('alpha', box));
-  const l = launcherFor(t, store, await killableCli(t, d.cli), { CODE_SYSTEM_CHANNEL: '0' });
+  const l = launcherFor(t, store, await killableCli(t, d.cli));
   await l.hello();
-  const markers = { w: newMarker(), e: newMarker() };
+  const marker = newMarker();
   // Nobody reads the FIFO, so the write stops in the middle.
-  const fifo = await blockingFifo(t, d.cli, box, markers.w);
-  l.send({ type: 'writeFile', id: 'w', remoteId: 'alpha', path: fifo });
-  l.send({ type: 'data', id: 'w', seq: 0, dataB64: Buffer.from('payload').toString('base64') });
-  l.send({ type: 'end', id: 'w' });
-  l.send({ type: 'exec', id: 'e', remoteId: 'alpha', cwd: '/tmp', argv: ['/bin/sh', '-c', `sleep ${markers.e}; :`], stdin: 'ignore' });
-  for (const [id, marker] of Object.entries(markers)) {
-    assert.ok(await settle(async () => (await markerCount(d.cli, box, marker)) > 0, 15_000), `${id} runs`);
-    const clients = await clientsOf(l, marker);
+  const fifo = await blockingFifo(t, d.cli, box, newMarker());
+  const held = () => holders(async (script) => (await inContainer(d.cli, box, script)).stdout, 'alpha');
+  const write = () => {
+    l.send({ type: 'writeFile', id: 'w', remoteId: 'alpha', path: fifo });
+    l.send({ type: 'data', id: 'w', seq: 0, dataB64: Buffer.from('payload').toString('base64') });
+    l.send({ type: 'end', id: 'w' });
+  };
+  const command = () => l.send({ type: 'exec', id: 'e', remoteId: 'alpha', cwd: '/tmp', argv: ['/bin/sh', '-c', `sleep ${marker}; :`], stdin: 'ignore' });
+  // The write's client is that of its shell, which gets the script on stdin.
+  for (const [id, start, client] of [['w', write, /\0\/bin\/sh\0$/], ['e', command, new RegExp(marker)]]) {
+    start();
+    // The shell, and what it runs.
+    assert.ok(await settle(async () => (await held()).length > 1, 15_000), `${id} runs`);
+    const clients = await clientsOf(l, client);
     assert.equal(clients.length, 1, `${id}: ${clients}`);
-    assert.ok(safeKill(clients[0], 'SIGKILL', { expect: marker }), 'the client was killed');
+    assert.ok(safeKill(clients[0], 'SIGKILL', { expect: 'client.mjs' }), 'the client was killed');
     const end = await l.waitFor(f => f.id === id && ['error', 'exit', 'writeFileResult'].includes(f.type), { timeoutMs: 15_000 });
     assert.deepEqual([end.type, end.code], ['error', 'ETRANSPORT'], JSON.stringify(end));
-    assert.equal(await settle(async () => (await markerCount(d.cli, box, marker)) === 0, 15_000), true, `${id} reaped: ${l.stderr}`);
+    assert.equal(await settle(async () => (await held()).length === 0, 15_000), true, `${id} reaped: ${l.stderr}`);
   }
 });
 
-// PINS THE UNDRAINED-PAYLOAD HAZARD OVER A REAL CONTAINER, at a size that
-// matters. The existing readFile/writeFile row exercises `EEXIST` with a
-// 34-byte payload, which fits a pipe buffer and so drains incidentally; this one
-// uses 256 KiB, where `head` provably dies of EPIPE with the remainder still in
-// the CHANNEL's stdin. The refusal must be correct AND the next, unrelated
-// operation must still be served.
-live('a 256 KiB write refused EEXIST on the channel leaves the next file op working', async (t, d) => {
-  const box = await withContainer(t, d.cli);
-  const store = await tempStore();
-  t.after(() => store.cleanup());
-  await writeRecord(store.dir, dockerRecord('alpha', box));
-  const dir = await tempDir(t);
-  const shim = await countingShim(dir, d.cli);
-
-  const l = launcherFor(t, store, shim.argv);
-  await l.hello();
-  await warmChannel(l, shim);
+// PINS THE UNDRAINED-PAYLOAD HAZARD OVER A REAL CONTAINER, at a size no pipe takes: the
+// refusal is correct, and what was left of the payload reaches no other operation.
+live('a 256 KiB write refused EEXIST leaves the next file operation working', async (t, d) => {
+  const { box, l } = await shellRig(t, d);
   assert.equal((await inContainer(d.cli, box, 'printf taken > /tmp/occupied')).code, 0);
 
   // 256 KiB of base64-able bytes, sent the way cc sends a writeFile.
   const payload = Buffer.alloc(256 * 1024, 0x7a);
-  // The precondition that makes this test ABOUT the channel: the refused write
-  // must ride it, not fall back to a per-op spawn.
-  const beforeWrite = await shim.calls().then(c => c.length);
   l.send({ type: 'writeFile', id: 'w1', remoteId: 'alpha', path: '/tmp/occupied', exclusive: true });
   for (let at = 0; at < payload.length; at += 64 * 1024) {
     l.send({ type: 'data', id: 'w1', seq: at / (64 * 1024),
       dataB64: payload.subarray(at, at + 64 * 1024).toString('base64') });
   }
   l.send({ type: 'end', id: 'w1' });
-  const err = await l.waitFor(f => (f.type === 'error' || f.type === 'writeFileResult') && f.id === 'w1');
-  assert.equal(err.type, 'error', `the write must be refused, not accepted: ${JSON.stringify(err)}`);
-  assert.equal(err.code, 'EEXIST', `got ${JSON.stringify(err)}`);
-  assert.equal(await shim.calls().then(c => c.length), beforeWrite,
-    'the refused write rode the channel — it cost no docker invocation of its own');
-
-  // THE ASSERTION THE HAZARD BREAKS: an unrelated op afterwards.
   l.send({ type: 'readFile', id: 'r1', remoteId: 'alpha', path: '/tmp/occupied' });
-  const end = await l.waitFor(f => (f.type === 'end' || f.type === 'error') && f.id === 'r1');
-  assert.equal(end.type, 'end', `the next file op must be served: ${JSON.stringify(end)}`);
-  assert.equal(bytesOf(l.frames, 'r1').toString('utf8'), 'taken',
-    'and answer correctly, not with the poisoned channel\'s leftovers');
+  assert.equal((await answered(l, 'w1')).code, 'EEXIST');
+  assert.equal((await answered(l, 'r1')).type, 'end');
+  assert.equal(bytesOf(l.frames, 'r1').toString('utf8'), 'taken');
   // The target was never touched, which is what `exclusive` promises.
   assert.equal((await inContainer(d.cli, box, 'wc -c < /tmp/occupied')).stdout.trim(), '5');
 });
 
-// PINS that `classifyFailure`'s operator-facing message is not lost to the
-// channel. A stopped container must still answer ENOREMOTE saying the provider
-// is attach-only — which is the answer that tells someone what to do — rather
-// than the ETRANSPORT the dead channel produced.
-live('a container stopped under an open channel still answers ENOREMOTE', async (t, d) => {
-  const box = await withContainer(t, d.cli);
-  const store = await tempStore();
-  t.after(() => store.cleanup());
-  await writeRecord(store.dir, dockerRecord('alpha', box));
-  const dir = await tempDir(t);
-  const shim = await countingShim(dir, d.cli);
-
-  const l = launcherFor(t, store, shim.argv);
-  await l.hello();
-  await warmChannel(l, shim);
-
+// PINS that `classifyFailure`'s operator-facing message is not lost to the shells. A
+// stopped container must still answer ENOREMOTE saying the provider is attach-only — which
+// is the answer that tells someone what to do — rather than the ETRANSPORT of a lost shell.
+live('a container stopped under an open shell still answers ENOREMOTE', async (t, d) => {
+  const { box, l } = await shellRig(t, d);
   // THE FIXTURE stops the container; the provider never may.
   assert.equal((await run([...d.cli, 'stop', '-t', '0', box])).code, 0);
-
-  l.send(LSTAT('afterstop', '/tmp'));
-  const err = await l.waitFor(f => f.type === 'error' && f.id === 'afterstop');
+  l.send(lookup('afterstop', '/tmp'));
+  const err = await answered(l, 'afterstop');
   assert.equal(err.code, 'ENOREMOTE', `got ${JSON.stringify(err)}`);
   assert.match(err.message, /ATTACH-ONLY/);
 });
@@ -1181,57 +997,22 @@ live('a container stopped under an open channel still answers ENOREMOTE', async 
 
 // PINS that the real `docker exec` passes an early end of input through to the
 // far side, and that the write then leaves the target alone.
-live('a write whose payload is cut leaves the target alone, one exec per op', async (t, d) => {
+live('a write whose payload is cut leaves the target alone', async (t, d) => {
   const box = await withContainer(t, d.cli);
   const tr = createDockerTransport({ cli: d.cli });
-  const runner = (transport) => makeRunner(transport, { container: box }, 'alpha');
+  const runner = (transport) => poolRunner(t, transport, { remoteId: 'alpha', config: { container: box } });
   await assertCutWritesLeaveTarget(runner(tr), (n) => runner(cutTransport(tr, n)));
-});
-
-// PINS the same on the held-open channel, the client losing the payload.
-live('a write whose payload is cut leaves the target alone, on the channel', async (t, d) => {
-  const box = await withContainer(t, d.cli);
-  const tr = createDockerTransport({ cli: d.cli });
-  const relay = path.join(path.dirname(fileURLToPath(import.meta.url)), 'cutRelay.mjs');
-  const pools = [];
-  t.after(() => { for (const p of pools) p.close(); });
-  const cut = (n) => {
-    const transport = {
-      ...tr,
-      channelPlan(config, opts) {
-        const plan = tr.channelPlan(config, opts);
-        return { ...plan, file: process.execPath, args: [relay, String(n), plan.file, ...plan.args] };
-      },
-    };
-    const pool = new ChannelPool({ transport });
-    pools.push(pool);
-    return makeRunner(cutTransport(transport, n), { container: box }, 'alpha', { channels: pool });
-  };
-  await assertCutWritesLeaveTarget(makeRunner(tr, { container: box }, 'alpha'), cut);
-  for (const p of pools) assert.equal(p.stats().carried, 1, 'the write rode the channel');
 });
 
 // ── a read that fails or is cut short ────────────────────────────────
 
 // PINS that over the real `docker exec` a failed or shortened read is refused,
 // and a whole one is exact.
-live('a read that fails or is cut short is refused, one exec per op', async (t, d) => {
+live('a read that fails or is cut short is refused', async (t, d) => {
   const box = await withContainer(t, d.cli);
   const tr = createDockerTransport({ cli: d.cli });
-  const runner = (transport) => makeRunner(transport, { container: box }, 'alpha');
+  const runner = (transport) => poolRunner(t, transport, { remoteId: 'alpha', config: { container: box } });
   await assertUnfinishedReadsRefused(runner(tr), (n) => runner(cutOutputTransport(tr, n)));
-});
-
-// PINS the same for a failed read on the held-open channel.
-live('a read that fails is refused on the channel', async (t, d) => {
-  const box = await withContainer(t, d.cli);
-  const tr = createDockerTransport({ cli: d.cli });
-  const pool = new ChannelPool({ transport: tr });
-  t.after(() => pool.close());
-  await assertUnfinishedReadsRefused(makeRunner(tr, { container: box }, 'alpha', { channels: pool }), null);
-  // mktemp, the write, four reads, rm.
-  assert.equal(pool.stats().carried, 7, 'every op rode the channel');
-  assert.equal(pool.stats().channels, 1, 'no channel was reopened');
 });
 
 // ── terminals ────────────────────────────────────────────────────────

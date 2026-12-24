@@ -27,16 +27,14 @@ const EDIT_NOTE_HINT = 'Including a password, a key file or Run as: a different 
 
 /** Built from the SERVED bounds, so no value is restated here. */
 function maxChannelsHint(kind: string, cap: { min: number; default: number; max: number }): string {
-  return 'How many commands code-system runs at once on this remote over held-open channels — file reads'
-    + ' and writes, and code-conductor\'s own file lookups. An operation that finds every channel busy waits'
-    + ' for one to come free.'
+  return 'How many of code-conductor\'s own file operations (reads, writes, look-ups, listings) run at once on'
+    + ' this remote. An operation that finds them all busy waits for one to finish.'
     + (kind === 'ssh'
-      ? ' Over SSH each channel is one login on the server, so a high cap can reach the server\'s limit on'
-        + ' logins at once.'
+      ? ' Over SSH they share one login. A server that allows fewer sessions per connection gives fewer.'
       : '')
     + ` Empty means the default (${cap.default}); ${cap.min}–${cap.max}.`
-    + ' Applies from the next operation without reconnecting; lowering it closes idle channels above the'
-    + ' new cap. Changing it does not switch this remote off.';
+    + ' Applies from the next operation without reconnecting; lowering it ends no running operation.'
+    + ' Changing it does not switch this remote off.';
 }
 
 /** A label row: the label, and its "?" when the field has an explanation. The row anchors the tip. */

@@ -13,7 +13,7 @@ import { appendFileSync } from 'node:fs';
 
 import { execEnv } from '../src/launcher/kinds/config.mjs';
 import { TOKEN_VAR } from '../src/launcher/kinds/reapscript.mjs';
-import { cutPlan } from './cutTransport.mjs';
+import { cutTransport } from './cutTransport.mjs';
 
 // Waits for a file, then becomes the rest of its argv: how a test holds a
 // command back until it has arranged what the command must find.
@@ -22,7 +22,7 @@ const GATED = 'while [ ! -e "$1" ]; do sleep 0.01; done; shift; exec "$@"';
 export function createTransport(opts = {}) {
   const reapLog = process.env.CODE_SYSTEM_FAKE_REAP_LOG ?? null;
   const processGroupSignal = opts.processGroupSignal !== false;
-  return {
+  const transport = {
     kind: 'fake',
     processGroupSignal,
     // True so the store-backed routing gate is exercised: an absent or unknown
@@ -32,36 +32,26 @@ export function createTransport(opts = {}) {
 
     validateConfig(raw) { return { ok: true, config: raw && typeof raw === 'object' ? raw : {} }; },
 
-    // OPT-IN, by env var, so every existing `--kind fake` test stays
-    // byte-identical: without it the launcher builds no pool at all and nothing
-    // about the channel is in play. With it, the channel is this machine's own
-    // `/bin/sh` — which is exactly what `docker exec -i <container> /bin/sh`
-    // hands the pool, minus the container.
-    //
-    // CODE_SYSTEM_FAKE_CHANNEL_OPENS=<dir> makes each channel drop one file in
-    // <dir> as it starts, so a test can count opens live; the trailing remoteId
-    // also makes the pool's bucket key per remote, as docker's `-e CC_REMOTE`
-    // does. Unset, the plan is the plain shell above.
-    ...(process.env.CODE_SYSTEM_FAKE_CHANNEL === '1' ? {
-      channelPlan(_config, { remoteId = null } = {}) {
-        const opens = process.env.CODE_SYSTEM_FAKE_CHANNEL_OPENS;
-        if (opens) {
-          return {
-            file: '/bin/sh',
-            args: ['-c', ': > "$1/$$"; exec /bin/sh', 'sh', opens, remoteId ?? ''],
-            env: execEnv(null, remoteId),
-          };
-        }
-        return { file: '/bin/sh', args: [], env: execEnv(null, remoteId) };
-      },
-    } : {}),
+    // As `host` does it. CODE_SYSTEM_FAKE_SHELL_OPENS=<dir> makes each shell drop one
+    // file in <dir> as it starts, so a test can count them.
+    fileShells(_config, { remoteId = null } = {}) {
+      const opens = process.env.CODE_SYSTEM_FAKE_SHELL_OPENS;
+      return {
+        plan: (token) => ({
+          file: '/bin/sh',
+          args: opens ? ['-c', ': > "$1/$$"; exec /bin/sh', 'sh', opens] : [],
+          cwd: '/',
+          env: { ...(execEnv(null, remoteId) ?? process.env), [TOKEN_VAR]: token },
+        }),
+      };
+    },
 
-    // OPT-IN, like the channel: TERMINALS on this machine, the way `host` runs
+    // OPT-IN, by env var: TERMINALS on this machine, the way `host` runs
     // them — the trampoline under the helper, with the plumbing on its own
     // environment. Four test seams ride it: CODE_SYSTEM_FAKE_PTY_MODE=child keeps the
     // trampoline as the program's parent; CODE_SYSTEM_FAKE_PTY_GATE holds the
     // trampoline back until a file exists; CODE_SYSTEM_FAKE_PTY_RELAY=1 turns on
-    // the resize relay (whose `stty` then runs through `spawnPlan` below); and a
+    // the resize relay (whose `stty` then runs in a file shell, above); and a
     // record's `config.ptyFail` makes the "client" exit before `STARTED`, with
     // a head the classifier below does (`down`) or does not (`garbage`) know,
     // or after taking the blob on an echoing tty (`afterOverlay`).
@@ -96,18 +86,11 @@ export function createTransport(opts = {}) {
     } : {}),
 
     spawnPlan(_config, req) {
-      const relayGate = process.env.CODE_SYSTEM_FAKE_RELAY_GATE;
-      const argv = relayGate && req.argv?.[0] === '/bin/sh' && req.argv[1] === '-c'
-        ? ['/bin/sh', '-c', GATED, 'sh', relayGate, ...req.argv]
-        : req.argv;
       const [file, args] = req.shell !== null
         ? ['bash', ['-lc', req.shell]]
-        : [String(argv?.[0]), (argv ?? []).slice(1)];
+        : [String(req.argv?.[0]), (req.argv ?? []).slice(1)];
       // Same composer the real kinds use: the frame's env, CC_REMOTE last.
-      const plan = { file, args, cwd: req.cwd, env: execEnv(req.env, req.remoteId), detached: processGroupSignal };
-      // CODE_SYSTEM_FAKE_STDIN_CUT=<n> ends every piped payload after n bytes.
-      const cut = process.env.CODE_SYSTEM_FAKE_STDIN_CUT;
-      return cut !== undefined && req.stdinMode === 'pipe' ? cutPlan(plan, Number(cut)) : plan;
+      return { file, args, cwd: req.cwd, env: execEnv(req.env, req.remoteId), detached: processGroupSignal };
     },
 
     async reachability() {
@@ -123,4 +106,7 @@ export function createTransport(opts = {}) {
       }
     },
   };
+  // CODE_SYSTEM_FAKE_STDIN_CUT=<n> ends the first payload in each shell after n bytes.
+  const cut = process.env.CODE_SYSTEM_FAKE_STDIN_CUT;
+  return cut === undefined ? transport : cutTransport(transport, Number(cut));
 }

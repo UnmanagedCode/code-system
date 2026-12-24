@@ -13,7 +13,7 @@ import path from 'node:path';
 import {
   PROBE_SCRIPT, needsProbe, parseProbeOutput, probeBaseline, refreshBaseline, unknownBaseline,
 } from '../src/baseline.mjs';
-import { NOT_STARTED, unsent, verdict } from '../src/launcher/completion.mjs';
+import { Completion, NOT_STARTED, verdict } from '../src/launcher/completion.mjs';
 import { ProtocolError } from '../src/launcher/protocol.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import { createHostTransport } from '../src/launcher/kinds/host.mjs';
@@ -380,7 +380,9 @@ test('a probe that never started is judged by who ended it', async () => {
   assert.deepEqual([closed.state, closed.missing[0].detail], ['unsupported', 'This account is not available']);
   const cmd = Object.assign(new Error('x'), { reason: 'cmd-shell' });
   // The errors are `verdict`'s own, so the probe and an operation judge an end alike.
-  const ended = (code, signal = null) => verdict({ marks: unsent('reset'), client: true, code, signal }).error;
+  const marks = new Completion('0');
+  marks.push('stderr', Buffer.from('reset'));
+  const ended = (code, signal = null) => verdict({ marks, client: true, code, signal }).error;
   for (const [code, signal] of [[0], [255], [null, 'SIGKILL']]) {
     assert.equal(await of(ended(code, signal)), null, `${code} ${signal}`);
     assert.equal(await of(cmd, ended(code, signal)), null, `${code} ${signal}, on the second try`);

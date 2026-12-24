@@ -267,11 +267,11 @@ test('exposedConfig keeps declared fields and names everything else', () => {
 
 // PINS `KIND_META.channelPool` to the transport it describes. The flag exists
 // so the card poll never builds a transport; this is what stops it drifting
-// from whether the kind really offers `channelPlan` — a kind that grew a pool
+// from whether the kind really offers `fileShells` — a kind that grew a pool
 // with no flag would hide its cap field, one that lost it would show a dead one.
-test('a kind flags channelPool exactly when its transport offers channelPlan', () => {
+test('a kind flags channelPool exactly when its transport offers fileShells', () => {
   for (const k of REGISTERED_KINDS) {
-    assert.equal(hasChannelPool(k), typeof createTransport(k).channelPlan === 'function', k);
+    assert.equal(hasChannelPool(k), typeof createTransport(k).fileShells === 'function', k);
   }
   assert.equal(hasChannelPool('constructor'), false, 'an inherited name is no kind');
 });

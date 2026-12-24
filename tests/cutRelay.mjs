@@ -1,7 +1,6 @@
-// A CHANNEL CLIENT THAT LOSES THE PAYLOAD PART-WAY: `node cutRelay.mjs <n>
-// <cmd…>` relays stdin and stdout to `<cmd>` and, once the pool's ready marker
-// has come back, forwards exactly `n` more stdin bytes and ends the child's
-// stdin. The counterpart of cutTransport.mjs for an op carried on a channel.
+// A CLIENT THAT LOSES THE PAYLOAD PART-WAY: `node cutRelay.mjs <n> <cmd…>` relays stdin
+// and stdout to `<cmd>` and, once shell.mjs's ready mark has come back, forwards exactly
+// `n` more stdin bytes and ends the child's stdin.
 
 import { spawn } from 'node:child_process';
 
@@ -10,7 +9,7 @@ const MARKER = 'CCRDY-';
 
 const child = spawn(file, args, { stdio: ['pipe', 'pipe', 'inherit'] });
 
-let left = null; // null until the marker has been seen
+let left = null; // null until the mark has been seen
 let ended = false;
 let tail = '';
 
