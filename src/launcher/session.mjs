@@ -282,7 +282,7 @@ export class Session {
       config: remote?.config ?? {},
       handle: {
         pid: child.pid ?? null, token, remoteId: remote?.remoteId ?? null, loginShell: remote?.loginShell,
-        startedAt: Date.now(), anyProgram: true,
+        anyProgram: true,
       },
       killGraceMs: typeof f.killGraceMs === 'number' ? f.killGraceMs : DEFAULT_KILL_GRACE_MS,
     };

@@ -177,10 +177,8 @@ test('with the resize relay, input after a resize waits for the relay', { skip: 
 
 test('close reaps with the terminal\'s own session, kills the program, and emits nothing more', { skip: SKIP }, async (t) => {
   const { l, cwd, reaps } = await rig(t);
-  const asked = Date.now();
   open(l, 't1', cwd, ['sh', '-c', 'echo PID=$$; exec sleep 1000']);
   await until(l, 't1', /PID=\d+/);
-  const up = Date.now();
   const pid = Number(/PID=(\d+)/.exec(outOf(l, 't1'))[1]);
   assert.ok(alive(pid), 'running before the close');
   const before = framesOf(l, 't1').length;
@@ -190,7 +188,6 @@ test('close reaps with the terminal\'s own session, kills the program, and emits
   assert.equal(r.sid, String(pid), 'scoped to the session the marker named — the program leads it here');
   assert.equal(r.remoteId, 'alpha');
   assert.match(r.token, /^[0-9a-f]{24}$/);
-  assert.ok(r.startedAt >= asked && r.startedAt <= up, 'with the time the terminal was started');
   assert.ok(await settle(() => !alive(pid), 5_000), 'the program is gone');
   await barrier(l, cwd);
   assert.equal(framesOf(l, 't1').length, before, 'no frame after close');

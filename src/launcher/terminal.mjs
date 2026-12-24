@@ -191,7 +191,7 @@ export class Terminals {
       config: remote?.config ?? {},
       // For the resize relay, which goes to this remote's file shells.
       remote,
-      handle: { pid: null, token, remoteId, sid: null, loginShell: remote?.loginShell, startedAt: Date.now() },
+      handle: { pid: null, token, remoteId, sid: null, loginShell: remote?.loginShell },
       started: false,
       closed: false,
       // What each marker asks for, until it has been sent.

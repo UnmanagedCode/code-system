@@ -62,7 +62,6 @@ function commandFor({ nonce, script, payload }) {
 }
 
 class Shell {
-  startedAt = Date.now();
   ended = false;
   /** Called once, when the shell is gone: `lost` says whether an operation was running. */
   onEnd = (_lost) => {};

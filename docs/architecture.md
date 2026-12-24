@@ -116,8 +116,8 @@ kind that needs it puts it on the far side inside its own `spawnPlan`.
 `reap` may **throw**, and that is part of the contract: a kind that cannot prove
 its relay reached the far side must say so rather than return quietly. The core
 reports it and carries on. It resolves to how many processes it ended, which decides
-whether a later trigger sends another ("Shutdown and reaping"). `handle` also carries
-`startedAt` and, for a caller's own command, `anyProgram`; the typedef says who reads them.
+whether a later trigger sends another ("Shutdown and reaping"). For a caller's own command `handle`
+also carries `anyProgram`; the typedef says what for.
 
 `connect(config)` / `disconnect(config)` are **required on every registered
 kind** — they are the operator gate's per-kind side effect, not a multiplexing
@@ -1459,35 +1459,30 @@ says so of the stored `loginShell`; a host not determined gets the shared script
 | | First look | Second look |
 |---|---|---|
 | Finds | Git Bash's own processes and the native programs they started, in `/proc` | every native program of the same user |
-| When | always | only with `handle.anyProgram` (set in `Session.#spawnExec`) and on Git Bash, not WSL |
-| How | bash builtins; a background reader prints one line per entry | PowerShell compiles a small class (`NATIVE_CLASS`) |
+| When | always | only with `handle.anyProgram` (set in `Session.#exec`) and on Git Bash, not WSL |
+| How | one loop of bash builtins | PowerShell compiles a small class (`NATIVE_CLASS`) |
 | Match | one entry of `/proc/<pid>/environ` equal to `CC_EXEC_TOKEN=<token>` | the same entry in the start-up environment block |
 | Ends it with | `kill -9`; a terminal's session gets HUP first | `TerminateProcess` through the handle it was read with, so a reused pid cannot be hit |
 
 - **The second look ended something:** the first is taken once more, as a native program
   can have started a shell.
-- **An entry that does not answer within `READ_LIMIT_S`:** the reader is killed and a new
-  one goes on behind that entry. After `MAX_STOPS` of them the rest is given up.
-- **Such an entry is in doubt only if its process started after the command**, by its
-  `stat` and `handle.startedAt`. Age never decides whether a process is read: a wrong age
-  must not hide one of the command's.
-- **Limits:** `WINDOWS_REAP_TIMEOUT_MS` for the client, longer than the script takes by its
-  own (`READ_LIMIT_S`, `NATIVE_LIMIT_S`). Nothing waits for it except shutdown, which
-  stays at `REAP_DEADLINE_MS`; a script whose client has gone still finishes.
+- **The script has no limit of its own:** `WINDOWS_REAP_TIMEOUT_MS` bounds the client.
+  Nothing waits for it except shutdown, which stays at `REAP_DEADLINE_MS`; a script whose
+  client has gone still finishes.
+- **Known limit:** reading the `/proc` entry of a stuck Windows process may never return.
+  The reap then ends with `no answer within <n> ms`, and what is listed after that entry
+  stays.
 - **The count may include a program's console host**, which has the same environment.
 
 | The script answers | Result |
 |---|---|
 | `CCREAP ok <ended> <read>` | success |
 | `CCREAP blind`, exit 3 | warning: no environment could be read |
-| `CCREAP partial … unread=<pids>` | warning: these started after the command and could not be checked |
-| `CCREAP partial … skipped=<n>` | warning: given up after too many that could not be read |
-| `CCREAP partial … native=none` | warning: PowerShell did not answer, or may not compile |
-| `CCREAP partial … left=<n>` | warning: found, but could not be ended |
+| `CCREAP partial <ended> <read> <why>` | warning that quotes the line: native programs could not be looked for, or not ended |
 
 A `partial` counts as a failed reap for the rule above, pinned by the
-`tests/sshkind.test.mjs` test "reap: every doubt in a Windows host's answer fails it, by
-name". What the script itself finds, ends and answers is pinned by
+`tests/sshkind.test.mjs` test "reap: every doubt in a Windows host's answer fails it, in
+the script's own words". What the script itself finds, ends and answers is pinned by
 `tests/winreap.test.mjs`, and on a real host by `tests/ssh-windows-live.test.mjs`.
 
 ## Test patterns

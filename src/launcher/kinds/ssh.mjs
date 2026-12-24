@@ -44,7 +44,7 @@ import { PTY_INPUT_WINDOW_BYTES, ProtocolError } from '../protocol.mjs';
 import { openFailure } from '../shell.mjs';
 import { REAP_TAG, TOKEN_VAR, reapScriptFor, reapedCount } from './reapscript.mjs';
 import { PTY_ENV_BIN } from './ptyscript.mjs';
-import { buildWindowsReapScript, readWindowsReap } from './winreap.mjs';
+import { buildWindowsReapScript } from './winreap.mjs';
 
 // THE ONE PLACE an ssh remote command string is made. Every builder hands it
 // WORDS, never a pre-joined string.
@@ -374,12 +374,9 @@ const CONNECT_TIMEOUT_MS = 15_000;
 // DEFAULT_SHUTDOWN_GRACE_MS (2000).
 const REAP_TIMEOUT_MS = 1_200;
 // The same on a Windows host, where every process start costs and several reaps at once
-// slow each other down. Room for a login and for all of `winreap.mjs`'s own limits, so
-// that the script gives up first and says why. Nothing waits this long:
-// `Session.shutdown` has its own deadline.
+// slow each other down. It is also what ends the wait for a process there that nobody can
+// read. Nothing else waits this long: `Session.shutdown` has its own deadline.
 const WINDOWS_REAP_TIMEOUT_MS = 15_000;
-// What a reap's own delivery may add to the age of the command it looks for.
-const REAP_DELIVERY_MS = 10_000;
 
 // Seconds, for ssh's own ConnectTimeout. Half of criterion 10: nothing waits on
 // TCP past this, so an unreachable host answers ENOREMOTE in seconds rather
@@ -1510,7 +1507,7 @@ export function createSshTransport({ cli, env = process.env } = {}) {
       // itself — the token appears only inside the script it scans FOR.
       const windows = isWindows(handle.loginShell);
       const words = windows
-        ? [SHELL_INTERPRETER, '-c', buildWindowsReapScript(handle, { ageMs: Date.now() - (handle.startedAt ?? 0) + REAP_DELIVERY_MS })]
+        ? [SHELL_INTERPRETER, '-c', buildWindowsReapScript(handle)]
         : [REAP_SHELL, '-c', reapScriptFor(handle)];
       const { command: remote, stdinHead } = commandDelivery(remoteCommand(words), handle);
       const auth = sshAuth(config, env);
@@ -1525,11 +1522,8 @@ export function createSshTransport({ cli, env = process.env } = {}) {
       // and session.#reap REPORTS it without taking the connection down.
       // An answer counts even when the client had not closed by the limit: something else
       // can hold it open.
-      const { ended = null, doubt = null } = (windows ? readWindowsReap(res.stdout) : { ended: reapedCount(res.stdout) }) ?? {};
-      if ((res.code === 0 || res.timedOut) && ended !== null) {
-        if (doubt === null) return ended;
-        throw new Error(`the reap on '${dest}' ended ${ended}, but ${doubt} — a remote process may have survived`);
-      }
+      const ended = reapedCount(res.stdout);
+      if ((res.code === 0 || res.timedOut) && ended !== null) return ended;
 
       // THE ONE BENIGN FAILURE: the host is not there, so its processes went
       // with it. Recognised through the SAME classifier the exec path uses, so
@@ -1542,7 +1536,7 @@ export function createSshTransport({ cli, env = process.env } = {}) {
 
       const why = res.stdout.startsWith(`${REAP_TAG} blind`)
         ? 'the target could not read any /proc/<pid>/environ (no `tr`, or no readable /proc)'
-        : res.timedOut ? `no answer within ${timeoutMs} ms`
+        : res.timedOut && !res.stdout.startsWith(REAP_TAG) ? `no answer within ${timeoutMs} ms`
           : first(res.error?.message || res.stdout || res.stderr) || `exit ${res.code}`;
       throw new Error(
         `reap could not be proved to have run on '${dest}': ${why}`

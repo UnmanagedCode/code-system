@@ -1453,52 +1453,34 @@ test('reap: a Windows host gets longer to answer than any other', async (t) => {
 });
 
 // PINS what a Windows host is asked to do: its own script, whichever shell answers there,
-// built from the handle's own `anyProgram`, `sid` and age. A flag or a start time lost on
-// the way would leave native programs running, or put nothing or everything in doubt.
+// built from the handle's own `anyProgram` and `sid`. A flag lost on the way would leave
+// native programs running, or a terminal's session.
 test('reap: a Windows host is sent its own script, with what the handle says', async (t) => {
   const dir = await withTmpdir(t);
-  const now = Date.now();
-  t.mock.method(Date, 'now', () => now);
   const sent = path.join(dir, 'sent');
   const tr = await scriptedSsh(t, `for a; do last=$a; done; { printf '%s' "$last"; cat; } > '${sent}'; echo 'CCREAP ok 2 3'`);
-  const scriptFor = async (handle) => {
-    assert.equal(await tr.reap(CONFIG, handle), 2);
-    const text = await fs.readFile(sent, 'utf8');
-    const words = text.slice(text.indexOf(" '/bin/bash' '-c' ")).replace(/( #\w+|\n\}\n)$/, '');
-    const [shell, flag, script, ...more] = shellTokens(words);
-    assert.deepEqual([shell, flag, more], ['/bin/bash', '-c', []]);
-    return script;
-  };
-  const ageOf = (script) => Number(/^since=.*\*10-(\d+)\)\)/m.exec(script)[1]);
   for (const loginShell of ['git-bash', 'cmd']) {
-    const base = { pid: null, token: 'tok', remoteId: 'r1', loginShell, startedAt: now };
-    const youngest = ageOf(await scriptFor(base));
-    assert.ok(youngest > 0, 'never younger than the command, as the reap takes time to arrive');
     for (const over of [{}, { anyProgram: true }, { sid: '77' }]) {
-      const handle = { ...base, ...over, startedAt: now - 3_600_000 };
-      assert.equal(await scriptFor(handle), buildWindowsReapScript(handle, { ageMs: youngest + 3_600_000 }),
-        `${loginShell} ${JSON.stringify(over)}`);
+      const handle = { pid: null, token: 'tok', remoteId: 'r1', loginShell, ...over };
+      assert.equal(await tr.reap(CONFIG, handle), 2);
+      const text = await fs.readFile(sent, 'utf8');
+      const words = text.slice(text.indexOf(" '/bin/bash' '-c' ")).replace(/( #\w+|\n\}\n)$/, '');
+      assert.deepEqual(shellTokens(words), ['/bin/bash', '-c', buildWindowsReapScript(handle)], `${loginShell} ${JSON.stringify(over)}`);
     }
   }
 });
 
-// PINS that a Windows host's answer with a doubt in it is a failed reap, which says how
-// many it ended, what is in doubt, and that something may be left. `ok` is the control.
-test('reap: every doubt in a Windows host\'s answer fails it, by name', async (t) => {
+// PINS that a Windows host's answer with a doubt in it is a failed reap, which quotes what
+// the script said, also when its client was still open at the limit. `ok` is the control.
+test('reap: every doubt in a Windows host\'s answer fails it, in the script\'s own words', async (t) => {
   await withTmpdir(t);
-  const answer = async (line) => reapOn(await scriptedSsh(t, `echo '${line}'`), 'git-bash');
-  assert.equal(await answer('CCREAP ok 2 5'), 2);
-  await Promise.all([
-    ['unread=41,42', [/could not be checked: 41, 42\b/]],
-    ['skipped=7', [/\b7 more processes were not checked/]],
-    ['native=none', [/native Windows programs could not be looked for/]],
-    ['left=3', [/\b3 native Windows programs could not be ended/]],
-    ['unread=41 skipped=7 left=3', [/checked: 41\b/, /\b7 more/, /\b3 native/]],
-  ].map(async ([why, says]) => {
-    const failed = await answer(`CCREAP partial 2 5 ${why}`);
-    assert.equal(typeof failed, 'string', `${why}: it must reject`);
-    for (const say of [/ended 2\b/, /may have survived/, ...says]) assert.match(failed, say, why);
-  }));
+  const answer = async (script, loginShell = 'git-bash') => reapOn(await scriptedSsh(t, script), loginShell);
+  assert.equal(await answer('echo CCREAP ok 2 5'), 2);
+  const doubt = 'echo CCREAP partial 2 5 one could not be ended';
+  // The short limit of any other host, so that the test need not wait for the long one.
+  for (const failed of await Promise.all([answer(doubt), answer(`${doubt}; exec sleep 20`, 'posix')])) {
+    assert.match(failed, /CCREAP partial 2 5 one could not be ended.*may have survived/);
+  }
 });
 
 // ── U18: where the control directory is created, and where it is NOT ──
