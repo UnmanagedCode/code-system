@@ -12,7 +12,7 @@ import {
 //
 // The rationale for an env var rather than a store field or a launch flag is
 // docker's, unchanged, and single-homed at docs/architecture.md → "Why the
-// docker CLI is an env var rather than a store field or a launch flag".
+// docker and ssh CLIs are env vars rather than store fields or launch flags".
 export const SSH_ENV = 'CODE_SYSTEM_SSH';
 // `env`'s own exit for a command it could not exec (a missing binary).
 const ENV_EXEC_EXIT = 127;

@@ -229,8 +229,8 @@ hold no secret.
 - **An authenticated agent can load the broker's one event loop** with a high
   rate of small valid frames (pings, acks), a CPU cost every remote shares. It
   needs the remote's secret; credit and backpressure bound memory, not CPU.
-- **Pre-authentication slots** can be held by anyone who reaches the port (see
-  the README's Known limitations).
+- **Pre-authentication slots** can be held by anyone who reaches the port
+  ([`features.md`](features.md#known-limits)).
 
 ## Bridge ⇄ broker (the unix socket)
 
@@ -254,16 +254,5 @@ authenticated with another is refused `stale-key`.
 
 ### The bridge's outcome line
 
-When the outcome is the bridge's own, it writes one stderr line
-`code-system-agent: <tag> <message>` and exits **127** (`never-started`) or
-**255** (every other tag). Otherwise it exits as the far command did: its code,
-or 128+n for a signal — in a terminal it re-raises the signal on itself instead.
-
-| Tag | Meaning |
-|---|---|
-| `broker-down` | nothing answers on the socket; quotes `broker-error.json` when present |
-| `not-connected` | no session for the remote; names the last refusal |
-| `stale-key` | the session used a previous secret |
-| `too-many-streams` | `maxStreamsPerSession` reached |
-| `lost` | the session ended while the command ran |
-| `never-started <ERRNO>` | the agent's `failed`, with its own message |
+The stderr line a bridge ends with when the outcome is its own, its tags and exit codes:
+[`protocol.md`](protocol.md#how-an-agent-failure-becomes-a-code).
