@@ -8,7 +8,7 @@ Each **remote** — one Docker container, one SSH host, or one machine running t
 dial-in agent — is one card. The card
 UI is where a remote is added, edited and removed — the only place a remote is
 written. cc asks each provider which remotes it is configured for (`listRemotes`,
-which both providers answer — see [`protocol.md`](protocol.md) → "Remote
+which every provider answers — see [`protocol.md`](protocol.md) → "Remote
 enumeration") and shows the answer in its project dialogs' *Remote* dropdown and
 its `enumerate_remotes` MCP tool. That list is the configured set only; the
 cards and `list_remotes` list every record.
@@ -148,7 +148,7 @@ the container is not running until you start it.
 ## A card tells you when a target cannot work
 
 A remote is **never shown as healthy on a target that will fail cc's first
-`readDir`.** Beyond "is it reachable", each card carries a **tooling-baseline**
+folder listing.** Beyond "is it reachable", each card carries a **tooling-baseline**
 verdict:
 
 | Verdict | Meaning |
@@ -157,10 +157,10 @@ verdict:
 | `unsupported` | it does not — the card lists each missing capability, the probe that caught it, and **the target's own error text** |
 | `unknown` | not probed yet |
 
-Running the provider on cc's host does not free the *target* from cc's tooling
-requirements: cc derives `stat`, `readDir`, `realpath`, `mkdir`, `removeTree`,
-`unlink` and `chmod` by sending commands with GNU-specific arguments. So a
-target needs **GNU coreutils, GNU findutils and a POSIX shell**.
+Running the provider on cc's host does not free the *target* from tooling
+requirements: cc derives `stat`, `realpath`, `mkdir`, `removeTree`, `unlink` and
+`chmod` by sending commands with GNU-specific arguments, and folders are listed with
+GNU `find`. So a target needs **GNU coreutils, GNU findutils and a POSIX shell**.
 
 An **ssh** target also needs a POSIX `/bin/sh` and a `/usr/bin/env` that accepts
 `-i` and `--` (BusyBox's does), and its login shell must be a POSIX shell
@@ -194,10 +194,6 @@ sshd needs no setting. Its default shell (registry
   message says to reconnect. After a change to PowerShell it is PowerShell's own
   error text; once reconnected, the card and every refused operation name
   PowerShell.
-- **Going through `cmd.exe` costs next to nothing.** `/bin/true` over an open
-  connection took as long as with Git Bash as the default shell: a median difference
-  under 1 ms in 51 alternating runs, where single runs differ by about 20 ms. A
-  9,000-character command took about 23 ms more than a short one.
 - **A `cmd.exe` AutoRun command that prints anything breaks the check** (registry
   `Software\Microsoft\Command Processor\AutoRun`), as its output comes before ours.
 
@@ -208,49 +204,15 @@ folders and every drive, at `/c`, `/d` and so on:
 - **A drive that is not ready is absent**, like a detached one.
 - **Drive names are lower case.** `/C` does not exist for a worker.
 
-Known limits, found live:
-
-- **Stopping a command ends everything it started**, native Windows programs included, also those started with `start /b`. Three kinds are out of reach, without a warning: a program that runs elevated or as another user, one started with a cleaned environment, and one started from WSL.
-- **A host whose card has not been checked yet** is cleaned up as a Linux host is, so a native program started by another native program may go on.
-- **A warning about a reap means "could not be checked", not "is running".** It is on the launcher's stderr, which cc shows only if the launcher dies. What cc is always told, on the `exit` of a command it had stopped, is that something may survive (`descendantsMaySurvive`).
-- **Looking for native programs needs PowerShell.** Where it is missing, or a policy or security product stops it from compiling, Git Bash programs and the native ones they started directly are still ended, and every stopped command warns that the others could not be looked for. A strict security product may also report the look itself, because it reads the environment of other processes.
-- **A stuck process that nobody can read can make a clean-up fail**, with the warning `no answer within 15000 ms`, and something the command started may stay behind. End the stuck process with `Stop-Process`.
-- **When cc shuts down** the launcher leaves after `REAP_DEADLINE_MS`. A clean-up that takes longer finishes on the target, but can no longer warn.
-- A forced `command=` in `authorized_keys` is broken under multiplexing, because Win32-OpenSSH keeps `SSH_ORIGINAL_COMMAND` stale across mux sessions.
-- Git Bash ignores a literal CR in **script text** (a shell command), as it does locally. Arguments, environment values, paths and file contents keep theirs.
-- Git Bash rewrites POSIX paths in the arguments of a **native Windows program** it starts (`git.exe` sees `/usr/bin` as `C:/…/Git/usr/bin`), as it does locally.
-- A command over 1 MiB is refused with an error that says so. The same limit holds for any ssh host until its card has been checked once. Put the data in a file or on stdin. A Linux host takes less, and nothing runs past its limit: about 128 KiB for any command once the card has been checked, and before that for a shell command or one with a CR in an argument. The errors are in `docs/protocol.md` → "`ssh` — what goes on the wire".
-- A terminal's command line is limited to about 8,000 characters on any ssh host until its card has been checked. On a checked Windows host the limit is `PTY_INPUT_WINDOW_BYTES` once encoded, about 190 KB of text.
-
-**Terminals on a Windows host** work with either default shell, with the program's
-own exit code and with resizes. What differs from Linux:
-
-- **Closing the terminal ends everything started in it**, `nohup` and `start /b` jobs
-  too. Git Bash has no `setsid` to keep one.
-- **You get what the screen shows**, not the program's exact bytes, because Windows
-  draws a screen and sends that. Unusual escape sequences may be lost.
-- **Large pastes go in at about 16 KB a second.** A very large environment slows the
-  start the same way, and so do several terminals opened at the same moment.
-- **A Windows program's exit code above 255** shows only its low 8 bits.
-- **A command typed in the very moment you resize** may still see the old size. The
-  next one sees the new size.
-- **Text sent in the same instant as `^C`** is dropped with it.
-- **An interactive `cmd` started in a terminal** puts the window title back after each
-  command, and that title is a line of code-system's own (`<random> STARTED …`).
-- **After changing the default ssh shell to PowerShell**, a terminal is refused with a
-  message that says to Disconnect and Connect.
-- **When many commands and terminals share one connection**, a new terminal may log in
-  again. If that login fails, the error says so, and what is already open goes on.
-- **On a WSL machine that runs its own ssh server**, terminals do not start when the
-  user's login shell is fish. Use bash or dash there.
+What does not work on a Windows host is under [Known limits](#known-limits).
 
 A **Docker** target specifically needs GNU coreutils and findutils, a POSIX
 `/bin/sh`, an executable **`/bin/bash`** (the `shell` exec form is a login
 `bash -lc`), plus `base64`, `tr` and `env`.
 
-Alpine (busybox) is the common surprise. Measured against a live
-`busybox:1.38.0` container, the card shows **four** missing capabilities, and
-only three of the four announce themselves:
+Alpine (busybox) is the common surprise. On a `busybox:1.38.0` container the card
+shows **four** missing capabilities, and only three of the four announce
+themselves:
 
 | Missing | How it shows |
 |---|---|
@@ -274,11 +236,10 @@ missing capability: half-working is worse than a clear refusal. The probe costs
 one round trip **per container start or image change**, not one per card
 refresh, and a target you fix clears itself on the next refresh with no restart.
 
-## No long-lived shell — and nothing carries over between commands
+## Nothing carries over between commands
 
-There is no long-lived shell in cc's protocol at all. **Every redirected shell
-command runs as its own one-shot command**, with the working directory passed
-explicitly on the request.
+**Every redirected shell command runs as its own one-shot command**, with the working
+directory passed explicitly on the request.
 
 **The headline difference: nothing persists between commands — not even the
 working directory.** cc reads `$PWD` back only so it can *tell* you where a
@@ -372,8 +333,7 @@ the new command appears on the card.
 - **If the agent's connection drops, the agent ends every command it was running
   for that connection**, including background jobs left by a command — the
   in-flight operation fails, and the next one waits for the agent to reconnect.
-  A job started with `setsid` survives. **An agent killed with `kill -9` cannot
-  do this**, and its commands keep running.
+  A job started with `setsid` survives.
 - **Restarting the plugin backend, or cc reconnecting the System, does not
   disconnect an agent**: the listener runs as its own process.
 - **Disconnect** refuses commands; the agent stays connected.
@@ -411,27 +371,15 @@ as a terminal on a project whose *Remote* is one of these runs there.
 - **Closing the terminal ends the program and the jobs it backgrounded.** A job
   started with `setsid` (or `nohup setsid …`) survives, as it does when a local
   terminal window closes.
-- **A program killed by a signal reports exit code 128+n** on docker and ssh,
-  never the signal name — the provider runs it under a small shell on the
-  target, and a shell cannot tell the two apart. **On an agent remote it reports
-  the signal** (`SIGINT`, …): the agent itself is the program's parent.
 - **On an agent remote a resize is delivered in order with your typing**: input
   sent after a resize reaches a program that already sees the new size. Several
   resizes in a row with no input between them arrive as the last one, as in any
   terminal.
-- **A paste into a program that is not reading** is accepted until the
-  transport's own buffer is full, then the keyboard stalls until it reads:
-  about **2 MiB** on ssh, about **300 KiB** on docker, and about one chunk
-  (`PROTOCOL.ptyInputWindowBytes` in `agent/agent.py`) on an agent remote.
-  Nothing is lost; it waits.
-- **docker: a lone `ctrl-\` is held until the next key.** docker detaches a
-  terminal on a key sequence it cannot be told to ignore, so the provider sets
-  one no paste produces — eight control keys starting with `ctrl-\` — and docker
-  holds that first key until it sees whether the rest follows.
-- **A Windows ssh host** has limits of its own: see "Terminals on a Windows host" under
-  "A card tells you when a target cannot work".
 - **ssh has no `~` escape** inside these terminals, so `~.` in a paste is just
   text.
+
+What differs from a local terminal, a Windows host included, is under
+[Known limits](#known-limits).
 
 ## Field explanations
 
@@ -466,7 +414,7 @@ is the whole geometry. What a new remote advertises depends on its kind:
 
 | Kind | A new remote advertises |
 |---|---|
-| **docker** | `/`, minus `DEFAULT_MIRROR`'s excludes (`src/mirror.mjs`) — the create form's box starts ticked |
+| **docker**, **agent** | `/`, minus `DEFAULT_MIRROR`'s excludes (`src/mirror.mjs`) — the create form's box starts ticked |
 | **ssh** | the same `/` and excludes — the box starts ticked. On an ssh host `/` lets a worker read and edit anywhere that ssh user can, which is wider than a container: untick the box or narrow the root for a host you do not want imaged whole |
 
 - **The kind default applies at registration only.** `POST /api/remotes` applies
@@ -505,9 +453,6 @@ session root is the local image of.
   `/a/../b` are refused in the form, because code-conductor refuses to normalise
   a provider's claim about its own layout. An exclude covering the mirror root is
   refused too: no file under it could be read or written.
-- **A change reaches code-conductor on the next provider connection.** cc asks
-  once per connection generation, so a running session sees it after the System
-  reconnects.
 - **Editing it does not switch the remote off**, unlike editing a connection
   value — a mirror names the same target.
 
@@ -531,15 +476,7 @@ are not counted and do not wait for one.
   finishes its work first.
 - **Editing it does not switch the remote off.**
 - **On SSH all of a remote's shells share one login**, separate from the shared
-  connection that commands and terminals use. A server that allows fewer sessions per
-  connection than the cap (`MaxSessions`, 10 by default) gives fewer shells, not more logins.
-- **On SSH a refused login is not repeated**, for file operations or anything else
-  ("Which connections are opened").
-- **A remote that goes silent fails its file operations** after `SILENCE_MS`
-  (`src/launcher/shell.mjs`). An SSH upload slower than about 70 kB/s can reach that limit
-  too.
-- **An operation whose shell is lost fails and is not tried again**, because it may have
-  taken effect.
+  connection that commands and terminals use.
 
 ### Who the actions run as: Run as (docker)
 
@@ -666,22 +603,9 @@ warning, not a failure.
 server refuses a login (a wrong or changed password, a second factor, too many keys), every
 command, terminal and file operation gets that error without another try. What is running
 goes on. **To try again, correct the credential, then press Disconnect and Connect on the
-card.** Remotes with the same user, host, port and kind of credential share this, and
-Connect on any of them clears it. A host that is down is no refusal: the next command tries
+card.** Remotes with the same user, host, port and credential (a password, the same key
+file, or neither) share this, and Connect on any of them clears it. A host that is down is no refusal: the next command tries
 again.
-
-Known limits:
-
-- **Beyond the server's `MaxSessions`** a command or terminal logs in by itself. If that is
-  refused, it is that command's error and is not remembered.
-- **A command that was running when its connection dropped** can cost one more login, to stop
-  what is left of it, unless a refusal is already known.
-- **Two processes that log in to one account at the same moment** can each make one attempt:
-  a second launcher, or Connect on another card. This can also leave an idle `ssh -N`
-  behind, which ends when its connection drops; it does no harm and can be killed. The later
-  login can also replace the first connection, which Disconnect then does not close: it ends
-  by itself once it has been idle (`docs/architecture.md` → "The login rule"). A Connect that
-  fails with "something else took the control socket" works when pressed again.
 
 What *does* stop commands is **the gate**, not the connection. Pressing
 Disconnect does both: it switches the remote off (which is what refuses
@@ -711,13 +635,10 @@ A card cannot carry both a password and a key file — saving both is refused.
   accepted on first connect without any prompt, and a changed key is refused.
 - **A wrong password or key fails fast** (no retry loop) and the card names the
   credential to fix.
-- **The password is stored unencrypted** in the remote's store file, which is
-  created readable only by its owner (mode 0600, in a 0700 directory). It is
-  readable by anyone with that user's access, by root, and by any backup of the
-  store. It is **never returned** by the API: cards show only that a password is
-  stored. When editing, leave the field blank to keep it, or tick **Clear stored
-  password** to remove it. Changing it switches the remote off, like any other
-  connection value.
+- **The password is never returned** by the API: cards show only that one is stored
+  (how it is stored: [Known limits](#known-limits)). When editing, leave the field blank
+  to keep it, or tick **Clear stored password** to remove it. Changing it switches the
+  remote off, like any other connection value.
 - **How it reaches ssh**: through the ssh child's environment
   (`CODE_SYSTEM_SSH_PASSWORD`), never its command line. Only the same user or
   root can read that environment. A `CODE_SYSTEM_SSH` override that clears the
@@ -751,3 +672,113 @@ retry button.
 | `unsupported` | this code-conductor predates Systems support |
 | `skipped` | no `CONDUCTOR_URL` — the plugin is running standalone |
 | `error` | anything else, with the status and body shown verbatim |
+
+## Known limits
+
+### Commands and targets
+
+- **Nothing persists between commands** ([why it matters](#nothing-carries-over-between-commands)).
+- **Which targets cannot work** (tcsh and csh login shells, BusyBox, distroless):
+  [A card tells you when a target cannot work](#a-card-tells-you-when-a-target-cannot-work).
+- **A mirror change is not live.** code-conductor asks for the mirror once per provider
+  connection, so a running session sees an edit after the System reconnects.
+
+### File operations
+
+- **They are fast only with a code-conductor that marks its file commands and asks for folder
+  listings** (`fileOp` and `listEntries` in [`protocol.md`](protocol.md)). With an older one
+  each look-up is a process of its own (on ssh a session of its own), and on a Windows ssh
+  host a listing of `/` silently lacks the drives.
+- **A remote that goes silent fails its file operations** after `SILENCE_MS`
+  (`src/launcher/shell.mjs`). An SSH upload slower than about 70 kB/s can reach that limit
+  too.
+- **An operation whose shell is lost fails and is not tried again**, because it may have
+  taken effect.
+- **An SSH server that allows fewer sessions per connection** than Max parallel channels
+  (`MaxSessions`, 10 by default) gives fewer shells, not more logins.
+
+### SSH connections and logins
+
+- **Beyond the server's `MaxSessions`** a command or terminal logs in by itself. If that is
+  refused, it is that command's error and is not remembered. For a new terminal the error
+  says so, and what is already open goes on.
+- **A command that was running when its connection dropped** can cost one more login, to stop
+  what is left of it, unless a refusal is already known.
+- **Two processes that log in to one account at the same moment** can each make one attempt:
+  a second launcher, or Connect on another card. This can also leave an idle `ssh -N`
+  behind, which ends when its connection drops; it does no harm and can be killed. The later
+  login can also replace the first connection, which Disconnect then does not close: it ends
+  by itself once it has been idle (`docs/architecture.md` → "The login rule"). A Connect that
+  fails with "something else took the control socket" works when pressed again.
+
+### Terminals
+
+- **A program killed by a signal reports exit code 128+n** on docker and ssh,
+  never the signal name — the provider runs it under a small shell on the
+  target, and a shell cannot tell the two apart. On an agent remote it reports
+  the signal (`SIGINT`, …).
+- **A paste into a program that is not reading** is accepted until the
+  transport's own buffer is full, then the keyboard stalls until it reads:
+  about **2 MiB** on ssh, about **300 KiB** on docker, and about one chunk
+  (`PROTOCOL.ptyInputWindowBytes` in `agent/agent.py`) on an agent remote.
+  Nothing is lost; it waits.
+- **docker: a lone `ctrl-\` is held until the next key.** docker detaches a
+  terminal on a key sequence it cannot be told to ignore, so the provider sets
+  one no paste produces — eight control keys starting with `ctrl-\` — and docker
+  holds that first key until it sees whether the rest follows.
+
+### Windows ssh hosts
+
+- **Stopping a command ends everything it started**, native Windows programs included, also those started with `start /b`. Three kinds are out of reach, without a warning: a program that runs elevated or as another user, one started with a cleaned environment, and one started from WSL.
+- **A host whose card has not been checked yet** is cleaned up as a Linux host is, so a native program started by another native program may go on.
+- **A warning about a reap means "could not be checked", not "is running".** It is on the launcher's stderr, which cc shows only if the launcher dies. What cc is always told, on the `exit` of a command it had stopped, is that something may survive (`descendantsMaySurvive`).
+- **Looking for native programs needs PowerShell.** Where it is missing, or a policy or security product stops it from compiling, Git Bash programs and the native ones they started directly are still ended, and every stopped command warns that the others could not be looked for. A strict security product may also report the look itself, because it reads the environment of other processes.
+- **A stuck process that nobody can read can make a clean-up fail**, with the warning `no answer within 15000 ms`, and something the command started may stay behind. End the stuck process with `Stop-Process`.
+- **When cc shuts down** the launcher leaves after `REAP_DEADLINE_MS`. A clean-up that takes longer finishes on the target, but can no longer warn.
+- A forced `command=` in `authorized_keys` is broken under multiplexing, because Win32-OpenSSH keeps `SSH_ORIGINAL_COMMAND` stale across mux sessions.
+- Git Bash ignores a literal CR in **script text** (a shell command), as it does locally. Arguments, environment values, paths and file contents keep theirs.
+- Git Bash rewrites POSIX paths in the arguments of a **native Windows program** it starts (`git.exe` sees `/usr/bin` as `C:/…/Git/usr/bin`), as it does locally.
+- A command over 1 MiB is refused with an error that says so. The same limit holds for any ssh host until its card has been checked once. Put the data in a file or on stdin. A Linux host takes less, and nothing runs past its limit: about 128 KiB for any command once the card has been checked, and before that for a shell command or one with a CR in an argument. The errors are in `docs/protocol.md` → "`ssh` — what goes on the wire".
+- A terminal's command line is limited to about 8,000 characters on any ssh host until its card has been checked. On a checked Windows host the limit is `PTY_INPUT_WINDOW_BYTES` once encoded, about 190 KB of text.
+
+### Terminals on a Windows ssh host
+
+They work with either default shell, with the program's own exit code and with resizes.
+What differs from Linux:
+
+- **Closing the terminal ends everything started in it**, `nohup` and `start /b` jobs
+  too. Git Bash has no `setsid` to keep one.
+- **You get what the screen shows**, not the program's exact bytes, because Windows
+  draws a screen and sends that. Unusual escape sequences may be lost.
+- **Large pastes go in at about 16 KB a second.** A very large environment slows the
+  start the same way, and so do several terminals opened at the same moment.
+- **A Windows program's exit code above 255** shows only its low 8 bits.
+- **A command typed in the very moment you resize** may still see the old size. The
+  next one sees the new size.
+- **Text sent in the same instant as `^C`** is dropped with it.
+- **An interactive `cmd` started in a terminal** puts the window title back after each
+  command, and that title is a line of code-system's own (`<random> STARTED …`).
+- **After changing the default ssh shell to PowerShell**, a terminal is refused with a
+  message that says to Disconnect and Connect.
+- **On a WSL machine that runs its own ssh server**, terminals do not start when the
+  user's login shell is fish. Use bash or dash there.
+
+### Agent remotes
+
+- **The agent's traffic is plaintext.** The agent and code-system authenticate each other by
+  challenge-response and the secret never crosses the wire, but commands and their output
+  do, in the clear. Keep the listener on a trusted network or loopback.
+- **The listener's pre-authentication slots can be held by anyone who can reach its port**: a
+  peer that opens `maxPendingHandshakes` connections (the `PROTOCOL` block in
+  `agent/agent.py`) and keeps re-opening them as each times out can stop NEW agents
+  connecting. Agents already connected are unaffected.
+- **The secret is briefly in the agent's environment at startup**, until the agent re-executes
+  itself without it ([`agent-wire.md`](agent-wire.md#the-agent-refuses-to-start)); a
+  same-user process watching `/proc` in that window can read it.
+- **An agent killed with `kill -9` cannot end its commands**, and they keep running.
+
+### Stored secrets
+
+- **An ssh password and an agent secret are stored unencrypted** in the remote's store file
+  (mode 0600, in a 0700 directory): readable by anyone with that user's access, by root and
+  by any backup of the store.
