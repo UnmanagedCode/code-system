@@ -44,33 +44,20 @@ configuration 2 appends it to every provider — and skips the probe. See
 verbatim (`src/systems/protocol.ts`); a missing key reads as `false` and an
 unknown key is ignored, so any other key would be a field with no reader.
 
-**There is NO `system` descriptor**, and we send none. cc's
-`HelloProviderFrame` is `{type, protocol, provider, capabilities?}`. The
-descriptor the hello used to carry (`os`, `pathSep`, `shell`, `home`) is
-deleted: `shell` was the only field cc ever read — it opened the long-lived
-shell with it — and that shell is gone. **Do not reintroduce a per-kind
-`defaultShell`, a per-remote `shell` field, or a probe for either.** That is about
-which shell runs a `shell` exec: always `/bin/bash -lc`. The stored
-`baseline.loginShell` is another fact, how a command string has to be sent to
-reach an ssh host at all (["`ssh` — what goes on the wire"](#ssh--what-goes-on-the-wire)),
-and it is never on this wire.
+**There is no `system` descriptor**: cc's `HelloProviderFrame` is
+`{type, protocol, provider, capabilities?}`. **Add no per-kind `defaultShell`, per-remote
+`shell` field or probe for either**: a `shell` exec is always `/bin/bash -lc`. The stored
+`baseline.loginShell` is another fact, how a command string reaches an ssh host at all
+(["`ssh` — what goes on the wire"](#ssh--what-goes-on-the-wire)), and is never on this wire.
 
-**`docker`'s `false` is a decision, not a placeholder.** It is *achievable*:
-measured, a `docker exec`'d process is already its own process-group and session
-leader (so §11 item 2's `setsid` prerequisite is unnecessary) and
-`kill -9 -<pgid>` works inside the container, although §11's own
-`kill -- -<pgid>` is refused by dash's builtin. It stays `false` because `true`
-obliges **signal fidelity** — §5's `signal` row is "delivers exactly that signal"
-— i.e. a whole `Transport.signal` seam relaying into the container, for a
-capability whose only consumer meant "kill the command". `false` costs nothing:
-the core sets `descendantsMaySurvive: true` on every exit it terminated, and the
-kind's `reap` SIGKILLs the container-side subtree anyway. Both measurements are
-in `.wiki/gotchas/docker-exec-transport.md` so a later card can raise it from a
-known position.
-
-**`ssh`'s `false` is the same decision, for the same reason** — `true` obliges
-signal fidelity, i.e. a `Transport.signal` seam relaying into the far host — and
-it is not restated here. `reap` SIGKILLs the far-side subtree either way.
+**`docker`'s `false` is a decision, not a placeholder.** It is achievable (measured: a
+`docker exec`'d process leads its own process group, and `kill -9 -<pgid>` works in the
+container, though §11's `kill -- -<pgid>` is refused by dash). `true` obliges **signal
+fidelity** (§5 "delivers exactly that signal"), a `Transport.signal` seam into the
+container, for a consumer that only means "kill". `false` costs nothing: every exit we
+terminated says `descendantsMaySurvive`, and `reap` SIGKILLs the far subtree anyway.
+Measurements: `.wiki/gotchas/docker-exec-transport.md`. **`ssh`'s `false` is the same
+decision for the same reason.**
 
 **`agent`'s `false`** has docker's reason and one more: a command runs under a
 bridge process on cc's host, so a signal sent here reaches the bridge, and a
@@ -92,8 +79,8 @@ fed by `StoreRemoteSource.mirrorFor` (`src/launcher/remotes.mjs`), which reads
 | Remote | Answer |
 |---|---|
 | enabled, `record.mirror` set | `{"type":"remoteDescriptor","id":…,"mirrorRoot":<mirror.root>,"exclude":[…]}` — the stored entries, in the stored order |
-| enabled, `record.mirror` null | `{"type":"remoteDescriptor","id":…}` — **neither field**, §2.1's valid "I advertise nothing"; cc takes the `NO_ADVERTISEMENT` → `noMirror(systemPath)` path, identical geometry to before this existed |
-| switched **off**, or unknown id | id-addressed `ENOREMOTE` — `lookup` runs before the frame's own handler, for all four request frames |
+| enabled, `record.mirror` null | `{"type":"remoteDescriptor","id":…}` — **neither field**, §2.1's valid "I advertise nothing"; cc takes the `NO_ADVERTISEMENT` → `noMirror(systemPath)` path |
+| switched **off**, or unknown id | id-addressed `ENOREMOTE` — `lookup` runs before the frame's own handler, for every request frame |
 
 **Cost of the always-`true` capability:** one extra request/response pair per
 target per connection generation for a remote that advertises nothing. Nothing
@@ -174,7 +161,7 @@ Carried by the **request** frames only — `exec`, `readFile`, `writeFile`,
 carries **none** and is not routed (above). An id is bound to one remote for its
 whole lifetime; `signal`, `close`, `detach`, `data` and `end` are addressed by
 `id` alone and we never look for a `remoteId` on them
-(`systems-protocol.md:329-333` enumerates exactly those five).
+(`systems-protocol.md` enumerates exactly those).
 
 **The gate is therefore checked when an id is BOUND, not per chunk.** A
 `writeFile` whose opening frame was already routed completes and lands the file
@@ -215,53 +202,36 @@ a torn write" for `atomic: true`.
 ### `detach` — the frame `close` cannot substitute for
 
 `close` is normatively *abandon and kill hard*, plus the far-side reap
-(`docs/architecture.md` → "Shutdown and reaping"). `detach` is the opposite and
-`close` cannot say it: **the operation is over and nothing is to be killed**
-(`systems-protocol.md` §5, `:374-388`). We answer it in `Session.#detach`.
+(`docs/architecture.md` → "Shutdown and reaping"). `detach` says what `close` cannot:
+**the operation is over and nothing is to be killed** (`systems-protocol.md` §5).
+`Session.#detach` answers it.
 
-- **Where it comes from.** cc settles a **redirected shell command** on its own
-  closing sentinel, not on our `exit` frame, and sends `detach` then (§5
-  `:437-456`). **The `exit` may arrive later, or never** — which is why we report
-  `exit` on the child's `'close'`, and why moving that to process-exit would be a
-  regression, not a promptness win (§5 measured up to 64 KB of stdout lost that
-  way). The one exception is an exec we ended with **SIGTERM or SIGKILL** (an
-  expired `timeoutMs`, or such a `signal` frame): if `'close'` does not come, it
-  is answered at a bound (`docs/architecture.md` → "Shutdown and reaping").
-  Another signal arms no bound, and a `close` gets no frame at all.
-- **The MUST 3 carve-out, and its mechanism.** MUST 3's exit reap covers
-  operations still **open**; a detached exec is closed and is deliberately
-  outside it (§1 `:40-57`, §11 `:859-866`). Our implementation of that carve-out
-  is the `#execs.delete(id)` in `#detach`, because `Session.shutdown()` iterates
-  `#execs` — the deletion is the carve-out, not bookkeeping.
-- **Streams stay attached**, reading and discarding: §5 measured that pausing
-  them blocks a survivor still writing and destroying them kills it with SIGPIPE.
-  `state.closed` is what silences the frames.
-- **`detach` is not a capability.** It is absent from §2's classification table
-  (`:186-198`), no launch flag gates it, and no `capabilities` key toggles it —
-  every `exec` provider owes it.
-- **It is MUST 5 (`:59-64`) and it is unenforceable at runtime**: §5 `:386-388`
-  says a provider that ignores it leaves the operation open with its deadline
-  armed and reaps the command when that fires, and **cc cannot detect that**.
-  cc's conformance battery *can* — which is the only reason the omission ever
-  surfaced. It is implemented, not tolerated.
+- **Where it comes from.** cc settles a **redirected shell command** on its own closing
+  sentinel, not on our `exit`, and sends `detach` then (§5). **`exit` may arrive later or
+  never**, which is why we report it on the child's `'close'`: reporting at process exit
+  loses stdout (§5 measured up to 64 KB). The one exception is an exec we ended with
+  SIGTERM or SIGKILL, answered at a bound if `'close'` does not come
+  (`docs/architecture.md` → "Shutdown and reaping"). A `close` gets no frame at all.
+- **The MUST 3 carve-out** (§1, §11): MUST 3's exit reap covers operations still open. Our
+  mechanism is `#execs.delete(id)` in `#detach`, as `Session.shutdown()` iterates `#execs`.
+- **Streams stay attached**, reading and discarding: pausing them blocks a survivor still
+  writing and destroying them kills it with SIGPIPE (§5). `state.closed` silences frames.
+- **`detach` is not a capability**: every `exec` provider owes it (MUST 5). Ignoring it
+  leaves the operation open until its deadline reaps the command, and cc cannot detect
+  that at runtime.
 
 **Id-addressing is a MUST, not a nicety.** An id-less `error` frame is
 connection-level and would fail every *other* target's in-flight work
 (`systems-protocol.md §9`).
 
-**Everything a user will read must ride `message`.** Measured at the pin: cc
-drops the `error` frame's `stderr` on the exec path (`src/systems/providerSystem.ts:326-334`
-keeps the frame's `code` and does not carry its `stderr` at all) and
-nothing reads `SystemError.stderr` on the request path. So `stderr` is carried
-and unread — a refusal that put its reason there would reach nobody. (Whether
-`baselineRefusal` should move the target's own words into `message` is a
-behaviour change on a path this card does not otherwise touch, and is filed
-rather than made here.)
+**Everything a user will read must ride `message`**: cc drops an `error` frame's `stderr`
+on the exec path (`src/systems/providerSystem.ts`) and nothing reads `SystemError.stderr`
+on the request path.
 
 **Why the gate's code is `ENOREMOTE`, which is not the literal one.** Nothing
 503-shaped exists in the taxonomy (`src/launcher/protocol.mjs`), and the choice is
 **forced rather than preferred**: cc's `assertRemoteKnown`
-(`src/systems/providerSystem.ts` at the pin) sends one probe `exec` and treats **`ENOREMOTE`
+(`src/systems/providerSystem.ts`) sends one probe `exec` and treats **`ENOREMOTE`
 as its sole failure** — every other code is a PASS, because "each of them is the
 provider answering ABOUT that remote, which is itself proof it serves it". So
 `EUNKNOWN`, `EACCES` or an invented code would make cc resolve the project as
@@ -276,13 +246,11 @@ verbatim and untruncated, twice nested, into the sidebar system pill's tooltip
 and into a session's redirected `Bash`.
 
 **cc's memo of that check is asymmetric, and nothing on our side can flush it.**
-`assertRemoteKnown` short-circuits on `#probedAgainst === hs`
-(`src/systems/providerSystem.ts:178`) and assigns the memo at `:183`, *after* the
-throw — so a refusal is never remembered (**off→on takes effect on the next
-resolution**) while a success is (**on→off stays stale** until the handshake
-generation changes). Only cc's advisory resolution signal lags; every operation
-against a switched-off remote is still refused here, before the target is
-contacted.
+`assertRemoteKnown` assigns its per-handshake memo only after it has not thrown, so a
+refusal is never remembered (**off→on takes effect on the next resolution**) while a
+success is (**on→off stays stale** until the handshake generation changes). Only cc's
+advisory resolution lags; every operation against a switched-off remote is still refused
+here, before the target is contacted.
 
 **Two hard constraints on the gate's message**, both measured, both pinned by
 `tests/gate.test.mjs`:
@@ -314,24 +282,18 @@ looks like. It is overlaid **after** a frame's wholesale `env` replacement
 (`execEnv`, `src/launcher/kinds/config.mjs`), so the provider's binding beats a
 frame-supplied value.
 
-**An `exec` frame with no `env` means "inherit the FAR SIDE's environment"**, and
-the launcher passes exactly that — `null` — to the kind. It never substitutes its
-own `process.env`: for `docker` the inherit path is the difference between `git`
-resolving in the container and `env: 'git': No such file or directory`, exit 127.
-At cc `8b7b10bf`, **no `exec` cc issues carries an `env` frame field** — cc's own
-plumbing and a caller's command alike (§7) — so every command runs in the
-provider's own environment: the far side's PATH and toolchain, not cc's. A
-variable a command needs travels in **argv**, through `env(1)`, which ADDS to
-that environment rather than replacing it; that is how the derivations ship
+**An `exec` frame with no `env` means "inherit the FAR SIDE's environment"**, and the
+launcher passes exactly that (`null`) to the kind, never its own `process.env`: for `docker`
+that is the difference between `git` resolving in the container and exit 127. **No `exec` cc
+issues carries an `env` field**, its own plumbing and a caller's command alike (§7), so every
+command runs in the provider's own environment. A variable a command needs travels in
+**argv**, through `env(1)`, which adds to that environment; that is how the derivations ship
 `LC_ALL=C`.
 
-**A frame `env` is still REPLACE, and every kind still implements it.** §5's
-`env` row is unchanged at the new pin — an object replaces the environment
-exactly as `posix_spawn` does — and cc's `ExecOptions.env` still exists. cc
-sending none today is not licence to drop the branch: without it a provider
-would silently *overlay* where the contract says *replace*. `docker` satisfies it
-with `env -i --` (below); pinned by `tests/dockerkind.test.mjs` and, against a
-real container, by `tests/docker-live.test.mjs` L7.
+**A frame `env` is still REPLACE, and every kind implements it** (§5's `env` row, cc's
+`ExecOptions.env`): without the branch a provider would silently overlay where the contract
+says replace. `docker` satisfies it with `env -i --` (below); pinned by
+`tests/dockerkind.test.mjs` and `tests/docker-live.test.mjs`.
 
 ## Terminals — the pty exec
 
@@ -652,44 +614,38 @@ refusal is on **stderr** with exit 1, but a command that never started is on
 | **128** | **stdout** | `OCI runtime exec failed: exec failed: Cwd must be an absolute path` (a non-absolute `-w`) | `ENOENT`, same reason. Note the different exit code, and that this message lacks the `unable to start container process: ` segment the other two share |
 | anything else | — | — | **not a transport failure**: the command's own `exit` frame |
 
-Every row is guarded so a command cannot forge a verdict: the daemon rows
-additionally require an **empty stdout** (docker writes none there), and the
-never-started rows require an **empty stderr** plus
-`OCI runtime exec failed: exec failed: ` as the very first bytes of stdout — the
-longest stem all three share. On that path stdout would be the *command's* own
-output had a command run, so the stderr guard is a bound on plausibility rather
-than a proof; forging it yields a named refusal, never a wrong answer. This runs on two paths —
-`session.mjs`'s exec close handler and `run.mjs`'s single funnel for `fileops`
-and the baseline probe — through one optional `Transport.classifyFailure` member.
+Every row is guarded against a command forging it: the daemon rows also require an **empty
+stdout** (docker writes none there), the never-started rows an **empty stderr** and
+`OCI runtime exec failed: exec failed: ` as the first bytes of stdout. The latter bounds
+plausibility rather than proves; forging it yields a named refusal, never a wrong answer.
+One member, `Transport.classifyFailure`, serves execs, file shells and the baseline probe.
 
 ## `ssh` — what goes on the wire
 
 ```
-<ssh-cli> -T -o BatchMode=yes -o ConnectTimeout=5 -o ControlPath=<path>
-          -o ControlMaster=no -o ControlPersist=600 [-p <port>]
+<ssh-cli> -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5
+          -o ControlPath=<path> -o ControlMaster=no -o ControlPersist=600 [-p <port>]
           -- <user>@<host> "<ONE quoted remote command>"
 ```
 
-**Credential options.** With no credentials the argv is exactly the above. A
-card's credentials add, before `--`:
+**Credential options.** With no credentials the argv is exactly the above. A card's
+credentials add, before `--`:
 
 | Credential | `BatchMode` | Added argv | Child env |
 |---|---|---|---|
-| password | `no` | `-o NumberOfPasswordPrompts=1 -o PreferredAuthentications=password,keyboard-interactive` | `SSH_ASKPASS=<abs path of kinds/askpass.sh>`, `SSH_ASKPASS_REQUIRE=force`, `CODE_SYSTEM_SSH_PASSWORD=<password>` |
+| password | `no` (`yes` disables askpass) | `-o NumberOfPasswordPrompts=1 -o PreferredAuthentications=password,keyboard-interactive` | `SSH_ASKPASS=<abs path of kinds/askpass.sh>`, `SSH_ASKPASS_REQUIRE=force`, `CODE_SYSTEM_SSH_PASSWORD=<password>` |
 | key file | `yes` | `-i <identityFile> -o IdentitiesOnly=yes -o PreferredAuthentications=publickey` | — |
 
-**A key remote does not pin the identity.** `IdentitiesOnly=yes` restricts ssh to explicitly configured keys, which includes any `IdentityFile` in the operator's config for the host: the card's `-i` key is offered first and the config's keys after it (measured, wiki §13). No per-invocation option removes them without discarding the config. A password remote is not affected — `PreferredAuthentications` excludes public-key auth.
-
-
-`BatchMode=yes` disables askpass, hence `no` for a password remote. The password
-is **never** in argv. `kinds/askpass.sh` answers only a prompt matching
-`*[Pp]assword*`; every other prompt gets exit 1, so ssh fails instead of
-hanging. Every invocation (`connect`, `reachability`, `disconnect`, `reap`,
-`spawnPlan`, `ptyPlan`, `fileShells`) takes both halves from `sshAuth` in `kinds/sshclient.mjs`. A password
-remote's `connect` first runs `<cli> -V` and refuses below OpenSSH 8.4; a key
-remote's `connect` refuses a missing, unreadable or group/world-accessible file.
-The ControlPath hash appends `\0password` or `\0key:<path>` when a credential is
-set (the password value is never hashed).
+- **A key remote does not pin the identity**: `IdentitiesOnly=yes` still allows any
+  `IdentityFile` the operator's config lists for the host, offered after the card's key
+  (measured, wiki §13). Only discarding the config would remove them. A password remote is
+  not affected.
+- The password is **never** in argv. `kinds/askpass.sh` answers only a prompt matching
+  `*[Pp]assword*`; any other gets exit 1, so ssh fails instead of hanging.
+- A password remote's `connect` first runs `<cli> -V` and refuses below OpenSSH 8.4; a key
+  remote's refuses a missing, unreadable or group/world-accessible file.
+- How the argv is composed and the ControlPath keyed: `docs/architecture.md` → "The
+  ControlPath formula".
 
 The remote command is a **single argv element**: every token below quoted once
 with `wireQuote`, joined with spaces, **and prefixed with one space**, so the
@@ -862,6 +818,7 @@ this fixed command:
 - It costs a `/bin/sh`, a subshell and a `head` on the target, for these
   commands only. On a Windows host the `/bin/sh` is one process start more than
   the login shell parsing the script itself (inferred, not measured).
+
 The words, in order (each quoted, then joined; the wire string has the one
 leading space in front of the first):
 
@@ -942,7 +899,7 @@ script, which `shift`s them off before `env` runs, and never begin with `-`.
 | `-o StrictHostKeyChecking=accept-new` | always, on both credential paths. An unknown host key is accepted and recorded, a changed one refused — never a prompt. See *The `known_hosts` policy* |
 | `-o ConnectTimeout=5` | always. With `BatchMode`, this is what makes an unreachable host answer in seconds rather than hang past cc's deadline |
 | `-o ControlPath=<path>` | provider-computed, never configurable — formula in `docs/architecture.md` |
-| `-o ControlMaster` | **`no` on every operation**; `yes` only where a connection is opened (the four steps below), and only after their own `no` pre-check found no master. `no` means "use a master if one exists, never create one", so the plan needs no directory and `spawnPlan` stays pure. **`-M` is never emitted**: doubled with `-o ControlMaster=yes` it means `ask`, which `BatchMode` cannot answer (measured) |
+| `-o ControlMaster` | **`no` on every operation**; `yes` only where a connection is opened, after its own check found none (`docs/architecture.md` → "Who carries which `ControlMaster`"). **`-M` is never emitted**: doubled with `-o ControlMaster=yes` it means `ask`, which `BatchMode` cannot answer (measured) |
 | `-o ControlPersist=600` | finite, so a master orphaned by a crashed launcher reaps itself |
 | `-p <port>` | only when the card sets a `port`, as two argv elements right after `ControlPersist` and before any credential options. Part of the shared option block, so every dial carries it (exec, `-O check`, connect's master, `-O exit`, the kill relay); the `-V` probe does not dial and has none. Unset emits nothing, so ssh's own default (22, or the config's `Port`) applies. Under an explicit `ControlPath`, `-O check`, `-O exit` and a multiplexed exec ignore `-p` (measured); the port separates masters only through the ControlPath |
 | `UserKnownHostsFile` | **never set**: keys are recorded in, and checked against, the operator's own `known_hosts`. See below |
@@ -955,7 +912,7 @@ script, which `shift`s them off before `env` runs, and never begin with `-`.
 | `detached` | never. The remote command is not an OS descendant of the client, so a group kill does not reach it |
 
 **A file shell** ("The file shells" above) is a session on a **connection of its own**, one
-per pool:
+per pool (why: `docs/architecture.md` → "The file shells"):
 
 ```
 <ssh-cli> -T -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5
@@ -964,41 +921,20 @@ per pool:
 ```
 
 The remote command is built as above, from the words
-`/bin/sh -c <CHDIR_SCRIPT> sh / -- [CC_REMOTE=<id>] CC_EXEC_TOKEN=<tok> /bin/sh`.
+`/bin/sh -c <CHDIR_SCRIPT> sh / -- [CC_REMOTE=<id>] CC_EXEC_TOKEN=<tok> /bin/sh`. Its
+connection is opened as the shared one is (`docs/architecture.md` → "`connect` is
+IDEMPOTENT"), with `ServerAliveInterval=15` and `ServerAliveCountMax=3`, and `-O exit`
+closes it with the pool.
 
-| Element | Rule |
-|---|---|
-| `ControlPath` | new for every pool, in the directory `connect` uses, so no session is taken from commands and terminals |
-| `ProxyCommand=false` | a session the server refuses (`MaxSessions`) ends the client with exit 255 at once; ssh would otherwise log in by itself |
-| the connection | opened by the four steps below with `ServerAliveInterval=15` and `ServerAliveCountMax=3`; `-O exit` closes it with the pool |
-| refused login | `Permission denied (…)`, or `Received disconnect from …: Too many authentication failures`, on any line of ssh's stderr: `error` `EUNKNOWN` saying to correct the credential, then Disconnect and Connect. It is kept in `<identityHash>.refused` beside the sockets (0600, no password in it), and every later request frame of the remote gets it without a dial, in every launcher, until `connect` succeeds |
-| any other failure | classified as below, kept nowhere, tried again by the next operation |
-
-**The shared connection** is opened before a command or terminal that finds none, by the
-same four steps and with the same two rows for a failure. All that wait get one answer.
-The identity is that of the ControlPath of commands: cards with the same user, host, port
-and kind of credential share a refusal, and Connect on any of them clears it.
-
-**Opening a connection is four steps, in this order, and it is idempotent.** Once a master is
-up, `connect` removes a kept refusal. Steps 1, 3 and
-4 each spawn ssh — **three spawns**, in two invocation shapes (`-O check` twice,
-`-N -f` once); steps 2 and 4 each also do one filesystem operation.
-
-| # | step | on what it finds |
-|---|---|---|
-| 1 | ssh `-o ControlMaster=no -O check -- <dest>` | **exit 0** → return `{controlPath, detail}` at once; nothing is spawned and nothing authenticates. **Did not complete** — spawn failed, no exit status, or **killed by a signal before answering** (which is how its own 5 s bound arrives) → throw naming `CODE_SYSTEM_SSH`, touching nothing. **Any other non-zero** → no master; continue |
-| 2 | `unlink(<ControlPath>)` | `ENOENT` is fine. Any other errno is a throw naming the path, and it does not continue. A socket whose master is dead is **reclaimed**, because `disconnect` never clears one |
-| 3 | ssh `-o ControlMaster=yes -N -f -- <dest>` | non-zero → throw. **Exit 0 is not sufficient**: a whole stderr LINE reading `ControlSocket <p> already exists, disabling multiplexing` is a throw, because ssh degrades to an unmultiplexed connection and exits 0, leaving a background `ssh -N` that owns no socket. The line is CRLF-terminated (measured); the match is line-anchored, which is CRLF-safe in JS |
-| 4 | `lstat`, then step 1's invocation again | no file, or a check that answered non-zero or did not answer → throw. Together with step 2 leaving the path absent on every route that reaches step 3, this proves the master **this call** opened, not merely that one answers |
-
-Step 1's non-zero reading is deliberately the same one `reachability` gives the
-same command — the wording is never consulted — so the probe and the connect
-path cannot disagree about one master. The **did-not-complete** case is where
-they part: `reachability` reads it as "not connected" (a card must always
-answer), while `connect` refuses, because a non-answer there would license
-step 2's unlink against a master that may well be alive.
-
-
+**A refused login** (`Permission denied (…)`, or `Received disconnect from …: Too many
+authentication failures`, on any line of the stderr of an ssh that opens a connection) is
+`error` `EUNKNOWN`, saying to correct the credential, then Disconnect and Connect. It is
+kept in `<identityHash>.refused` beside the sockets (0600, no password in it); every later
+request frame of the account gets it without a dial, in every launcher, until `connect`
+succeeds. The account is the ControlPath's identity: cards with the same user, host, port
+and credential (password, or the same key file) share it. Any other failure to open is
+classified as below, kept nowhere, and tried again by the next operation. All that wait for
+one opening get its answer. Mechanics: `docs/architecture.md` → "The login rule".
 
 **No config value ever becomes an `-o`.** Every `-o` value is a provider-owned
 constant or the provider-computed ControlPath.
@@ -1033,14 +969,11 @@ constant or the provider-computed ControlPath.
 
 ### How an ssh failure becomes a code
 
-**The completion marks decide first** (`verdict`, `src/launcher/completion.mjs`; the whole
-table is in `docs/architecture.md` → "How a spawned command's end is known"):
-
-| Marks | Answer |
-|---|---|
-| both ends | `exit` with the command's own code, 255 included, whatever ssh's exit status is (some servers report 0 for a killed command) |
-| start, not both ends | **lost**: `error` `ETRANSPORT`, *the connection to the target ended before the command reported how it ended; it may have run in part*, no `exitCode`; reaped by token, once |
-| no start | a 255 or `cmd.exe` row below; else `ETRANSPORT` with ssh's last line (ssh ended 255, 0 or by a signal), or `EUNKNOWN` with it (the login shell ended otherwise). No reap. With stdout already received and ssh ended 255, 0 or by a signal: lost, as above |
+**The completion marks decide first** (`verdict`, `src/launcher/completion.mjs`; the table is
+in `docs/architecture.md` → "How a spawned command's end is known"). A command that ran to
+its end is an `exit` with its own code, 255 included, whatever ssh's status is; a lost one is
+`ETRANSPORT`, *the connection to the target ended before the command reported how it ended;
+it may have run in part*. The rows below name a command that did not start.
 
 - Text from before the start mark is never forwarded as the command's stderr: ssh's mux
   warnings, `Permanently added`, a login shell's noise. It is in the error's message or
@@ -1115,28 +1048,17 @@ reconnected.
 **A nested `ssh`, `scp` or git-over-ssh that is refused** prints the same bytes as our own
 refusal, but after the start mark, so it is the command's own exit with its text on stderr.
 
-**The `env` row can be forged by the command.** Its bytes come after the start mark in
-both cases. A command's own 125 with `env:`
-text, or its own 127 followed by other stderr lines, usually gets an `exit` frame,
-but the classifier sees only the stderr head (`HEAD_BYTES` in
-`run.mjs`), so these residuals remain:
+**The `env` row can be forged by the command.** Its bytes come after the start mark in both
+cases, and the classifier sees only the stderr head (`HEAD_BYTES`, `run.mjs`). A command's
+own 125 or 127 usually gets its `exit`, except (known limits):
 
-- **Nested `env`.** A command whose only act is a failing nested `env` exec exits
-  127 with a byte-identical `env: ` line and an empty stdout, which
-  `(code, stdout, stderr)` cannot separate from ours.
-- **Forged hint.** A command that writes an `env: …` line followed by exactly the
-  hint line, exits 127 and writes no stdout is read as never-started — the same
-  class as the nested `env`.
-- **Long first line.** A first `env: …` line at least as long as the head puts its
-  newline outside the head, so a command that exits 127 with empty stdout and such
-  a line, then more lines, is read as ours.
-- **Truncated hint.** When the first `env:` line is long enough that the head cuts
-  the hint line short, the hint is not recognised, and a genuine whitespace-path
-  never-started case is reported as an `exit 127` frame. A hint prefix is
-  deliberately not accepted; this is a known limitation, conditioned on the first
-  line's length relative to the head.
-- **BusyBox newline.** BusyBox `env` with a newline in the command name prints two
-  physical lines for one refusal and is reported as an `exit 127` frame.
+| Residual | Read as |
+|---|---|
+| a command whose only act is a failing nested `env` (byte-identical line, empty stdout) | never started |
+| an `env: …` line followed by exactly the hint line, exit 127, no stdout | never started |
+| a first `env: …` line as long as the head, then more lines | never started |
+| a first line so long that the head cuts the hint short (a whitespace command name) | `exit 127`; a hint prefix is deliberately not accepted |
+| BusyBox `env` with a newline in the command name (two lines) | `exit 127` |
 
 ## `agent` — what goes on the wire
 
@@ -1181,12 +1103,12 @@ Every plan runs **`node src/agent/bridge.mjs`** (`process.execPath`, absolute):
 
 ### How an agent failure becomes a code
 
-The bridge writes ONE stderr line, `code-system-agent: <tag> <message>`, as the
-last thing it writes and with no trailing newline, and exits 127
-(`never-started`) or 255 (any other tag). `classifyFailure` reads it from the
-head **or the tail** of stderr (`stderrTail`, the last 512 bytes): a session
-lost after much output puts it past the head. The line must be the **last**
-line, with **its** exit status; anything else is the command's own result.
+When the outcome is the bridge's own, it writes ONE stderr line,
+`code-system-agent: <tag> <message>`, last and with no trailing newline, and exits 127
+(`never-started`) or 255 (any other tag); otherwise it exits as the far command did (128+n
+for a signal; a terminal bridge re-raises the signal on itself). `classifyFailure` reads the
+line from the head **or the tail** of stderr (a session lost after much output puts it past
+the head), only as the **last** line with **its** exit status.
 
 | Tag | Exit | Code | Message |
 |---|---|---|---|
@@ -1195,7 +1117,7 @@ line, with **its** exit status; anything else is the command's own result.
 | `not-connected` | 255 | `ENOREMOTE` | no agent is connected for '<id>'; names the last refusal |
 | `stale-key` | 255 | `ENOREMOTE` | the connected agent used a previous secret |
 | `too-many-streams` | 255 | `EUNKNOWN` | the per-session cap |
-| `lost` | 255 | `ETRANSPORT` | the agent disconnected while the command ran, and ends its commands when that happens |
+| `lost` | 255 | `ETRANSPORT` | the session ended while the command ran; the agent ends its commands when that happens |
 
 Admin messages carry no standalone errno token
 (`.wiki/gotchas/refusal-message-errno-tokens.md`). A command can forge the line
@@ -1377,19 +1299,16 @@ link is left alone. Two gaps are **stated rather than claimed away**:
   plain `test` that **no shell can ignore**, so a file that already exists when
   the write starts is refused whatever the target shell does about `noclobber`.
   That is pinned on the bytes themselves by `tests/ssh-live.test.mjs` →
-  *"an exclusive write … leaves the bytes intact"*, which reads the file back
+  *"an exclusive write over an existing file refuses AND leaves the bytes intact"*, which reads the file back
   **out of band** rather than trusting the refusal — asserting only the code
   would pass a build that truncated first and then refused.
   What `set -C` uniquely buys is the **check-then-act window**: a file created
   *between* the pre-check and the redirect. On a target shell that silently
   ignored `noclobber`, that window — and only that window — degrades to a
   truncating write, and nothing this plugin ships can detect it.
-  Both kinds that reach a shell which is not ours now exercise `exclusive`
-  against a real target (`node:24-slim`'s dash, `debian:13-slim`'s dash) and get
-  `EEXIST`; that is two images, not a guarantee. Hardening `fileops.mjs`
-  further was rejected: it is shared by every kind, and no measurement here
-  calls its write primitive wrong. The tooling-baseline probe is where a
-  per-target check would belong.
+  The `docker` and `ssh` live suites get `EEXIST` from the dash of their images,
+  which is not a guarantee. `fileops.mjs` is shared by every kind, so a per-target
+  check would belong in the tooling-baseline probe.
 - **Cleanup and the size check go by name.** If another process replaces the
   file while the write is in flight, a failing write can remove the replacement,
   and a passing size check can accept it.
@@ -1429,6 +1348,7 @@ remotes come and go:
 |---|---|---|
 | `docker` | Docker containers | `[process.execPath, <abs>/src/launcher/main.mjs, "--kind", "docker"]` |
 | `ssh` | SSH hosts | `[process.execPath, <abs>/src/launcher/main.mjs, "--kind", "ssh"]` |
+| `agent` | Agent (dial-in) | `[process.execPath, <abs>/src/launcher/main.mjs, "--kind", "agent"]` |
 
 `process.execPath` rather than a bare `"node"`: cc spawns without a shell, so a
 bare name would depend on the orchestrator's PATH.
@@ -1471,46 +1391,37 @@ only and re-derived at every start.
 | `GET /api/registration` | `{state, rows:[{id,state,httpStatus,message}], checkedAt}` — `blocked`/`unreachable` messages are rendered verbatim |
 | `POST /api/registration/retry` | the only retry; user-driven |
 | `GET /api/agent/broker` | the agent listener: `{listen, dialDefault, running, pid?, address?, error?, refusals:[{remoteId, reason, peer, at}]}`. `listen` is `CODE_SYSTEM_AGENT_LISTEN` (or its default); `dialDefault` is `127.0.0.1:<port>`, the port the broker actually holds when it runs; `error` is why it does not (its `broker-error.json`, or no agent remote exists); `refusals` are agents refused for a remote id no agent card has (`unknown-remote`, `not-an-agent-remote`), the last few. Never a secret |
-| `GET /api/kinds` | `{kinds:[{kind,label,configFields,mirrorByDefault,channelCap}], mirrorDefaults:{root,exclude}}` — the card UI's form definition, per registered kind, plus the Advanced group's prefill from `src/mirror.mjs`'s `DEFAULT_MIRROR`. **`mirrorByDefault`** is always a boolean, read from the kind's `KIND_META` (`true` for docker, ssh and agent): whether a new remote's create form starts with the mirror box ticked. **`channelCap`** is `CHANNEL_CAP` (`{min, default, max}`, `src/launcher/pool.mjs`) for a kind with a channel pool (`KIND_META.channelPool`) and `null` otherwise; the cap field's bounds and placeholder come from it. A `configFields` entry may carry **`advanced: true`** (docker's `user`; ssh's `port`, `password`, `identityFile`): render it in the card's Advanced group instead of the connection block. A field may also carry **`credential: true`** (ssh's `identityFile`, additive on the descriptor): REST still serves it, but the MCP views withhold it. It is otherwise an ordinary config field — same validator, same store, same reset-on-change. `GET /api/health` keeps a **plain** kind-name list: a liveness probe has no use for descriptors or defaults |
-| `GET /api/remotes` | every stored remote, each with a live `reachability`, a `baseline` and its `mirror`. An ssh remote's `baseline` also carries `loginShell` (`posix`, `git-bash` or `cmd`; absent means not determined), which decides how a command string is sent. A record `readRemote` refuses appears as `{remoteId, broken:{reason,message}}` under its **filename stem**, rather than being hidden; `reason` is one of `unreadable`, `malformed`, `too-deep` (nested past `MAX_RECORD_DEPTH` in `src/store.mjs`), `schema` or `id-mismatch` (the record's `remoteId` is not its filename). A record whose `kind` names no registered kind — including a name inherited from `Object.prototype` such as `constructor` or `__proto__`, which the lookup never falls through to — is listed with `reachability: {connected: false, detail: "unknown kind '<kind>'", fingerprint: null}`, never a 500. Its `kinds` field is the **descriptor array**, the same shape `GET /api/kinds` serves, and it carries the same `mirrorDefaults` |
-| `POST /api/remotes` | create — validates the `remoteId` charset, delegates `config` to the kind, and validates `mirror` with `src/mirror.mjs` (**400**, message quoting the offending value and an exclude entry's index). An **absent** `mirror` stores `DEFAULT_MIRROR` for a kind with `mirrorByDefault` (docker, ssh, agent) and `null` otherwise; an explicit `mirror: null` stores `null`. The default applies at creation only: a `PATCH` that omits `mirror` keeps the stored value, and no stored record is re-defaulted. Optional **`maxChannels`**, the remote's channel cap: absent or `null` stores no key (the default applies); otherwise a whole number inside `CHANNEL_CAP`, else **400** quoting the value (`validateMaxChannels`; a numeric string is refused). A non-null value on a kind with no channel pool is **400** `kind '<k>' has no channel pool, so maxChannels does not apply`. Checked before any write. Created **`enabled: false`**. 400 / 409 |
-| `PATCH /api/remotes/:id` | edit everything **except** `remoteId`; a changed `config` resets `baseline` to `unknown` **and `enabled` to `false`**; a label-only edit preserves both. **A `mirror` change resets neither** — it names the same target — and an omitted `mirror` preserves the stored one. An invalid `mirror` is a 400 and writes nothing. **`maxChannels`**: absent keeps the stored value, `null` removes the key, a value is checked as on POST (400, writes nothing); it **resets neither the gate nor the baseline**. A `config` on a record whose stored kind no transport answers to is **409** `{error: "unknown kind '<k>'"}` and writes nothing. The Advanced group is **not** uniformly reset-free: an Advanced-rendered *config* field (docker `user`) is a config change and resets both |
+| `GET /api/kinds` | `{kinds:[{kind,label,configFields,mirrorByDefault,channelCap}], mirrorDefaults:{root,exclude}}`: the card form's definition per registered kind. `mirrorByDefault` is a boolean (`true` for docker, ssh, agent). `channelCap` is `CHANNEL_CAP` (`{min, default, max}`) for a kind with a channel pool, else `null`. Field flags are below. `mirrorDefaults` is `DEFAULT_MIRROR` (`src/mirror.mjs`). `GET /api/health` carries a **plain** kind-name list |
+| `GET /api/remotes` | every stored remote, each with a live `reachability`, a `baseline` (ssh: also `loginShell`, `posix`/`git-bash`/`cmd`, absent = not determined) and its `mirror`; plus `kinds` (the same descriptor array) and `mirrorDefaults`. A record `readRemote` refuses appears as `{remoteId, broken:{reason,message}}` under its filename stem (reasons: `docs/architecture.md` → "The config store"). An unregistered `kind`, an `Object.prototype` name included, is listed with `reachability: {connected: false, detail: "unknown kind '<kind>'", fingerprint: null}`, never a 500 |
+| `POST /api/remotes` | create, **`enabled: false`**. Validates the `remoteId` charset, `config` (the kind) and `mirror` (`src/mirror.mjs`: **400** quoting the value and an exclude's index). Absent `mirror` stores `DEFAULT_MIRROR` for a `mirrorByDefault` kind, else `null`; explicit `null` stores `null`. **`maxChannels`**: absent or `null` stores no key; otherwise a whole number inside `CHANNEL_CAP`, else **400** quoting it (a numeric string too); a value on a kind with no pool is **400** `kind '<k>' has no channel pool, so maxChannels does not apply`. Checked before any write. 400 / 409 |
+| `PATCH /api/remotes/:id` | everything **except** `remoteId`. A changed `config` (an Advanced-rendered field such as `user` included) resets `baseline` to `unknown` **and `enabled` to `false`**; a label edit preserves both. `mirror` and `maxChannels` reset **neither**: omitted keeps the stored value, `maxChannels: null` removes the key, an invalid value is a 400 that writes nothing. A `config` on a record with an unknown kind is **409** `{error: "unknown kind '<k>'"}` and writes nothing |
 | `POST /api/remotes/:id/connect` | 200 `{remote}` — the kind's `connect` **first**, then the gate. 404 absent / 409 unreadable / **409** `{error: "unknown kind '<k>'"}` for a stored kind no transport answers to (gate left off) / **502** `{error, remote}` on a transport refusal |
 | `POST /api/remotes/:id/disconnect` | 200 `{remote, warning?}` — the gate **first**, then the kind's `disconnect`. 404 / 409 as above. An unknown stored kind still switches the gate off, with `warning: "unknown kind '<k>'"` |
 | `DELETE /api/remotes/:id` | delete, **warning** when any cc project still names this `remoteId` |
 | `POST /api/mcp` | the MCP surface — one read-only tool. Its own contract is **MCP surface** below |
 | *(router tail)* | every response from a route under `/api` is JSON, including express's own body-parser refusals — the client reads `{error}` off every status. The rule: every **5xx** is logged. A 5xx whose error is **not** marked `expose: true` is answered `{error: "Internal error"}`, so no internal message (a TypeError, a stack overflow) reaches a client. Every other error answers `{error: <its message>}`: a **4xx** is a refusal meant for the client (body-parser's malformed JSON is 400, a body past 256kb is 413), and an exposed 5xx was written for the operator — `operatorError` in `src/launcher/kinds/config.mjs`, used for a malformed `CODE_SYSTEM_SSH` / `CODE_SYSTEM_DOCKER`, which reaches the card UI's "Backend unreachable" banner verbatim |
 
-**Credential config fields (MCP only).** `credential: true` marks a field whose
-value names a credential — ssh's `identityFile`, a private-key path. REST serves
-it to the card UI; neither MCP view carries it. `withheldFieldsFor` in
-`src/launcher/kinds/index.mjs` is the one funnel: every `secret` field is
-withheld from MCP too, with no second flag.
+**Flags on a `configFields` entry** (the descriptor `GET /api/kinds` serves):
 
-**Generated config fields.** `generated: true` (the agent's `secret`, also
-`secret: true`) marks a field the card generates and never shows an input for:
-32 random bytes as unpadded base64url, made in the browser
-(`frontend/src/lib/agentSecret.ts`) and sent like any secret. The agent kind's
-`validateConfig` accepts exactly that shape.
+| Flag | Fields | Over REST / MCP |
+|---|---|---|
+| `secret: true` | ssh `password`, agent `secret` | never in any response, a connect-502 card included: `config` omits it and the remote carries `storedSecrets: [<names>]` |
+| `credential: true` | ssh `identityFile` | served by REST; withheld from both MCP views |
+| `generated: true` | agent `secret` | no input: the card makes 32 random bytes as unpadded base64url (`frontend/src/lib/agentSecret.ts`), which is the only shape the kind accepts |
+| `advanced: true` | docker `user`; ssh `port`, `password`, `identityFile` | rendered in the Advanced group; otherwise an ordinary config field |
 
-**Secret config fields.** A `configFields` entry may carry **`secret: true`**
-(ssh's `password`, the agent's `secret`). No response — `GET /remotes`, `POST`, `PATCH`, connect,
-disconnect, or the connect-502 card — contains a secret's value; each remote
-carries **`storedSecrets: [<field names>]`** instead, and its `config` omits
-them. On `POST`, a `null` secret means none. On `PATCH`, per secret field:
-**omitted keeps** the stored value, **`null` clears** it, a non-empty string
-sets it, and `''` is **400** ("omit it to keep the stored value, or send null to
-clear it"). The merge runs before validation, so a kept secret is not a config
-change and a new one resets the gate. ssh refuses `password` together with
-`identityFile` (400), so switching modes means clearing one with `null`. Other
-ssh fields: `port` is optional — a JSON number or a string of ASCII digits
-(trimmed) from 1 to 65535, stored as a **number** (so a form re-sending the
-stored value as a string is not a change); `undefined`, `null`, `''` and blank
-store no key; anything else is **400** `ssh config: 'port' must be a whole
-number from 1 to 65535 (got <JSON of the value>)`. An explicit `22` is stored
-and emitted as `-p 22`. `identityFile` must be absolute with no `%`, `$` or control
-characters (ssh expands them in a key path); `password` is not trimmed and must
-be a single line.
+**Secret fields on write.** On `POST`, `null` means none. On `PATCH`: **omitted keeps**,
+**`null` clears**, a non-empty string sets, `''` is **400** ("omit it to keep the stored
+value, or send null to clear it"). The merge runs before validation, so a kept secret is no
+config change and a new one resets the gate.
+
+**ssh fields.** `password` with `identityFile` is **400** (clear one with `null` to switch);
+`password` is not trimmed and must be a single line. `identityFile` must be absolute with no
+`%`, `$` or control characters (ssh expands them in a key path). `port` is a JSON number or a
+string of ASCII digits (trimmed) from 1 to 65535, stored as a **number**, so re-sending it as
+a string is no change; absent, `null` or blank stores no key; anything else is **400**
+`ssh config: 'port' must be a whole number from 1 to 65535 (got <JSON of the value>)`. An
+explicit `22` is stored and sent as `-p 22`.
 
 **The two gate routes are deliberately asymmetric**, because enabling and
 disabling carry different risks:
@@ -1529,76 +1440,51 @@ the launcher's gate entirely, so a disabled remote is never probed.
 
 ### Static UI and headers
 
-Owned by `src/http.mjs` (`createApp`); `server.mjs` listens on **`127.0.0.1` only**.
+Owned by `src/http.mjs` (`createApp`); `server.mjs` listens on **`127.0.0.1` only** (the API
+has no authentication).
 
 | Request | Answer |
 |---|---|
 | `GET /` | `frontend/dist/index.html` (`text/html`) |
 | `GET /theme-init.js`, `GET /assets/<name>` | the built file; asset names carry a content hash |
-| anything else outside `/api` — including `/pluginBridge.js`, `/pluginTheme.css` and a directory such as `/assets` | **404** `text/plain` `Not found`. No SPA fallback, no directory redirect |
-| any non-`/api` path while `frontend/dist/index.html` is missing | **503** `text/plain` `UI not built — run npm install` (`NOT_BUILT`); `/api/*` and `/api/health` still answer. Decided once, at backend start |
-| an error past the API router | **500** `text/plain` `Internal error` (the cause is logged, not sent); another status → `text/plain` with the error's message |
+| anything else outside `/api`, including `/pluginBridge.js`, `/pluginTheme.css` and a directory such as `/assets` | **404** `text/plain` `Not found`. No SPA fallback, no directory redirect |
+| any non-`/api` path while `frontend/dist/index.html` is missing | **503** `text/plain` `UI not built — run npm install` (`NOT_BUILT`), logged once; `/api/*` still answers. Decided once, at backend start |
+| an error past the API router | **500** `text/plain` `Internal error` (cause logged); another status → `text/plain` with the error's message |
 
-**Every response** — 200, 404, 503, 500 and API JSON — carries
-`X-Content-Type-Options: nosniff` and this `Content-Security-Policy` (`CSP` in
-`src/http.mjs`):
+**Every response** carries `X-Content-Type-Options: nosniff` and this
+`Content-Security-Policy` (`CSP` in `src/http.mjs`), and no `X-Powered-By`:
 
 ```
 default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'self'
 ```
 
-`style-src 'unsafe-inline'` is there for Radix Dialog, whose scroll lock injects
-a `<style>` element. No `X-Powered-By`.
+`style-src 'unsafe-inline'` is there for Radix Dialog, whose scroll lock injects a `<style>`
+element; nothing of ours writes a style (`tests/frontend.test.mjs`).
 
 ### Config values that become argv
 
-A kind's `validateConfig` owns the shape of its `config`. A config value that
-reaches argv is one of **two** things, and the obligation differs:
+A kind's `validateConfig` owns the shape of its `config`. A value that reaches argv is one
+of two things:
 
-| The value becomes | Fields today | What the kind owes it |
+| The value becomes | Fields | What the kind owes it |
 |---|---|---|
-| an argv **operand** | `docker`'s `container`, `ssh`'s `host` and `ssh`'s `user` | **Reject a leading `-` and any control character** (NUL is the ControlPath hash separator), via `operand()` in `src/launcher/kinds/config.mjs`, and place it after a `--` in `spawnPlan` |
-| a **flag's argument** | `docker`'s `user` (the card's **Run as** → `docker exec -u <value>`), `ssh`'s `identityFile` (`-i <value>`, validated absolute) and `ssh`'s `port` (`-p <value>`, validated an integer 1–65535) | **Do not use `operand()`.** Validate the value's own shape in the kind, and emit the flag and its value as **two** argv elements |
+| an argv **operand** | `docker`'s `container`; `ssh`'s `host` and `user` | **reject a leading `-` and any control character** (NUL is the ControlPath hash separator) with `operand()` (`kinds/config.mjs`), and place it after a `--` |
+| a **flag's argument** | `docker`'s `user` (**Run as** → `-u`); `ssh`'s `identityFile` (`-i`, absolute) and `port` (`-p`, 1–65535) | **do not use `operand()`**: validate the value's own shape, and emit flag and value as **two** argv elements |
 
-**Operands: why a leading `-` is refused.** A value like
-`container: "-v /:/host"` or `host: "-oProxyCommand=..."` is read by the
-far-side binary as an **option**, not an operand, turning a stored remote into
-argument injection against `docker` or `ssh`.
-
-**Flag arguments: why the same rule would be wrong.** A flag consumes the next
-argv element whatever it begins with — measured: `docker exec -u -rm` answers
-`unable to find user -rm`, i.e. `-rm` was the identity, never an option. So
-`operand()`'s refusal text ("it becomes a command-line operand, and a leading
-dash makes it an option instead") is **false of such a field**, and an operator
-following it hunts for an option that is not there. The value is still
-constrained — `docker`'s `IDENTITY_RE` refuses a leading `-` among much else —
-but by the kind, in that field's own terms.
-
-**Emit the flag and its value as two argv elements.** A house convention
-matching the `-w` and `-e` pairs, **not** a defence: measured, docker parses the
-joined form identically — `-unode` runs as uid 1000, and `-u-rm` means the
-identity `-rm`, exactly as `-u -rm` does.
-
-**Either way the check belongs at the store's front door, not in `spawnPlan`** —
-`docker`'s `spawnPlan` interpolates `container` and `user`, `ssh`'s `host` and
-`user`, and the rule had to hold before any of them existed. A validator that
-accepts a value of the wrong shape is a latent hole even while `spawnPlan`
-throws. Any new config field a kind adds gets whichever of the two treatments
-matches how it reaches argv.
-
-(It is not a general escaping scheme, and it is precise about where a shell is
-in play. For `host` and `docker` nothing validated here reaches a shell at all —
-the core spawns argv directly and `fileops.mjs` quotes what it interpolates. For
-`ssh` the remote command **is** tokenized by a shell on the target, which is
-why `kinds/sshcommand.mjs` quotes every token it interpolates and hands ssh one argv
-element. Either way the operand rule is about the **argv/option boundary**: a
-leading `-` in a stored `host`/`user` is an option to the *local* ssh client,
-before any remote shell exists.)
-
-**Two config fields are named `user`.** `ssh`'s is part of the destination
-(`ssh <user>@<host>`) and is an operand; `docker`'s is the identity commands run
-as (`docker exec -u <value>`) and is a flag argument. They are unrelated, and
-this document names the kind whenever it means one of them.
+- A leading `-` in an operand is read as an option: `container: "-v /:/host"` or
+  `host: "-oProxyCommand=..."` is argument injection against the **local** client, before
+  any remote shell exists.
+- A flag consumes the next element whatever it begins with (measured: `docker exec -u -rm`
+  answers `unable to find user -rm`), so `operand()`'s refusal text would be false there.
+  `docker`'s `IDENTITY_RE` still refuses a leading `-`, in that field's own terms. Two
+  elements is a convention matching `-w`/`-e`, not a defence: docker reads `-u-rm` the same.
+- **The check belongs at the store's front door, not in `spawnPlan`**, so a bad value never
+  reaches the store.
+- This is not a general escaping scheme. For `docker` nothing validated here reaches a
+  shell; for `ssh` the remote command is tokenized by a shell on the target, so
+  `kinds/sshcommand.mjs` quotes every token and hands ssh one argv element.
+- `ssh`'s `user` (part of the destination) and `docker`'s `user` (who commands run as) are
+  unrelated.
 
 ### `remoteId`
 
@@ -1727,12 +1613,10 @@ gate-off branch renders no probe result, so it **computes** none — no
 
 **`not readable` is decided before either state is consulted**, so it is neither
 a gate nor a probe answer. Its reasons are every way a **listed** record can fail
-to read — `invalid-id`, `unreadable`, `malformed`, `schema` — not a parse failure
-alone. `src/migrate.mjs` quarantines only `malformed` and `schema` records, and
-only before the server listens, so a line in a listing is a reason that pass
-leaves alone — an unusable filename stem, or an I/O error — or a record whose
-quarantine move itself failed (`docs/architecture.md` → **The startup pass** owns
-the mechanics).
+to read (the `reason` table in `docs/architecture.md` → "The config store"), not a
+parse failure alone. The startup pass quarantines some of them before the server
+listens, so a line in a listing is a reason that pass leaves alone, a record that
+appeared since, or one whose move failed (`docs/architecture.md` → "The startup pass").
 
 **The two read surfaces differ in two deliberate options, not one:**
 
@@ -1765,21 +1649,15 @@ against the `outputSchema` in `conductor.plugin.json`, which owns the field list
   not `secret` or `credential`; `withheld` names every other stored key (secret,
   credential, or one the kind does not declare). A kind with no card exposes an
   empty `config`.
-- **`reachability.detail` is scrubbed**: every stored value of a withheld field
-  is replaced by `[withheld]`. ssh prints `Identity file <path> not accessible`
-  when the `-i` file is missing, and the probe copies that line into `detail`.
-  ssh expands a leading `~` with the **passwd** home (not `$HOME`) before echoing,
-  so for `~`, `~/rest` and `~<current user>/rest` both the passwd-home form and
-  the `$HOME` form (when different) are scrubbed. For `~/rest` and `~<name>/rest`
-  the bare suffix `/rest` is scrubbed as well, so another user's `~name/rest`
-  has its key tail withheld, though that user's home directory may still appear.
-  Each candidate is also scrubbed in its first-line form (cut at the first LF
-  and trimmed), because the probe keeps only the first line of ssh's stderr, and
-  a needle that is empty, whitespace-only, or `/` is never used, so a home of
-  `/` or a password of `" "` cannot shred the detail.
-  The scrub covers stored config values only: the operator's
-  `CODE_SYSTEM_SSH`/`CODE_SYSTEM_DOCKER` override is echoed in the spawn-failure
-  `detail` (`could not run '<argv>'`) and, when malformed, in the
-  `INTERNAL_ERROR` message — so a secret must never be put in that override.
+- **`reachability.detail` is scrubbed**: every stored value of a withheld field becomes
+  `[withheld]` (ssh echoes a missing `-i` path: `Identity file <path> not accessible`).
+  - A leading `~` is also scrubbed as ssh expands it, with the **passwd** home, and with
+    `$HOME` when different; for `~/rest` and `~<name>/rest` the suffix `/rest` too (another
+    user's home directory may still show).
+  - Each candidate is scrubbed in its first-line form too, as the probe keeps only ssh's
+    first stderr line. A needle that is empty, blank or `/` is never used.
+  - Only stored config values are covered: a `CODE_SYSTEM_SSH`/`CODE_SYSTEM_DOCKER`
+    override is echoed in the spawn-failure `detail` and in the `INTERNAL_ERROR` message,
+    so **never put a secret in one**.
 - **The ssh `fingerprint` is carried** (in `reachability` and `baseline`): it is
   a one-way hash, neither a credential nor the path.
