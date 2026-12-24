@@ -9,8 +9,9 @@
 // The reap log is a file because reap() runs inside the launcher CHILD process;
 // the test reads it from the parent.
 
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 
+import { ProtocolError } from '../src/launcher/protocol.mjs';
 import { execEnv } from '../src/launcher/kinds/config.mjs';
 import { trampoline } from '../src/launcher/kinds/ptyscript.mjs';
 import { TOKEN_VAR } from '../src/launcher/kinds/reapscript.mjs';
@@ -94,6 +95,18 @@ export function createTransport(opts = {}) {
       // Same composer the real kinds use: the frame's env, CC_REMOTE last.
       return { file, args, cwd: req.cwd, env: execEnv(req.env, req.remoteId), detached: processGroupSignal };
     },
+
+    // CODE_SYSTEM_FAKE_CONNECT=<file> gives the kind a shared connection to open: opening it
+    // takes until the file exists, and fails with the text in it, if any.
+    ...(process.env.CODE_SYSTEM_FAKE_CONNECT ? {
+      async ensureConnected() {
+        const gate = process.env.CODE_SYSTEM_FAKE_CONNECT;
+        while (!existsSync(gate)) await new Promise((r) => setTimeout(r, 5));
+        const refusal = readFileSync(gate, 'utf8');
+        if (refusal) throw new ProtocolError('EUNKNOWN', refusal);
+        return false;
+      },
+    } : {}),
 
     async reachability() {
       return { connected: true, detail: 'fake transport', fingerprint: 'fake:1' };

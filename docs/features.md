@@ -101,9 +101,9 @@ The last row is the one worth reading carefully:
 - **Docker.** The container is not running, so nothing can reach it. code-system
   **will not start it** (see below) — start it yourself and the card clears on
   the next refresh.
-- **SSH.** The shared connection is down, and **commands still work**. Each one
-  just pays its own authentication instead of sharing one. Connect again to get
-  the multiplexing back. This is a performance warning, not a broken remote.
+- **SSH.** The shared connection is down, and **commands still work**: the next one
+  opens it again, so the card can show connected by itself. Not after a refused
+  login: that takes Disconnect and Connect ("Which connections are opened").
 
 ## A disabled remote refuses every command
 
@@ -533,12 +533,8 @@ are not counted and do not wait for one.
 - **On SSH all of a remote's shells share one login**, separate from the shared
   connection that commands and terminals use. A server that allows fewer sessions per
   connection than the cap (`MaxSessions`, 10 by default) gives fewer shells, not more logins.
-- **On SSH a refused login is not repeated**, so retries cannot lock the account. If the
-  server refuses the login for file operations (a wrong or changed password, a second
-  factor, too many keys), every later one gets the same error without another try.
-  **To try again, correct the credential, then press Disconnect and Connect on the card.**
-  Remotes with the same user, host, port and kind of credential share this, and Connect on
-  any of them clears it.
+- **On SSH a refused login is not repeated**, for file operations or anything else
+  ("Which connections are opened").
 - **A remote that goes silent fails its file operations** after `SILENCE_MS`
   (`src/launcher/shell.mjs`). An SSH upload slower than about 70 kB/s can reach that limit
   too.
@@ -661,12 +657,29 @@ connection is still up. If the shared connection died without being
 closed (the machine rebooted, or the master was killed), Connect notices and
 opens a fresh one.
 
-**What closing that connection does, and what it does not.** Closing the
-ControlMaster does not lock the remote out: at the transport level commands
-still work afterwards, each paying its own authentication. So when a master
-drops **out of band** — someone else runs `ssh -O exit`, or the connection times
-out — an enabled remote keeps working, just unmultiplexed, and the card says so
-as a warning rather than a failure.
+**Which connections are opened, and when.** When the shared connection is gone — it
+idled out, someone ran `ssh -O exit`, the host restarted — the next command or terminal
+opens it again, with one login however many wait for it. Until then the card shows a
+warning, not a failure.
+
+**A refused login stops the whole remote**, so retries cannot lock the account. When the
+server refuses a login (a wrong or changed password, a second factor, too many keys), every
+command, terminal and file operation gets that error without another try. What is running
+goes on. **To try again, correct the credential, then press Disconnect and Connect on the
+card.** Remotes with the same user, host, port and kind of credential share this, and
+Connect on any of them clears it. A host that is down is no refusal: the next command tries
+again.
+
+Known limits:
+
+- **Beyond the server's `MaxSessions`** a command or terminal logs in by itself. If that is
+  refused, it is that command's error and is not remembered.
+- **A command that was running when its connection dropped** can cost one more login, to stop
+  what is left of it, unless a refusal is already known.
+- **Two processes that log in to one account at the same moment** can each make one attempt:
+  a second launcher, or Connect on another card. This can also leave an idle `ssh -N`
+  behind, which ends when its connection drops; it does no harm and can be killed. A Connect
+  that fails with "something else took the control socket" works when pressed again.
 
 What *does* stop commands is **the gate**, not the connection. Pressing
 Disconnect does both: it switches the remote off (which is what refuses

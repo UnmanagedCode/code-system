@@ -9,7 +9,7 @@
 import { randomBytes } from 'node:crypto';
 import {
   CHUNK_BYTES, DEFAULT_KILL_GRACE_MS, MAX_FILE_BYTES, PROTOCOL_VERSION,
-  REQUEST_FRAMES,
+  ProtocolError, REQUEST_FRAMES,
 } from './protocol.mjs';
 import { makeNonce, readFileOp, shellQuote, writeFileOp } from './fileops.mjs';
 import { listEntries } from './list.mjs';
@@ -88,6 +88,7 @@ export class Session {
     this.#terminals = new Terminals({
       transport, write, warn, pools: this.#pools, interpreter: ptyInterpreter,
       reap: (config, handle) => this.#reap({ config, handle }),
+      whenConnected: (...args) => this.#whenConnected(...args),
     });
   }
 
@@ -157,6 +158,9 @@ export class Session {
           return;
         }
       }
+      // One that cannot be read is an answer too: thrown here, it would end the session.
+      const refused = await this.#transport.refused?.(remote.config).catch((e) => e);
+      if (refused) { this.#failWith(String(f.id), refused); return; }
     }
 
     switch (f.type) {
@@ -199,6 +203,26 @@ export class Session {
     };
   }
 
+  // ── the shared connection ──────────────────────────────────────────
+
+  // Calls `start` once the remote's connection is up, or `fail`. At once for a kind that
+  // keeps none; otherwise the frames behind this one do not wait for it, so whoever asks
+  // may be over by then.
+  #whenConnected(remote, start, fail) {
+    if (!this.#transport.ensureConnected) { start(); return; }
+    this.#connected(remote).then(start, fail);
+  }
+
+  // A connection opened here may be younger than a Disconnect that found none to close.
+  async #connected(remote) {
+    if (!await this.#transport.ensureConnected(remote.config)) return;
+    const now = await this.#source.lookup(remote.remoteId);
+    if (now.ok) return;
+    await this.#transport.disconnect(remote.config).catch((e) => this.#warn(
+      `code-system launcher: could not close the connection to remote '${remote.remoteId}': ${errMsg(e)}`));
+    throw new ProtocolError(now.code, now.message, { stderr: now.stderr ?? null });
+  }
+
   // ── exec ───────────────────────────────────────────────────────────
 
   #exec(f, remote) {
@@ -230,6 +254,7 @@ export class Session {
     };
     const config = remote?.config ?? {};
     const state = {
+      id,
       seq: 0,
       timer: null,
       // The SIGTERM→SIGKILL backstop #terminate schedules. Held so the end can cancel it:
@@ -240,15 +265,11 @@ export class Session {
       timedOut: false,
       orphaned: false,
       closed: false,
-      command: startCommand(this.#transport, config, req, (type, b) => {
-        if (!state.closed) this.#write({ type, id, seq: state.seq++, dataB64: b.toString('base64') });
-      }),
+      // Null until it starts. One that is over before that never does.
+      command: null,
       config,
       handle: null,
       killGraceMs: typeof f.killGraceMs === 'number' ? f.killGraceMs : DEFAULT_KILL_GRACE_MS,
-    };
-    state.handle = {
-      pid: state.command.pid, token, remoteId: req.remoteId, loginShell: req.loginShell, anyProgram: true,
     };
     this.#execs.set(id, state);
     if (typeof f.timeoutMs === 'number') {
@@ -257,7 +278,16 @@ export class Session {
         this.#terminate(state, 'SIGTERM', true);
       }, f.timeoutMs);
     }
-    void state.command.ended.then((end) => this.#ended(id, state, end));
+    this.#whenConnected(remote, () => {
+      if (state.closed) return;
+      state.command = startCommand(this.#transport, config, req, (type, b) => {
+        if (!state.closed) this.#write({ type, id, seq: state.seq++, dataB64: b.toString('base64') });
+      });
+      state.handle = {
+        pid: state.command.pid, token, remoteId: req.remoteId, loginShell: req.loginShell, anyProgram: true,
+      };
+      void state.command.ended.then((end) => this.#ended(state, end));
+    }, (error) => this.#ended(state, { error }));
   }
 
   // The exec's answer: one frame. A failure to start, and the transport's own (a stopped
@@ -267,8 +297,9 @@ export class Session {
   // A command that ended ON ITS OWN is not reaped: it has already ended on the far side,
   // and a round trip per command buys nothing. One WE TERMINATED was reaped by
   // #terminate, with the kill.
-  #ended(id, state, end) {
+  #ended(state, end) {
     if (state.closed) return;
+    const { id } = state;
     state.closed = true;
     this.#disarm(state);
     this.#execs.delete(id);
@@ -294,6 +325,7 @@ export class Session {
   // SIGTERM now, SIGKILL after the grace — a script that traps or ignores
   // SIGTERM would otherwise never die.
   #terminate(state, signal, group) {
+    if (!state.command) { this.#ended(state, { code: 1, signal }); return; }
     // Without group reach we terminated the direct child only, so grandchildren
     // may still be running and every result we terminated must say so.
     if (!group || !state.command.detached) state.orphaned = true;
@@ -347,7 +379,7 @@ export class Session {
     const state = this.#execs.get(id);
     if (state) {
       this.#execs.delete(id);
-      this.#terminate(state, 'SIGKILL', true);
+      if (state.command) this.#terminate(state, 'SIGKILL', true);
       state.closed = true;
       this.#disarm(state);
     }
@@ -619,6 +651,7 @@ export class Session {
     for (const [, state] of this.#execs) {
       state.closed = true;
       this.#disarm(state);
+      if (!state.command) continue;
       // The host-side child (its group where the kind detached it) goes first,
       // then the kind reaps whatever it left on the far side.
       state.command.stop('SIGKILL', { group: true });

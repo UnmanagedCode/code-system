@@ -13,6 +13,7 @@ import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, promises as fs, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { MASTER } from './fakeMaster.mjs';
 
 // Characters (code points) the runtime keeps of one command string, counted
 // after the backslash collapse.
@@ -176,7 +177,7 @@ export async function stubWindowsSsh(t, { windows = true, cmd = false, gitBash =
 
 export function sshMain(argv, { log, ranLog, windows, cmd, gitBash, sessions, shell, home, farBin, relays }) {
   appendFileSync(log, `${JSON.stringify(argv)}\n`);
-  if (argv.includes('-N') || argv.includes('-O')) { masterMain(argv); return; }
+  if (argv.includes('-N') || argv.includes('-O')) { masterMain(argv, path.dirname(log)); return; }
   if (!relays && !argv.includes('-tt')) return;
   if (windows && argv.includes('-tt')) { consoleMain(argv.at(-1), { ranLog, cmd, gitBash, sessions, home, farBin }); return; }
   if (cmd) { cmdMain(argv.at(-1), { ranLog, gitBash, home }); return; }
@@ -189,14 +190,21 @@ export function sshMain(argv, { log, ranLog, windows, cmd, gitBash, sessions, sh
   follow(spawn(shell, ['-c', command], { stdio: 'inherit' }), windows ? 0 : 255);
 }
 
-// A master is the file at its ControlPath.
-function masterMain(argv) {
+// Opens, asks after and closes a shared connection, whose pid is in the stub's folder.
+function masterMain(argv, dir) {
   const file = argv.find(a => a.startsWith('ControlPath=')).slice('ControlPath='.length);
-  if (argv.includes('-N')) { writeFileSync(file, ''); return; }
+  const pidFile = path.join(dir, `master.${path.basename(file)}`);
+  if (argv.includes('-N')) {
+    const master = spawn(process.execPath, ['-e', MASTER, file], { stdio: 'ignore', detached: true });
+    writeFileSync(pidFile, String(master.pid));
+    master.unref();
+    const timer = setInterval(() => { if (existsSync(file)) clearInterval(timer); }, 5);
+    return;
+  }
   if (!existsSync(file)) {
     process.stderr.write(`Control socket connect(${file}): No such file or directory\r\n`);
     process.exitCode = 255;
-  } else if (argv.includes('exit')) rmSync(file);
+  } else if (argv.includes('exit')) { process.kill(Number(readFileSync(pidFile, 'utf8'))); rmSync(file); }
 }
 
 function consoleMain(command, { ranLog, cmd, gitBash, sessions, home, farBin }) {

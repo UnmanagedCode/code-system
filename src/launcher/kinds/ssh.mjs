@@ -22,13 +22,11 @@ import { asObject, cdOperand, execEnv, operand } from './config.mjs';
 import { PTY_ENV_BIN, trampoline } from './ptyscript.mjs';
 import { REAP_TAG, TOKEN_VAR, reapScriptFor, reapedCount } from './reapscript.mjs';
 import {
-  checkMaster, closeMaster, controlDir, controlPathFor, ensureControlDir, identityHash, openMaster, readRefused,
-  refusedPath, requireFits, runSsh, sshAuth, sshBaseArgs, sshCliArgv, writeRefused,
+  checkMaster, closeMaster, controlDir, controlPathFor, identityHash, logIn, masterAnswers, readRefused, requireFits,
+  runSsh, sshAuth, sshBaseArgs, sshCliArgv,
 } from './sshclient.mjs';
 import { CHDIR_SCRIPT, CHDIR_SHELL, REAP_SHELL, SHELL_INTERPRETER, remoteCommand } from './sshcommand.mjs';
-import {
-  LOGIN_REFUSED, SSH_ENV, allOf, authRefusedText, classifyFailure, destFor, first, lineOf,
-} from './sshfailure.mjs';
+import { SSH_ENV, classifyFailure, destFor, first } from './sshfailure.mjs';
 import {
   CMD_GUARD, WINDOWS_COMMAND_MAX, askHost, commandDelivery, execDelivery, fitsCommandLine, isWindows, notWindows,
   terminalStarter, typedCommand,
@@ -137,6 +135,13 @@ export function createSshTransport({ cli, env = process.env } = {}) {
   // No I/O here, deliberately: the factory runs on the handshake path and, in
   // the backend, once per remote per card render (src/api.mjs).
   const argv0 = cli ?? sshCliArgv();
+
+  // The openings of a shared connection that are under way, by control path: everyone who
+  // waits for one shares its result, also a failure.
+  const openings = new Map();
+  // What an operation is told when its connection could not be opened.
+  const failure = (config, e) => (e instanceof ProtocolError ? e
+    : openFailure((res) => classifyFailure(config, res), e));
 
   return {
     kind: 'ssh',
@@ -279,23 +284,11 @@ export function createSshTransport({ cli, env = process.env } = {}) {
       let opening = null;
       const open = async (signal) => {
         requireFits(controlPath);
-        await ensureControlDir();
-        const refused = await readRefused(config);
-        if (refused) throw refused;
-        await openMaster(argv0, config, controlPath, { env, signal, extra: FILE_KEEPALIVE });
-      };
-      const failure = async (e) => {
-        if (e instanceof ProtocolError) return e;
-        const line = lineOf(e.stderr, LOGIN_REFUSED);
-        if (!line) return openFailure((res) => this.classifyFailure(config, res), e);
-        const refusal = new ProtocolError('EUNKNOWN', `${authRefusedText(config, line)}`
-          + ' — correct the credential, then Disconnect and Connect on the card', { stderr: allOf(e.stderr) });
-        await writeRefused(config, refusal);
-        return refusal;
+        await logIn(argv0, config, controlPath, { env, signal, extra: FILE_KEEPALIVE });
       };
       return {
         open: (signal) => {
-          opening = open(signal).catch(async (e) => { throw await failure(e); });
+          opening = open(signal).catch((e) => { throw failure(config, e); });
           return opening;
         },
         close: async () => {
@@ -422,15 +415,22 @@ export function createSshTransport({ cli, env = process.env } = {}) {
     },
 
     // The master commands, terminals and reaps share.
-    async connect(config) {
+    async connect(config) { return logIn(argv0, config, controlPathFor(config), { env, asked: true }); },
+
+    refused: readRefused,
+
+    async ensureConnected(config) {
       const controlPath = controlPathFor(config);
-      // BEFORE ANY ssh RUNS, also for a master that is up already: in a group- or
-      // world-accessible directory another local user can pre-create a socket at our
-      // derivable path.
-      await ensureControlDir();
-      const opened = await openMaster(argv0, config, controlPath, { env });
-      await fs.rm(refusedPath(config), { force: true });
-      return opened;
+      if (await masterAnswers(controlPath)) return false;
+      if (!openings.has(controlPath)) {
+        openings.set(controlPath, logIn(argv0, config, controlPath, { env }).finally(() => openings.delete(controlPath)));
+      }
+      try { await openings.get(controlPath); }
+      catch (e) {
+        // Another process may have opened it meanwhile.
+        if (!await masterAnswers(controlPath)) throw failure(config, e);
+      }
+      return true;
     },
 
     async disconnect(config) { await closeMaster(argv0, config, controlPathFor(config), env); },
@@ -443,6 +443,9 @@ export function createSshTransport({ cli, env = process.env } = {}) {
       let controlPath;
       try { controlPath = controlPathFor(config); }
       catch (e) { throw new Error(`reap could not address '${dest}': ${e instanceof Error ? e.message : e}`); }
+
+      const refused = await readRefused(config);
+      if (refused && !await masterAnswers(controlPath)) throw refused;
 
       // The relay carries NO token in its own environment, so it cannot kill
       // itself — the token appears only inside the script it scans FOR.

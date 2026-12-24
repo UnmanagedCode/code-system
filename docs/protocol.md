@@ -448,6 +448,7 @@ and ssh's exit status is 0 for any command that ran; a login that fails still gi
 | pty exec while `pty` is not advertised | `error` `EUNSUPPORTED` |
 | `cols`/`rows` outside `1..PTY_DIM_MAX`, a non-string `term`, a non-object `pty`, `shell`/`env`/`timeoutMs` present, `argv` empty or not strings, an `envOverlay` name outside cc's `ENV_NAME_RE` or a non-string value, a blob larger than `PTY_INPUT_WINDOW_BYTES` | `error` `EPROTO`, id-addressed |
 | `signal` or `detach` naming a terminal | ignored (§5 allows it) |
+| ssh: the connection it would share cannot be opened, or a refused login is on file | `error` with that failure ("How an ssh failure becomes a code") |
 
 ### Credit
 
@@ -941,7 +942,7 @@ script, which `shift`s them off before `env` runs, and never begin with `-`.
 | `-o StrictHostKeyChecking=accept-new` | always, on both credential paths. An unknown host key is accepted and recorded, a changed one refused — never a prompt. See *The `known_hosts` policy* |
 | `-o ConnectTimeout=5` | always. With `BatchMode`, this is what makes an unreachable host answer in seconds rather than hang past cc's deadline |
 | `-o ControlPath=<path>` | provider-computed, never configurable — formula in `docs/architecture.md` |
-| `-o ControlMaster` | **`no` on every operation**; `yes` only in `connect`, and only after its own `no` pre-check found no master. `no` means "use a master if one exists, never create one", so the exec path needs no directory and `spawnPlan` stays pure. **`-M` is never emitted**: doubled with `-o ControlMaster=yes` it means `ask`, which `BatchMode` cannot answer (measured) |
+| `-o ControlMaster` | **`no` on every operation**; `yes` only where a connection is opened (the four steps below), and only after their own `no` pre-check found no master. `no` means "use a master if one exists, never create one", so the plan needs no directory and `spawnPlan` stays pure. **`-M` is never emitted**: doubled with `-o ControlMaster=yes` it means `ask`, which `BatchMode` cannot answer (measured) |
 | `-o ControlPersist=600` | finite, so a master orphaned by a crashed launcher reaps itself |
 | `-p <port>` | only when the card sets a `port`, as two argv elements right after `ControlPersist` and before any credential options. Part of the shared option block, so every dial carries it (exec, `-O check`, connect's master, `-O exit`, the kill relay); the `-V` probe does not dial and has none. Unset emits nothing, so ssh's own default (22, or the config's `Port`) applies. Under an explicit `ControlPath`, `-O check`, `-O exit` and a multiplexed exec ignore `-p` (measured); the port separates masters only through the ControlPath |
 | `UserKnownHostsFile` | **never set**: keys are recorded in, and checked against, the operator's own `known_hosts`. See below |
@@ -970,14 +971,16 @@ The remote command is built as above, from the words
 | `ControlPath` | new for every pool, in the directory `connect` uses, so no session is taken from commands and terminals |
 | `ProxyCommand=false` | a session the server refuses (`MaxSessions`) ends the client with exit 255 at once; ssh would otherwise log in by itself |
 | the connection | opened by the four steps below with `ServerAliveInterval=15` and `ServerAliveCountMax=3`; `-O exit` closes it with the pool |
-| refused login | `Permission denied (…)`, or `Received disconnect from …: Too many authentication failures`, on any line of ssh's stderr: `error` `EUNKNOWN` saying to correct the credential, then Disconnect and Connect. It is kept in `<identityHash>.refused` beside the sockets (0600, no password in it), and every later file operation gets it without a dial, in every launcher, until `connect` succeeds |
+| refused login | `Permission denied (…)`, or `Received disconnect from …: Too many authentication failures`, on any line of ssh's stderr: `error` `EUNKNOWN` saying to correct the credential, then Disconnect and Connect. It is kept in `<identityHash>.refused` beside the sockets (0600, no password in it), and every later request frame of the remote gets it without a dial, in every launcher, until `connect` succeeds |
 | any other failure | classified as below, kept nowhere, tried again by the next operation |
 
+**The shared connection** is opened before a command or terminal that finds none, by the
+same four steps and with the same two rows for a failure. All that wait get one answer.
 The identity is that of the ControlPath of commands: cards with the same user, host, port
 and kind of credential share a refusal, and Connect on any of them clears it.
 
-**`connect` is four steps, in this order, and it is idempotent.** Once a master is up it
-removes a kept refusal. Steps 1, 3 and
+**Opening a connection is four steps, in this order, and it is idempotent.** Once a master is
+up, `connect` removes a kept refusal. Steps 1, 3 and
 4 each spawn ssh — **three spawns**, in two invocation shapes (`-O check` twice,
 `-N -f` once); steps 2 and 4 each also do one filesystem operation.
 
@@ -1013,7 +1016,7 @@ constant or the provider-computed ControlPath.
 
 - **The recording dial writes one line to stderr first**: `Warning: Permanently
   added '<host>' (<TYPE>) to the list of known hosts.` (CRLF). It never reaches a
-  command's stderr: `connect` discards it, and on an exec that dials without a master it
+  command's stderr: `connect` discards it, and on an exec that dials past `MaxSessions` it
   comes before the start mark. It is a measured lead-in for the classifier, so an auth
   refusal behind it still classifies.
 - **Precedence.** A command-line `-o` beats `~/.ssh/config`, so `accept-new`

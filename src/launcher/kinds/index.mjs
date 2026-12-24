@@ -82,21 +82,27 @@ import { CHANNEL_CAP } from '../pool.mjs';
  *   open still implements them — `docker`'s are a documented no-op pass,
  *   because every `docker exec` is a fresh client.
  *
- *   For `ssh` they open and close the ControlMaster: `connect` is the one
- *   operation that BINDS the control socket (and so the only one allowed the
- *   I/O that builds its directory), `disconnect` is `ssh -O exit`. BOTH ARE
+ *   For `ssh` they open and close the ControlMaster: `connect` binds the
+ *   control socket, as `ensureConnected` does; `disconnect` is `ssh -O exit`. BOTH ARE
  *   IDEMPOTENT — "already open" and "already closed" are each the requested
  *   state, and for `connect` that costs a pre-check because ssh's own
  *   `ControlMaster=yes` over a live socket degrades and exits 0 rather than
  *   failing. They govern the MULTIPLEXED MASTER ONLY, never authorization:
- *   an `exec` after a `disconnect` still succeeds, unmultiplexed. That measured
- *   fact is exactly WHY the gate is a separate mechanism rather than something
- *   derivable from the socket — see .wiki/gotchas/gate-versus-probe.md.
+ *   an `exec` after a `disconnect` still succeeds. That is exactly WHY the gate
+ *   is a separate mechanism rather than something derivable from the socket — see .wiki/gotchas/gate-versus-probe.md.
  *
  *   `connect` MAY THROW, and the backend's route leaves the gate OFF when it
  *   does: "enabled" must never mean "enabled but we could not".
  *   `disconnect` throwing is a warning on an otherwise-successful disable —
  *   disabling is a safety action and must not be blockable.
+ * @property {(config:object) => Promise<boolean>} [ensureConnected]
+ *   OPTIONAL. Awaited before each command and terminal is started, so it is cheap while the
+ *   connection they share is up, and then resolves to false. Otherwise it opens the
+ *   connection, once for all who wait, and resolves to true, or rejects with the
+ *   `ProtocolError` each of them gets. Without it a command starts in the same tick.
+ * @property {(config:object) => Promise<Error|null>} [refused]
+ *   OPTIONAL. The refusal that answers every request frame of a remote, or null. It must
+ *   not contact the target.
  * @property {(config:object, res:{code:number, stdout:string, stderr:string, stderrTail?:string, terminal?:boolean, loginShell?:LoginShell, started?:boolean})
  *            => {code:string, message:string, stderr?:string, reason?:string}|null} [classifyFailure]
  *   OPTIONAL. Reads THE TRANSPORT's own error vocabulary — a docker daemon

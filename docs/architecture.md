@@ -47,7 +47,7 @@ an absolute path — which is what forces the store location below.
 | `src/launcher/completion.mjs` | how a spawned command ended: the completion marks and the verdict |
 | `src/launcher/remotes.mjs` | `RemoteSource`: store-backed (production) and flag-backed (conformance) — `lookup` resolves a named target, `list` answers its configured set (`listRemotes`), both from one configuration predicate |
 | `src/launcher/kinds/` | one file per kind, plus the registry, the kill-relay script (`reapscript.mjs`) shared by `docker`, `ssh` and `agent`, the one for a Windows ssh host (`winreap.mjs`), and the terminal trampoline (`ptyscript.mjs`) shared by every kind |
-| `src/launcher/kinds/sshclient.mjs` | how the `ssh` kind connects: the ssh invocation, the credential, the control directory, opening and closing a connection |
+| `src/launcher/kinds/sshclient.mjs` | how the `ssh` kind connects: the ssh invocation, the credential, the control directory, opening and closing a connection, and the one function that logs in (`logIn`) |
 | `src/launcher/kinds/sshfailure.mjs` | what ssh's own words mean, as an error for cc (`classifyFailure`) |
 | `src/launcher/kinds/sshcommand.mjs` | how words become the one string the far shell reads (`remoteCommand`, `wireQuote`), and the scripts in front of a command (`RUN_SCRIPT`, `CHDIR_SCRIPT`) |
 | `src/launcher/kinds/windows.mjs` | what is special about a Windows login shell: finding it (`askHost`), getting a command through it (`commandDelivery`), and the words for one that cannot be used |
@@ -105,6 +105,24 @@ See "How a spawned command's end is known" below.
 Two optional members are ssh's only, for a host that may be Windows. `askHost(run, script)`
 runs the baseline probe and finds the `loginShell` to store. `hasDrives(loginShell)` has the
 session add the drives to a listing of `/` (`src/launcher/list.mjs`), unless it is `posix`.
+
+Two more are ssh's only, for the connection its commands share. `ensureConnected(config)`
+opens it when it is not up; `refused(config)` answers with the refusal that is on file. See
+"The login rule".
+
+**The route of an `exec`**:
+
+1. `Session.handle`: which remote, is it switched on, was its login refused.
+2. `Session.#exec` registers the id and arms the deadline.
+3. `Session.#whenConnected` waits for the shared connection, outside the chain that keeps
+   frames in order. A kind without `ensureConnected` goes on in the same tick.
+4. `startCommand` spawns the plan and says how it ended.
+5. `Session.#ended` writes one frame, and reaps if the command was lost.
+
+A `signal`, `close`, `detach`, `timeoutMs` or shutdown before step 4 means the command never
+starts: no process, no reap, and the answer it would have given a running one. A terminal
+takes the same step 3 (`Terminals.open`); `input` is held, and a `resize` is the size it
+opens at.
 
 **Adding a kind is one file under `kinds/` plus one line in `kinds/index.mjs`.**
 Nothing in `registration.mjs` or `store.mjs` changes.
@@ -1077,7 +1095,7 @@ brings a subshell of its own; a marked command always gets one.
 terminals share, because the server's `MaxSessions` counts sessions per connection.
 
 - Its ControlPath is `f<nonce>` in the directory of the others, new for every pool. It is
-  opened by the steps `connect` uses (`openMaster`), closed with the pool, and ended by
+  opened by `logIn`, as the shared one is, closed with the pool, and ended by
   `ControlPersist` if the launcher is killed.
 - `FILE_KEEPALIVE` ends the connection of a remote that went silent: ssh gives up one
   interval after the last of its unanswered keep-alives, 60 s after the last byte it
@@ -1086,11 +1104,7 @@ terminals share, because the server's `MaxSessions` counts sessions per connecti
 - `ProxyCommand=false` on every file shell: when the server refuses another session, ssh
   would log in by itself; with this it fails at once. So a cap above `MaxSessions` gives
   fewer shells, not more logins.
-- **A refused login is tried once.** Every operation after it gets the same error without a
-  dial, until somebody presses Connect. The launcher and the backend are two processes, so
-  this is a file beside the sockets: `<identityHash>.refused`, mode 0600, with the
-  error's code and message. `fileShells().open` writes and reads it, `connect` removes it. Unreachable,
-  a timeout and any other failure write nothing. Commands and terminals do not read it.
+- A refused login is remembered for the whole remote: see "The login rule".
 
 **Limits**
 
@@ -1353,7 +1367,8 @@ design's load-bearing detail, and it was forced by measurement:
 | `reap` | `-o ControlMaster=no` | yes |
 | `disconnect` | `-o ControlMaster=no -O exit` | yes |
 | `connect` | `-o ControlMaster=no -O check`, then `-o ControlMaster=yes -N -f` **only if that says no**, then `-O check` again | yes, and it creates the control directory |
-| `fileShells().open` | the same steps, on a ControlPath of its own | yes, the same |
+| `ensureConnected` (before every command and terminal) | connects to the socket and closes it again, no ssh; the steps of `connect` **only if nothing answers** | yes, the same |
+| `fileShells().open` | the steps of `connect`, on a ControlPath of its own | yes, the same |
 | `fileShells().plan` | `-o ControlMaster=no -o ProxyCommand=false`, on that ControlPath | **no — pure** |
 
 `ControlMaster=no` is not "don't multiplex": it means **use a master if one
@@ -1361,10 +1376,9 @@ exists, never create one**. Measured, it multiplexes onto a live master at zero
 further authentications and runs fine with **no directory at all** — whereas
 `auto` must *bind*, and with the directory absent it exits 255. Since
 `spawnPlan` must stay pure (`kinds/index.mjs`) and the handshake must do no I/O
-(`.wiki/gotchas/active-registration.md`), nothing on the exec path may create
-that directory — so `auto` would make a first `exec` against a fresh remote
-fail. `no` makes the pure path total: it multiplexes when it can and connects
-normally when it cannot.
+(`.wiki/gotchas/active-registration.md`), no plan may create that directory.
+`no` makes the pure path total: it multiplexes when it can and connects
+normally when it cannot, as a command past the server's `MaxSessions` does.
 
 **`connect` is IDEMPOTENT, and the pre-check is the only way it can be.** A
 `ControlMaster=yes` over a **live** ControlPath does not fail: ssh prints
@@ -1388,19 +1402,19 @@ What the proving check asks changed with it: not "does *a* master answer at this
 path" — that is what let a degraded call launder the original's health — but
 "did **this call** put one there", as two facts. ssh did not announce the
 degrade, and a socket exists now that did not exist a moment ago. The residual
-bound is a **concurrent `connect` from another process** binding between the
+bound is a **concurrent login from another process** binding between the
 unlink and the spawn; nothing in `-O check`'s output identifies a master's
 owner, so the loser is caught only by ssh's degrade **wording** — good enough
 for stock ssh, and what the fixture measures, but not a proof: rewrite that
 stderr and the loser reports an unearned success. The orphan it leaves is
 **not** bounded by `ControlPersist`, which governs an idle *master*; a degraded
-survivor is an ordinary client and lives until its connection drops. Its
-lifetime is unmeasured. No in-process lock is taken — connect state lives in the
-socket, and a lock would not cover two processes anyway.
+survivor is an ordinary client and lives until its connection drops (measured:
+it outlives both `ControlPersist` and `-O exit`). No lock is taken between
+processes; what each order of events leaves is in "The login rule".
 
 **A stale ControlPath is RECLAIMED, not refused.** ssh unlinks its socket on
 `-O exit` but not when the master dies, so a SIGKILL or a reboot leaves the file
-behind. `connect` unlinks it and opens fresh, and that is the **only** path out:
+behind. Opening a connection unlinks it first, and that is the **only** path out:
 `disconnect` reads every cold shape as "already disconnected" and clearing stray
 files is explicitly not its job. Refusing would leave the remote permanently
 unconnectable with no in-product remedy. It is safe because the path is ours and
@@ -1414,10 +1428,46 @@ ControlPath fails `unlink` with `EISDIR` and is reported with its errno. It also
 makes failure self-healing — a `connect` that dies after the spawn leaves a
 socket the next one reclaims.
 
-The consequence, stated rather than hidden: **an `exec` never creates the
-master.** Without a `connect` every command pays its own authentication and
-still works. That is the degradation the transport is designed around, and both
-directions are pinned by `tests/ssh-live.test.mjs`.
+### The login rule
+
+**Every login that opens a connection goes through `logIn`** (`kinds/sshclient.mjs`), and
+after a refused one nothing logs in to that account again until somebody presses Connect.
+
+| Caller | Opens | |
+|---|---|---|
+| `connect` (backend) | the shared connection | `asked`: tries whatever was refused, and clears the refusal once a connection is up |
+| `ensureConnected` (launcher) | the shared connection, when nothing answers at its socket | all who wait share one opening, its failure included |
+| `fileShells().open` (launcher) | a pool's own connection | |
+
+- **Whether the connection is up** is asked of the local socket (`masterAnswers`): no
+  process, nothing sent to the remote, and the master is left alone.
+- **The logins of one account run one after another in a process** (`inTurn`). The next one
+  finds the refusal of the one before it and does not log in.
+- **The refusal is a file beside the sockets**, as the launcher and the backend are two
+  processes: `<identityHash>.refused`, mode 0600, with the error's code and message.
+- **Only the words of the login's own ssh are remembered**, which runs no command of
+  anybody's. A `git push` that prints the same words changes nothing. Unreachable, a timeout
+  and a host key failure are the answer of whoever waited, and are kept nowhere.
+- **`Session.handle` answers every request frame with a refusal on file**, right after
+  `lookup`. A command that is running goes on. Its kill relay uses the connection while it is
+  up; without one it reports the refusal and does not log in.
+- **A Disconnect during an opening**: the route switches the remote off before it closes the
+  socket. Whoever waited looks the remote up again (`Session.#connected`), closes the
+  connection if it is off, and answers so.
+
+**Two processes at the same moment** can each make one attempt: a second launcher, or
+Connect on another remote with the same account. There is no lock. File connections cannot
+collide, as each has a path of its own. For the shared one:
+
+| The later process | Then | What stays behind |
+|---|---|---|
+| checks after the first has opened | finds it up and does not log in | nothing |
+| logs in while the first does, and finds the socket taken (`SOCKET_TAKEN`) | has logged in once for nothing. `ensureConnected` sees the socket answer and goes on; a Connect reports the error and works when pressed again | an idle `ssh -N` that owns no socket, until its connection drops or it is killed. It runs nothing and cannot cause a login |
+| checks before the first has opened, and unlinks after | removes the first's live socket and opens its own | the first connection, out of reach of Disconnect, until `ControlPersist` ends it. Ending, it may remove the second's socket; the next command then opens another |
+
+**Outside the rule**: past `MaxSessions` a command or terminal logs in by itself, and a
+refusal of that login is its own error, not remembered. A kill relay whose connection is gone
+does too, unless a refusal is on file. The baseline probe opens nothing.
 
 **`reachability` never connects.** It is `-O check` against the socket, bounded
 at 5 s, mirroring docker's "a daemon query, never a round trip INTO the target,
@@ -1559,6 +1609,10 @@ global.
   assertable. They live in `helpers.mjs` because the kind suites and the API
   suite all drive them; a second copy would be a second place for the argv
   contract to drift.
+- **A stand-in ssh that counts logins** (`tests/fakeSsh.mjs` → `sshRig`): the real
+  kind, `Session` and pools over it. A login can be held (`hang`) or refused
+  (`fail`). Its connections, like those of the stand-in below, listen on a real
+  unix socket (`tests/fakeMaster.mjs`), because the provider connects to it.
 - **A stand-in Windows ssh host** (`tests/windowsSsh.mjs`): `windowsReceives` is
   the measured rule for what Git Bash behind Win32-OpenSSH does to a command
   string, and `stubWindowsSsh` is an `ssh` that applies it and runs the result in

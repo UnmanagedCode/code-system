@@ -115,6 +115,7 @@ export class Terminals {
   #warn;
   #reap;
   #pools;
+  #whenConnected;
   #interpreter;
   #open = new Map();
 
@@ -122,16 +123,18 @@ export class Terminals {
    * @param {{transport:object, write:(f:object)=>void, warn:(m:string)=>void,
    *          reap:(config:object, handle:object)=>Promise<void>,
    *          pools:ReturnType<import('./pool.mjs').createPools>,
+   *          whenConnected:(remote:object|null, start:()=>void, fail:(e:Error)=>void)=>void,
    *          interpreter:string|null}} o
    *   `interpreter` is the probed python3, or null when `pty` is not advertised.
-   *   `reap` reports its own failures.
+   *   `reap` reports its own failures. `whenConnected` calls one of the two, perhaps later.
    */
-  constructor({ transport, write, warn, reap, pools, interpreter }) {
+  constructor({ transport, write, warn, reap, pools, whenConnected, interpreter }) {
     this.#transport = transport;
     this.#write = write;
     this.#warn = warn;
     this.#reap = reap;
     this.#pools = pools;
+    this.#whenConnected = whenConnected;
     this.#interpreter = interpreter;
   }
 
@@ -167,16 +170,11 @@ export class Terminals {
     }
 
     const loginShell = remote?.loginShell;
-    let plan;
-    try {
-      plan = this.#transport.ptyPlan(remote?.config ?? {}, {
-        nonce, token, cwd: f.cwd, cols, rows, argv: f.argv ?? null, overlay, remoteId, loginShell,
-      });
-    } catch (e) { this.#fail(id, classifySpawnError(e), errMsg(e)); return; }
-
     const t = {
       id,
       nonce,
+      // What the kind plans the client from. A resize before that is just another size.
+      req: { nonce, token, cwd: f.cwd, cols, rows, argv: f.argv ?? null, overlay, remoteId, loginShell },
       config: remote?.config ?? {},
       // For the resize relay, which goes to this remote's file shells.
       remote,
@@ -184,7 +182,7 @@ export class Terminals {
       started: false,
       closed: false,
       // What to type at each marker, until it has been sent.
-      answers: { ...plan.answers },
+      answers: {},
       exitTitle: this.#transport.ptyMode === 'child' ? new ExitTitle(nonce) : null,
       // The program's exit code, once its title has arrived.
       code: null,
@@ -206,9 +204,26 @@ export class Terminals {
       relaying: false,
       size: null,
       relayWarned: false,
+      // Null until the client starts. A terminal that is over before that never has one.
       proc: null,
     };
     this.#open.set(id, t);
+    this.#whenConnected(remote, () => this.#start(t), (e) => this.#abandon(t, e.code ?? 'EUNKNOWN', e));
+  }
+
+  // Ends a terminal whose client never ran.
+  #abandon(t, code, e) {
+    if (t.closed) return;
+    this.#end(t);
+    this.#fail(t.id, code, errMsg(e), e.stderr ? { stderr: e.stderr } : {});
+  }
+
+  #start(t) {
+    if (t.closed) return;
+    let plan;
+    try { plan = this.#transport.ptyPlan(t.config, t.req); }
+    catch (e) { this.#abandon(t, classifySpawnError(e), e); return; }
+    t.answers = { ...plan.answers };
     t.proc = spawnPty({
       interpreter: this.#interpreter,
       argv: [plan.file, ...plan.args],
@@ -218,8 +233,8 @@ export class Terminals {
       env: plan.env ?? process.env,
       programEnv: {},
       cwd: HELPER_CWD,
-      cols,
-      rows,
+      cols: t.req.cols,
+      rows: t.req.rows,
       maxQueuedBytes: Object.values(plan.answers).reduce((n, b) => n + b.length, PTY_INPUT_WINDOW_BYTES),
     }, {
       // The CLIENT was exec'd. The PROGRAM's start is the trampoline's marker.
@@ -323,7 +338,7 @@ export class Terminals {
 
   ack(f) {
     const t = this.#open.get(String(f.id));
-    if (!t || typeof f.bytes !== 'number' || !(f.bytes > 0)) return;
+    if (!t?.started || typeof f.bytes !== 'number' || !(f.bytes > 0)) return;
     t.credit = Math.min(PTY_WINDOW_BYTES, t.credit + f.bytes);
     const held = t.held;
     t.held = null;
@@ -371,15 +386,14 @@ export class Terminals {
   // and take the far side with it. The connection carries on.
   #violate(t, message) {
     if (t.closed) return;
-    this.#end(t);
-    t.proc.close();
-    void this.#reap(t.config, t.handle);
+    void this.#hangUp(t);
     this.#fail(t.id, 'EPROTO', message);
   }
 
   resize(f) {
     const t = this.#open.get(String(f.id));
     if (!t || !dim(f.cols) || !dim(f.rows)) return;
+    if (!t.proc) { Object.assign(t.req, { cols: f.cols, rows: f.rows }); return; }
     t.proc.resize(f.cols, f.rows);
     if (!this.#relays(t)) return;
     // Coalesced to the latest: only the size the terminal ends at matters.
@@ -492,24 +506,24 @@ export class Terminals {
     t.relayAc?.abort();
   }
 
+  // Ends it here and on the far side. Answers the reap.
+  async #hangUp(t) {
+    this.#end(t);
+    if (!t.proc) return;
+    t.proc.close();
+    await this.#reap(t.config, t.handle);
+  }
+
   /** Close the terminal `id` names; answers whether it was one. */
   close(id) {
     const t = this.#open.get(id);
     if (!t) return false;
-    this.#end(t);
-    t.proc.close();
-    void this.#reap(t.config, t.handle);
+    void this.#hangUp(t);
     return true;
   }
 
   /** MUST 3: close every terminal. Returns their reaps, for the shutdown race. */
   shutdown() {
-    const pending = [];
-    for (const t of [...this.#open.values()]) {
-      this.#end(t);
-      t.proc.close();
-      pending.push(this.#reap(t.config, t.handle));
-    }
-    return pending;
+    return [...this.#open.values()].map((t) => this.#hangUp(t));
   }
 }

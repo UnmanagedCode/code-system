@@ -65,6 +65,19 @@ async function probed(t) {
   return { cli, store, tr, baseline };
 }
 
+// The rig with a client that, while `direct(true)` holds, takes every command and terminal
+// over a login of its own, as one past the server's MaxSessions is.
+async function detourable(t, rig) {
+  const dir = await tempDir(t);
+  const [gate, bin] = [path.join(dir, 'direct'), path.join(dir, 'client')];
+  await fs.writeFile(bin, '#!/bin/sh\n'
+    + `[ -e '${gate}' ] || exec "$@"\n`
+    + 'case " $* " in *" -N "*|*" -O "*|*" ProxyCommand=false "*) exec "$@" ;; esac\n'
+    + 'c=$1; shift; exec "$c" -o ControlPath=none "$@"\n', { mode: 0o755 });
+  const direct = (on) => (on ? fs.writeFile(gate, '') : fs.rm(gate, { force: true }));
+  return { rig: { ...rig, cli: [bin, ...rig.cli] }, direct };
+}
+
 function launch(t, { cli, store }) {
   const l = new Launcher(['--kind', 'ssh'], {
     CODE_SYSTEM_STORE: store.dir, CODE_SYSTEM_SSH: JSON.stringify(cli),
@@ -228,13 +241,13 @@ test('/ is advertised, and each way cc lists it names every drive once', { skip:
 test('commands reach a Windows host byte for byte', { skip: SKIP || (EXPECT === 'none' && NOT('cmd')), timeout: 600_000 }, async (t) => {
   const config = CONFIG;
   const rig = await probed(t);
-  const { store, tr } = rig;
-  await tr.disconnect(config);
+  const { store } = rig;
+  const { rig: detour, direct } = await detourable(t, rig);
   const unset = { ...rig.baseline };
   delete unset.loginShell;
   await writeRecord(store.dir, record('known', { kind: 'ssh', config, baseline: rig.baseline }));
   await writeRecord(store.dir, record('unset', { kind: 'ssh', config, baseline: unset }));
-  const l = launch(t, rig);
+  const l = launch(t, detour);
   let seq = 0;
   const exec = async (over, { remoteId = 'known' } = {}) => {
     const id = `x${seq++}`;
@@ -260,7 +273,7 @@ test('commands reach a Windows host byte for byte', { skip: SKIP || (EXPECT === 
   const digest = (words) => `${sha(words.map(w => `${w}\0`).join(''))}\n`;
 
   for (const arm of ['direct', 'over a master']) {
-    if (arm !== 'direct') await tr.connect(config);
+    await direct(arm === 'direct');
     await t.test(`hostile argv, script text, environment and cwd, ${arm}`, async () => {
       for (const words of GROUPS) {
         assert.equal((await ok({ argv: ['/bin/sh', '-c', summed, 'sh', ...words] })).toString(), digest(words));
@@ -288,7 +301,7 @@ test('commands reach a Windows host byte for byte', { skip: SKIP || (EXPECT === 
     }
     assert.equal((await ok({ argv: ['/bin/sh', '-c', '[ -e "$1" ] && echo RAN || echo CLEAN', 'sh', trace] })).toString(), 'CLEAN\n');
   });
-  await tr.disconnect(config);
+  await direct(true);
 
   await t.test('a heredoc writes its exact text, and sed gets its exact expression', async () => {
     const text = 'C:\\\\dir\\\\\nregex \\\\d+\\\\\\\\\n"\\\\"\n';
@@ -552,9 +565,10 @@ for (const arm of ['direct', 'over a master']) {
   test(`terminals on a Windows host, ${arm}`, { skip: SKIP || (EXPECT === 'none' && NOT('cmd')), timeout: 600_000 }, async (t) => {
     const rig = await probed(t);
     const shared = arm !== 'direct';
-    if (!shared) await rig.tr.disconnect(CONFIG);
+    const { rig: detour, direct } = await detourable(t, rig);
+    await direct(!shared);
     await writeRecord(rig.store.dir, record('known', { kind: 'ssh', config: CONFIG, baseline: rig.baseline }));
-    const launcher = async () => { const x = launch(t, rig); await x.hello(); return x; };
+    const launcher = async () => { const x = launch(t, detour); await x.hello(); return x; };
     const l = await launcher();
     const seen = looker(rig);
     // Programs under names only this run has, so that a list of them is a list of ours.

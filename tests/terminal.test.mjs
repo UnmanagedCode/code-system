@@ -541,3 +541,61 @@ test('a client the helper cannot exec is an id-addressed error, reaped once by t
   assert.equal(r[0].sid, null, 'by the whole token');
   assert.equal(r[0].remoteId, 'alpha');
 });
+
+// ── before the client starts: a kind that is still opening its connection ──
+
+async function connecting(t) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-gate-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const gate = path.join(dir, 'connected');
+  const r = await rig(t, { env: { CODE_SYSTEM_FAKE_CONNECT: gate } });
+  // The whole text at once, for whoever polls for the file.
+  const connect = async (refusal = '') => {
+    // Answered in its turn, so every frame sent before it has been handled.
+    r.l.send({ type: 'describeRemote', id: 'barrier', remoteId: 'alpha' });
+    await r.l.waitFor(f => f.id === 'barrier');
+    await fs.writeFile(`${gate}.new`, refusal);
+    await fs.rename(`${gate}.new`, gate);
+  };
+  return { ...r, connect };
+}
+
+// PINS that frames for a terminal are taken before it has a client, and that the terminal
+// opens at the size asked for last.
+test('a resize and input before the client has started reach the program', { skip: SKIP }, async (t) => {
+  const { l, cwd, connect } = await connecting(t);
+  open(l, 't1', cwd, ['sh', '-c', 'stty size; read -r x; echo "got:$x"']);
+  l.send({ type: 'resize', id: 't1', cols: 101, rows: 31 });
+  l.send({ type: 'input', id: 't1', dataB64: b64('early\n') });
+  l.send({ type: 'ack', id: 't1', bytes: 10 });
+  await connect();
+  assert.equal((await l.waitFor(f => f.id === 't1' && (f.type === 'exit' || f.type === 'error'))).code, 0);
+  assert.match(outOf(l, 't1'), /^31 101\r$/m);
+  assert.match(outOf(l, 't1'), /got:early/);
+});
+
+// PINS that a terminal closed by then starts nothing, answers nothing and is not reaped.
+test('a terminal closed before its client has started never starts', { skip: SKIP }, async (t) => {
+  const { l, cwd, reaps, connect } = await connecting(t);
+  open(l, 't1', cwd, ['sh', '-c', ': > started']);
+  open(l, 'flood', cwd, ['true']);
+  l.send({ type: 'close', id: 't1' });
+  for (let i = 0; i < 2; i++) {
+    l.send({ type: 'input', id: 'flood', dataB64: Buffer.alloc(PTY_INPUT_WINDOW_BYTES).toString('base64') });
+  }
+  assert.equal((await l.waitFor(f => f.id === 'flood')).code, 'EPROTO');
+  await connect();
+  await barrier(l, cwd);
+  l.closeStdin();
+  await l.exited;
+  assert.deepEqual([framesOf(l, 't1'), await reaps(), await fs.readdir(cwd)], [[], [], []]);
+});
+
+test('a terminal whose connection is refused gets the refusal', { skip: SKIP }, async (t) => {
+  const { l, cwd, reaps, connect } = await connecting(t);
+  open(l, 't1', cwd, ['true']);
+  await connect('the login was refused');
+  const err = await l.waitFor(f => f.id === 't1');
+  assert.deepEqual([err.type, err.code, err.message], ['error', 'EUNKNOWN', 'the login was refused']);
+  assert.deepEqual(await reaps(), []);
+});

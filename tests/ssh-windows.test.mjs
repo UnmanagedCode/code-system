@@ -624,8 +624,8 @@ const WINDOWS = { cmd: { cmd: true }, 'git-bash': {} };
 const REMOTE = { cmd: 'cmd', 'git-bash': 'yes' };
 const ptyPlanOf = (over = {}) => createSshTransport({ cli: ['ssh'] })
   .ptyPlan(CONFIG, { ...PTY_REQ, ...over });
-// The ssh commands that are not a terminal. Without a file operation, each is a kill relay.
-const relays = async (stub) => (await stub.argvs()).filter(argv => !argv.includes('-tt'));
+// The commands that are not a terminal. Without a file operation, each is a kill relay.
+const relays = async (stub) => (await stub.argvs()).filter(argv => !['-tt', '-N', '-O'].some(a => argv.includes(a)));
 // The parent of `p`, or null once `p` has ended.
 const parentOf = (p) => {
   try { return Number(/^PPid:\t(\d+)$/m.exec(readFileSync(`/proc/${p}/status`, 'latin1'))?.[1]); } catch { return null; }
@@ -730,7 +730,7 @@ for (const [name, host] of Object.entries(WINDOWS)) {
     assert.ok(await settle(() => clientsOf(stub).length === 1, 5_000), 'and its client');
     typeInto(l, 'b', 'still here\n');
     await until(l, 'b', /got:still here/);
-    for (const argv of await stub.argvs()) assert.equal(argv.includes('-O'), false, 'nothing is asked of the shared connection');
+    for (const argv of await stub.argvs()) assert.equal(argv.includes('exit'), false, 'the shared connection is left alone');
     l.send({ type: 'close', id: 'b' });
   });
 

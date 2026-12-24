@@ -4,6 +4,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +12,8 @@ import { makeNonce } from '../fileops.mjs';
 import { ProtocolError } from '../protocol.mjs';
 import { operatorError } from './config.mjs';
 import {
-  HOSTKEY_CHANGED, SSH_ENV, allOf, changedKeyMessage, destFor, failureLine, first, lineOf,
+  HOSTKEY_CHANGED, LOGIN_REFUSED, SSH_ENV, allOf, authRefusedText, changedKeyMessage, destFor, failureLine, first,
+  lineOf,
 } from './sshfailure.mjs';
 
 // The password helper ssh runs through SSH_ASKPASS. Shipped beside this file so
@@ -125,7 +127,7 @@ export function requireFits(p) {
  * One with the wrong owner or mode is REFUSED, not repaired: another local user may have
  * put a socket of theirs in it.
  */
-export async function ensureControlDir() {
+async function ensureControlDir() {
   const dir = controlDir();
   await fs.mkdir(dir, { recursive: true, mode: 0o700 });
   const st = await fs.stat(dir);
@@ -288,6 +290,18 @@ export function checkMaster(cli, controlPath, config, env, { timeoutMs = CHECK_T
 }
 
 /**
+ * Whether a connection is up at this socket. It starts no process and asks nothing of the
+ * remote, so a command can afford it. A socket whose master was killed answers no.
+ */
+export function masterAnswers(controlPath) {
+  return new Promise((resolve) => {
+    const socket = net.connect(controlPath);
+    socket.on('connect', () => { socket.destroy(); resolve(true); });
+    socket.on('error', () => resolve(false));
+  });
+}
+
+/**
  * A password remote needs `SSH_ASKPASS_REQUIRE`, which OpenSSH added in 8.4. An
  * older client would ignore it and fail with no usable message, so `connect`
  * refuses first and the gate stays off.
@@ -333,7 +347,7 @@ const SOCKET_TAKEN = /^ControlSocket .+ already exists, disabling multiplexing$/
 //
 // The caller has made sure of the control directory. A failure of ssh's own carries its
 // `stderr` and `exitCode`.
-export async function openMaster(cli, config, controlPath, { env, extra = [], signal } = {}) {
+async function openMaster(cli, config, controlPath, { env, extra = [], signal } = {}) {
   const dest = destFor(config);
   // BEFORE ANY ssh DIAL: a credential the client cannot use is refused in
   // plain words rather than as ssh's own banner or silence.
@@ -424,11 +438,11 @@ export async function closeMaster(cli, config, controlPath, env) {
     + ` '${controlPath}'): ${first(res.stderr) || res.error?.message || `exit ${res.code}`}`);
 }
 
-// A REFUSED LOGIN OF THE FILE SHELLS IS KEPT UNTIL CONNECT, and answers every file
-// operation without another login: a server counts them, and may lock the account. In a
-// file, because Connect runs in the backend and the file shells in a launcher; every
-// launcher heeds it. It holds the answer, never the credential.
-export const refusedPath = (config) => path.join(controlDir(), `${identityHash(config)}.refused`);
+// A REFUSED LOGIN IS KEPT UNTIL CONNECT, and answers everything asked of the account
+// without another login: a server counts them, and may lock the account. In a file, because
+// Connect runs in the backend; every launcher heeds it. It holds the answer, never the
+// credential.
+const refusedPath = (config) => path.join(controlDir(), `${identityHash(config)}.refused`);
 
 export async function readRefused(config) {
   let text;
@@ -442,9 +456,49 @@ export async function readRefused(config) {
 }
 
 // Renamed into place: another launcher may be reading it.
-export async function writeRefused(config, { code, message }) {
+async function writeRefused(config, { code, message }) {
   const file = refusedPath(config);
   const partial = `${file}.${makeNonce()}`;
   await fs.writeFile(partial, JSON.stringify({ code, message }), { mode: 0o600 });
   await fs.rename(partial, file);
+}
+
+/**
+ * EVERY LOGIN THAT OPENS A CONNECTION, and the only code that remembers a refusal: the
+ * words are of an ssh that runs no command of anybody's, so no command can forge one.
+ *
+ * `asked`: somebody pressed Connect, which tries again whatever was refused.
+ *
+ * Rejects with the refusal as a `ProtocolError`, else as `openMaster` does.
+ */
+export async function logIn(cli, config, controlPath, { env, signal, extra, asked = false }) {
+  // BEFORE ANY ssh RUNS, also when a connection is up already: in a directory others can
+  // write to, another local user can put a socket at our path.
+  await ensureControlDir();
+  return inTurn(identityHash(config), async () => {
+    signal?.throwIfAborted();
+    const refused = asked ? null : await readRefused(config);
+    if (refused) throw refused;
+    try {
+      const opened = await openMaster(cli, config, controlPath, { env, signal, extra });
+      if (asked) await fs.rm(refusedPath(config), { force: true });
+      return opened;
+    } catch (e) {
+      const line = lineOf(e.stderr, LOGIN_REFUSED);
+      if (!line) throw e;
+      const refusal = new ProtocolError('EUNKNOWN', `${authRefusedText(config, line)}`
+        + ' — correct the credential, then Disconnect and Connect on the card', { stderr: allOf(e.stderr) });
+      await writeRefused(config, refusal);
+      throw asked ? e : refusal;
+    }
+  });
+}
+
+// The last login of each account in this process; the next one starts when it has ended, and
+// finds its refusal. Of the module, as the backend makes a transport per request.
+const lastLogin = new Map();
+function inTurn(account, work) {
+  const mine = (lastLogin.get(account) ?? Promise.resolve()).then(work, work);
+  lastLogin.set(account, mine);
+  return mine;
 }

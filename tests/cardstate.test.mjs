@@ -64,9 +64,8 @@ test('the probe line is a function of reachability alone, and carries the transp
 });
 
 // PINS THE MEASURED SSH FACT, AND FORBIDS OVER-CLAIMING IT. With the gate ON
-// and the master dropped out of band, commands STILL RUN — unmultiplexed, each
-// paying its own authentication. Losing the master is losing multiplexing, not
-// losing capability, and a card that says otherwise sends the operator to debug
+// and the master dropped out of band, commands STILL RUN: the next one opens it again. Losing the
+// master is not losing capability, and a card that says otherwise sends the operator to debug
 // a host that is fine.
 test('an ssh master dropped under an enabled gate is a WARNING, not a failure', () => {
   const r = remote({
@@ -77,8 +76,8 @@ test('an ssh master dropped under an enabled gate is a WARNING, not a failure', 
   assert.notEqual(alert, null);
   assert.equal(alert.level, 'warn', 'not an error: the remote still works');
   assert.doesNotMatch(alert.text, /cannot run|no commands|unusable|unreachable/i,
-    'the remote is none of those — only its multiplexing is gone');
-  assert.match(alert.text, /still run|multiplex/i, 'and it says what is actually lost');
+    'the remote is none of those — only its connection is closed');
+  assert.match(alert.text, /still run/i, 'and it says what is actually lost');
 });
 
 // PINS: A STOPPED CONTAINER IS NEVER OFFERED A START. Attach-only is a locked
