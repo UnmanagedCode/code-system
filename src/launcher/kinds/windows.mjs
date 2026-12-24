@@ -57,7 +57,7 @@ export const NO_GIT_BASH_TEXT = 'Git Bash was not found on this Windows host. Lo
   + ' Install Git for Windows (https://gitforwindows.org), for all users or for this user, or, if it is in'
   + ' another folder, put its cmd folder on PATH. Then Disconnect and Connect this remote on its card.';
 
-export const POWERSHELL_TEXT = "this host's default ssh shell is PowerShell, which code-system does not support."
+const POWERSHELL_TEXT = "this host's default ssh shell is PowerShell, which code-system does not support."
   + ' Remove the DefaultShell value under HKLM\\SOFTWARE\\OpenSSH (that gives cmd.exe) or set it to'
   + " Git's bin\\bash.exe, then Disconnect and Connect.";
 

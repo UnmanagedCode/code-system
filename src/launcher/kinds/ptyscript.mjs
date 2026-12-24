@@ -68,10 +68,10 @@ export const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 // The codes the trampoline can answer before a start. EPTY is protocol-level —
 // the target could not give us a working terminal — and may carry a one-word
 // detail; the rest are the spawn failure's FS code (§8).
-export const MARKER_CODES = ['EPTY', 'ENOENT', 'ENOTDIR', 'EACCES'];
+const MARKER_CODES = ['EPTY', 'ENOENT', 'ENOTDIR', 'EACCES'];
 
 // The tools the trampoline runs before the program, each checked up front.
-export const TRAMPOLINE_TOOLS = ['stty', 'tty', 'id', 'head'];
+const TRAMPOLINE_TOOLS = ['stty', 'tty', 'id', 'head'];
 
 const ESC = '\x1b';
 const BEL = '\x07';

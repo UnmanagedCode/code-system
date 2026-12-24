@@ -444,8 +444,9 @@ export function createSshTransport({ cli, env = process.env } = {}) {
       try { controlPath = controlPathFor(config); }
       catch (e) { throw new Error(`reap could not address '${dest}': ${e instanceof Error ? e.message : e}`); }
 
+      // On a refused account only over the connection that is up, never by a login of its own.
       const refused = await readRefused(config);
-      if (refused && !await masterAnswers(controlPath)) throw refused;
+      const noLogin = refused ? ['-o', 'ProxyCommand=false'] : [];
 
       // The relay carries NO token in its own environment, so it cannot kill
       // itself — the token appears only inside the script it scans FOR.
@@ -457,7 +458,7 @@ export function createSshTransport({ cli, env = process.env } = {}) {
       const auth = sshAuth(config, env);
       const timeoutMs = windows ? WINDOWS_REAP_TIMEOUT_MS : REAP_TIMEOUT_MS;
       const res = await runSsh(
-        argv0, [...sshBaseArgs(controlPath, { master: 'no', config }), ...auth.args, '--', dest, remote],
+        argv0, [...sshBaseArgs(controlPath, { master: 'no', config }), ...noLogin, ...auth.args, '--', dest, remote],
         { timeoutMs, env: auth.env, input: stdinHead });
 
       // A REAP THAT COULD NOT RUN MUST NOT READ AS A REAP THAT FOUND NOTHING.
@@ -481,7 +482,7 @@ export function createSshTransport({ cli, env = process.env } = {}) {
       const why = res.stdout.startsWith(`${REAP_TAG} blind`)
         ? 'the target could not read any /proc/<pid>/environ (no `tr`, or no readable /proc)'
         : res.timedOut && !res.stdout.startsWith(REAP_TAG) ? `no answer within ${timeoutMs} ms`
-          : first(res.error?.message || res.stdout || res.stderr) || `exit ${res.code}`;
+          : refused ? refused.message : first(res.error?.message || res.stdout || res.stderr) || `exit ${res.code}`;
       throw new Error(
         `reap could not be proved to have run on '${dest}': ${why}`
         + ' — a remote process may have survived');

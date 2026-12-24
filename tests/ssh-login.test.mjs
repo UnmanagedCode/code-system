@@ -10,6 +10,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { MASTER } from './fakeMaster.mjs';
 import { DENIED, UNREACHABLE, sshRig } from './fakeSsh.mjs';
+import { safeKill } from './helpers.mjs';
 import { alive, until } from './shellFixture.mjs';
 
 const PASSWORD = 'pw under test';
@@ -251,6 +252,24 @@ test('a refusal stops new commands while the connection is up; a running one goe
   assert.equal((await running).signal, 'SIGTERM');
   assert.equal(s.reaps.length, 1);
   assert.equal((await r.logins()).length, 2, 'the kill relay used the connection that is up');
+});
+
+test('a kill relay that the full connection has no room for does not log in on a refused account', async (t) => {
+  const r = await sshRig(t);
+  await r.set('maxsessions', '1');
+  const s = r.session();
+  const running = s.ask(sh('echo $$; exec sleep 60', { id: 'running' }));
+  await until(() => s.of('running').length > 0, 'its output');
+  // Nothing else ends it.
+  const survivor = Number(Buffer.from(s.of('running')[0].dataB64, 'base64'));
+  t.after(() => safeKill(survivor, 'SIGKILL', { expect: 'sleep 60' }));
+  await r.set('fail', DENIED);
+  assert.equal((await s.ask(MIXED[2])).code, 'EUNKNOWN');
+  await s.send({ type: 'signal', id: 'running', signal: 'SIGTERM', processGroup: true });
+  assert.equal((await running).signal, 'SIGTERM');
+  await until(() => s.warnings.length > 0, 'the warning');
+  assert.match(s.warnings[0], /could not be proved.*Disconnect and Connect/);
+  assert.deepEqual(await r.logins(), ['master', 'master'], 'the shared one, and the refused one of the file shells');
 });
 
 test('a kill relay does not log in on a refused account', async (t) => {

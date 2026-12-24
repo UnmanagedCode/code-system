@@ -69,7 +69,7 @@ export function wireQuote(word) {
 // every exec; `RUN_SCRIPT` and `CHDIR_SCRIPT` need only a POSIX `/bin/sh` and an
 // `env` that honours `-i` and `--`.
 export const SHELL_INTERPRETER = '/bin/bash';
-export const ENV_BIN = '/usr/bin/env';
+const ENV_BIN = '/usr/bin/env';
 // `/bin/sh` (not the login shell) for the reason fileops uses it: no profile
 // output ahead of the script's first line. Also the reap relay's shell.
 export const REAP_SHELL = '/bin/sh';

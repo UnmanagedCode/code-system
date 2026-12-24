@@ -130,6 +130,7 @@ function sessionOver(t, transport, config, { over = {} } = {}) {
   const waiting = new Map();
   const off = new Set();
   const reaps = [];
+  const warnings = [];
   let ids = 0;
   const session = new Session({
     transport: { ...transport, reap: async (c, handle) => { reaps.push(handle); return transport.reap(c, handle); } },
@@ -144,13 +145,13 @@ function sessionOver(t, transport, config, { over = {} } = {}) {
       if (['exit', 'error', 'end', 'writeFileResult'].includes(f.type)) waiting.get(f.id)?.(f);
     },
     onFatal: assert.fail,
-    warn: () => {},
+    warn: (m) => warnings.push(m),
   });
   t.after(() => session.shutdown());
   void session.deliver({ type: 'hello' });
   const send = (f) => session.deliver({ remoteId: 'alpha', cwd: '/', ...f });
   return {
-    frames, off, reaps, send,
+    frames, off, reaps, warnings, send,
     shutdown: () => session.shutdown(),
     of: (id) => frames.filter((f) => f.id === id),
     ask: async (f) => {

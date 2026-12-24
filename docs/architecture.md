@@ -1364,7 +1364,7 @@ design's load-bearing detail, and it was forced by measurement:
 |---|---|---|
 | `spawnPlan` (every `exec` with a process of its own, the probe) | `-o ControlMaster=no` | **no — pure** |
 | `reachability` | `-o ControlMaster=no -O check` | yes |
-| `reap` | `-o ControlMaster=no` | yes |
+| `reap` | `-o ControlMaster=no`, and `-o ProxyCommand=false` while a refused login is on file | yes |
 | `disconnect` | `-o ControlMaster=no -O exit` | yes |
 | `connect` | `-o ControlMaster=no -O check`, then `-o ControlMaster=yes -N -f` **only if that says no**, then `-O check` again | yes, and it creates the control directory |
 | `ensureConnected` (before every command and terminal) | connects to the socket and closes it again, no ssh; the steps of `connect` **only if nothing answers** | yes, the same |
@@ -1450,7 +1450,8 @@ after a refused one nothing logs in to that account again until somebody presses
   and a host key failure are the answer of whoever waited, and are kept nowhere.
 - **`Session.handle` answers every request frame with a refusal on file**, right after
   `lookup`. A command that is running goes on. Its kill relay uses the connection while it is
-  up; without one it reports the refusal and does not log in.
+  up, with `ProxyCommand=false`, so that it never logs in: with no connection, or no room on
+  it, the reap is reported as not proved, with the refusal.
 - **A Disconnect during an opening**: the route switches the remote off before it closes the
   socket. Whoever waited looks the remote up again (`Session.#connected`), closes the
   connection if it is off, and answers so.

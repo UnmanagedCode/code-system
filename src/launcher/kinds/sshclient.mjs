@@ -20,7 +20,7 @@ import {
 // its path is absolute without any lookup; see askpass.sh for what it answers.
 export const ASKPASS_HELPER = fileURLToPath(new URL('./askpass.sh', import.meta.url));
 // The child-environment name the password rides in — never argv.
-export const PASSWORD_ENV = 'CODE_SYSTEM_SSH_PASSWORD';
+const PASSWORD_ENV = 'CODE_SYSTEM_SSH_PASSWORD';
 // SSH_ASKPASS_REQUIRE arrived in OpenSSH 8.4.
 const ASKPASS_MIN_VERSION = [8, 4];
 

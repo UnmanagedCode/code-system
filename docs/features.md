@@ -678,8 +678,10 @@ Known limits:
   what is left of it, unless a refusal is already known.
 - **Two processes that log in to one account at the same moment** can each make one attempt:
   a second launcher, or Connect on another card. This can also leave an idle `ssh -N`
-  behind, which ends when its connection drops; it does no harm and can be killed. A Connect
-  that fails with "something else took the control socket" works when pressed again.
+  behind, which ends when its connection drops; it does no harm and can be killed. The later
+  login can also replace the first connection, which Disconnect then does not close: it ends
+  by itself once it has been idle (`docs/architecture.md` → "The login rule"). A Connect that
+  fails with "something else took the control socket" works when pressed again.
 
 What *does* stop commands is **the gate**, not the connection. Pressing
 Disconnect does both: it switches the remote off (which is what refuses
