@@ -24,7 +24,7 @@ import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { controlPathFor } from '../src/launcher/kinds/ssh.mjs';
+import { controlPathFor } from '../src/launcher/kinds/sshclient.mjs';
 import { buildReapScript } from '../src/launcher/kinds/reapscript.mjs';
 import { PROBE_SCRIPT, parseProbeOutput, probeBaseline } from '../src/baseline.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';

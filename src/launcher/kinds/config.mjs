@@ -20,7 +20,7 @@
 // the core spawns argv directly, and fileops quotes everything it interpolates.
 // For `ssh` that is FALSE — `ssh` takes a SHELL STRING, not an argv, so the
 // remote command is tokenized by the target's login shell (measured; see
-// .wiki/gotchas/ssh-controlmaster-transport.md). `kinds/ssh.mjs` therefore
+// .wiki/gotchas/ssh-controlmaster-transport.md). `kinds/sshcommand.mjs` therefore
 // quotes every token it interpolates with fileops' `shellQuote` and hands ssh
 // ONE argv element. None of that changes this file's job: a leading `-` in a
 // stored `host`/`user` is an OPTION to the local ssh client, before any remote

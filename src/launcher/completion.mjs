@@ -11,7 +11,7 @@
 //                                                   <code>, and that stream is whole
 //
 //    THIS IS THE FORMAT'S ONE HOME, but for the script that prints it (`RUN_SCRIPT`,
-//    kinds/ssh.mjs). The nonce is fresh per exec, so a mark cannot appear by accident. A
+//    kinds/sshcommand.mjs). The nonce is fresh per exec, so a mark cannot appear by accident. A
 //    command can still print one on purpose: its parent's command line shows the nonce.
 //    That gains it nothing, as its exit code is its own to choose. The nonce is not the
 //    reap token.

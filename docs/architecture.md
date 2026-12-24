@@ -46,7 +46,11 @@ an absolute path — which is what forces the store location below.
 | `src/launcher/run.mjs` | one command as a process of its own, from its request to its end (`startCommand`): every `exec` that is no file operation, and the baseline probe (`makeRunner`) |
 | `src/launcher/completion.mjs` | how a spawned command ended: the completion marks and the verdict |
 | `src/launcher/remotes.mjs` | `RemoteSource`: store-backed (production) and flag-backed (conformance) — `lookup` resolves a named target, `list` answers its configured set (`listRemotes`), both from one configuration predicate |
-| `src/launcher/kinds/` | one file per kind, plus the registry, the kill-relay script (`reapscript.mjs`) shared by `docker`, `ssh` and `agent`, the one for a Windows ssh host (`winreap.mjs`), what else is special about such a host (`windows.mjs`: which login shell answers, and the words for one that cannot be used), and the terminal trampoline (`ptyscript.mjs`) shared by every kind |
+| `src/launcher/kinds/` | one file per kind, plus the registry, the kill-relay script (`reapscript.mjs`) shared by `docker`, `ssh` and `agent`, the one for a Windows ssh host (`winreap.mjs`), and the terminal trampoline (`ptyscript.mjs`) shared by every kind |
+| `src/launcher/kinds/sshclient.mjs` | how the `ssh` kind connects: the ssh invocation, the credential, the control directory, opening and closing a connection |
+| `src/launcher/kinds/sshfailure.mjs` | what ssh's own words mean, as an error for cc (`classifyFailure`) |
+| `src/launcher/kinds/sshcommand.mjs` | how words become the one string the far shell reads (`remoteCommand`, `wireQuote`), and the scripts in front of a command (`RUN_SCRIPT`, `CHDIR_SCRIPT`) |
+| `src/launcher/kinds/windows.mjs` | what is special about a Windows login shell: finding it (`askHost`), getting a command through it (`commandDelivery`), and the words for one that cannot be used |
 | `agent/agent.py` | the dial-in agent, one stdlib-only Python file; its `PROTOCOL` block is the agent wire's single source of truth |
 | `src/agent/protocol.mjs` | that block, read from `agent.py`; the codec, MACs, key ids, the timings seam, the build id, the bridge's outcome tags |
 | `src/agent/broker.mjs` | the broker process: bind order, signals, the tick ("The agent broker" below) |
@@ -889,7 +893,7 @@ surfaces.
 | `PORT` | `server.mjs` | the backend's listen port, conductor-allocated. Default `4310`, for the same standalone-runnable reason |
 | `PLUGIN_BACKEND` | `frontend/vite.config.ts` | `npm run dev` only: the backend the Vite dev server proxies `/api` to. Default `http://127.0.0.1:4310` |
 | `CODE_SYSTEM_DOCKER` | `kinds/dockerCli.mjs` → `dockerOverrideArgv` / `createDockerCliResolver` | the **whole docker invocation** as a JSON array, e.g. `["sudo","-n","docker"]`. Unset → the resolver decides (bare `docker`, else `sudo -n docker` on a socket denial). Malformed → throws an `operatorError` naming the variable, its expected shape and the value → launcher exit 2 before any frame; the backend answers 500 with that message verbatim |
-| `CODE_SYSTEM_SSH` | `kinds/ssh.mjs` → `sshCliArgv` | the **whole ssh invocation** as a JSON array, e.g. `["ssh","-F","/path/ssh_config"]`. Default `["ssh"]` — the operator's own `~/.ssh/config` and agent. Malformed → throws an `operatorError` naming the variable, its expected shape and the value → launcher exit 2 before any frame; the backend answers 500 with that message verbatim |
+| `CODE_SYSTEM_SSH` | `kinds/sshclient.mjs` → `sshCliArgv` | the **whole ssh invocation** as a JSON array, e.g. `["ssh","-F","/path/ssh_config"]`. Default `["ssh"]` — the operator's own `~/.ssh/config` and agent. Malformed → throws an `operatorError` naming the variable, its expected shape and the value → launcher exit 2 before any frame; the backend answers 500 with that message verbatim |
 | `CODE_SYSTEM_ALLOW_HOST_KIND` | `kinds/host.mjs` | permits `--kind host` at all |
 | `CODE_SYSTEM_ALLOW_HOST_KIND_UNFENCED` | `kinds/host.mjs` | permits `--kind host` with no `--remote` fence. **No shipped path sets it** |
 | `CODE_SYSTEM_FAKE_TRANSPORT` | `main.mjs` | module path for `--kind fake`. Tests only |
@@ -902,7 +906,7 @@ surfaces.
 | `CC_CHECKOUT` | `tests/ccCheckout.mjs` | gates every conformance run |
 | `CODE_SYSTEM_PYTHON` | `launcher/ptyhost.mjs` → `pythonName`; `tests/agentFixture.mjs`, `tests/conformance-agent.mjs` | the python3 that runs the pty helper; in tests, also the one that runs `agent.py` (the agent suites skip loudly, naming it, without a Python ≥ 3.9) |
 | `CODE_SYSTEM_ALLOW_UNSHARED_PID` | `tests/conformance-docker.mjs` | `=1` permits the bound run when the daemon refuses `--pid=container:`. **Refused by default**: cc's suite SIGKILLs a far-side pid in this namespace, and an unoccupied low pid range is luck, not a guard |
-| `TMPDIR` | `kinds/ssh.mjs` → `controlDir`, via `os.tmpdir()` | the ControlPath's parent directory; `controlPathFor` refuses rather than truncates past the ceiling. Also **set** by `tests/conformance-docker.mjs`, to redirect cc's own fixture roots |
+| `TMPDIR` | `kinds/sshclient.mjs` → `controlDir`, via `os.tmpdir()` | the ControlPath's parent directory; `controlPathFor` refuses rather than truncates past the ceiling. Also **set** by `tests/conformance-docker.mjs`, to redirect cc's own fixture roots |
 
 **Why the docker and ssh CLIs are env vars rather than store fields or launch
 flags.** One argument, and it covers both.
@@ -1213,7 +1217,7 @@ anyway, with `descendantsMaySurvive`, and nothing follows it. The grace is part
 of the delay because answering cancels the pending SIGKILL. Other signals arm no
 bound: a command may handle one and carry on, and must stay open. The same
 constraint applies to the other waits on a killed child: a cancelled file operation
-is answered at the cancel, and `runSsh` (`kinds/ssh.mjs`) settles at its own timeout.
+is answered at the cancel, and `runSsh` (`kinds/sshclient.mjs`) settles at its own timeout.
 
 **An operation in a file shell is reaped by the shell's token.** It has no process of its
 own on this side; what the launcher can kill is the shell's client, and that ends nothing
@@ -1292,7 +1296,7 @@ on the next card render with nothing restarted, because every `reachability`
 re-asks the socket.
 
 **The ControlPath formula**, the one source of truth both processes compute
-independently (`kinds/ssh.mjs`):
+independently (`kinds/sshclient.mjs`):
 
 ```
 controlPathFor(config) → <os.tmpdir()>/code-system-ssh-<uid>/<sha256(user \0 host [\0port:<port>] [\0password | \0key:<identityFile>])[0..20]>

@@ -17,10 +17,9 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  CONTROL_PATH_MAX, SSH_ENV, controlDir, controlPathFor, createSshTransport, sshBaseArgs,
-  sshCliArgv,
-} from '../src/launcher/kinds/ssh.mjs';
+import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
+import { CONTROL_PATH_MAX, controlDir, controlPathFor, sshBaseArgs, sshCliArgv } from '../src/launcher/kinds/sshclient.mjs';
+import { SSH_ENV } from '../src/launcher/kinds/sshfailure.mjs';
 import { shellQuote } from '../src/launcher/fileops.mjs';
 import { safeKill, stubSshCli as stubSsh, unmarked } from './helpers.mjs';
 import { stubWindowsSsh } from './windowsSsh.mjs';

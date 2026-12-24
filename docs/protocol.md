@@ -684,7 +684,7 @@ card's credentials add, before `--`:
 is **never** in argv. `kinds/askpass.sh` answers only a prompt matching
 `*[Pp]assword*`; every other prompt gets exit 1, so ssh fails instead of
 hanging. Every invocation (`connect`, `reachability`, `disconnect`, `reap`,
-`spawnPlan`, `ptyPlan`, `fileShells`) takes both halves from `sshAuth` in `kinds/ssh.mjs`. A password
+`spawnPlan`, `ptyPlan`, `fileShells`) takes both halves from `sshAuth` in `kinds/sshclient.mjs`. A password
 remote's `connect` first runs `<cli> -V` and refuses below OpenSSH 8.4; a key
 remote's `connect` refuses a missing, unreadable or group/world-accessible file.
 The ControlPath hash appends `\0password` or `\0key:<path>` when a credential is
@@ -695,11 +695,11 @@ with `wireQuote`, joined with spaces, **and prefixed with one space**, so the
 string never begins with `'`. Win32-OpenSSH, when Git for Windows' `bash.exe` is
 its default shell, drops every argument after the first word of a command that
 begins with `'`; a POSIX login shell skips the blank, so Linux targets parse the
-same argv. `remoteCommand` in `kinds/ssh.mjs` is the one function that builds
+same argv. `remoteCommand` in `kinds/sshcommand.mjs` is the one function that builds
 the string, for `spawnPlan`, `ptyPlan`, `fileShells` and `reap` alike.
 
 **One spelling, exact on every host this provider serves** (`wireQuote` and
-`remoteCommand` in `kinds/ssh.mjs`). It is `shellQuote`'s, except for these. A
+`remoteCommand` in `kinds/sshcommand.mjs`). It is `shellQuote`'s, except for these. A
 command with none of them has exactly `shellQuote`'s bytes.
 
 | In a word | Sent as | Why |
@@ -719,7 +719,7 @@ nothing else. bash, dash, BusyBox ash and fish are tested; fish was measured fro
 bash and starts `%SYSTEMROOT%\System32\WindowsPowerShell\v1.0\powershell.exe` for a caller's
 own command. Its answers: `docs/architecture.md` → "How a Windows host is reaped".
 
-**How that string reaches the host** (`commandDelivery` in `kinds/ssh.mjs`) depends
+**How that string reaches the host** (`commandDelivery` in `kinds/windows.mjs`) depends
 on the stored `baseline.loginShell`, which the baseline probe records for ssh:
 
 | `loginShell` | Recorded when the shell that answered is |
@@ -868,7 +868,7 @@ leading space in front of the first):
 /bin/sh -c <RUN_SCRIPT> sh <nonce> <dir> [-i] -- [CC_REMOTE=<id>] CC_EXEC_TOKEN=<tok> <command…>
 ```
 
-`RUN_SCRIPT` (owned by `kinds/ssh.mjs`) enters the cwd, runs the command as its child and
+`RUN_SCRIPT` (owned by `kinds/sshcommand.mjs`) enters the cwd, runs the command as its child and
 prints the **completion marks** round it. It is one line; wrapped here for reading:
 
 ```
@@ -1587,7 +1587,7 @@ matches how it reaches argv.
 in play. For `host` and `docker` nothing validated here reaches a shell at all —
 the core spawns argv directly and `fileops.mjs` quotes what it interpolates. For
 `ssh` the remote command **is** tokenized by a shell on the target, which is
-why `kinds/ssh.mjs` quotes every token it interpolates and hands ssh one argv
+why `kinds/sshcommand.mjs` quotes every token it interpolates and hands ssh one argv
 element. Either way the operand rule is about the **argv/option boundary**: a
 leading `-` in a stored `host`/`user` is an option to the *local* ssh client,
 before any remote shell exists.)

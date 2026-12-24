@@ -15,7 +15,8 @@ import { promises as fs, readdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createPools } from '../src/launcher/pool.mjs';
-import { controlDir, createSshTransport } from '../src/launcher/kinds/ssh.mjs';
+import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
+import { controlDir } from '../src/launcher/kinds/sshclient.mjs';
 import { safeKill } from './helpers.mjs';
 
 const standIn = (dir) => `#!/bin/sh

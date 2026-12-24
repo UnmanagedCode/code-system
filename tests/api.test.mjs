@@ -14,7 +14,7 @@ import { CHANNEL_CAP } from '../src/launcher/pool.mjs';
 import { createTransport } from '../src/launcher/kinds/index.mjs';
 import { operatorError } from '../src/launcher/kinds/config.mjs';
 import { dockerOverrideArgv } from '../src/launcher/kinds/dockerCli.mjs';
-import { sshCliArgv } from '../src/launcher/kinds/ssh.mjs';
+import { sshCliArgv } from '../src/launcher/kinds/sshclient.mjs';
 import { Launcher, fakeConductor, record, stubDockerCli, stubSshCli, withApi, writeRecord } from './helpers.mjs';
 
 // What a GNU coreutils target answers the baseline probe, so a stub-driven

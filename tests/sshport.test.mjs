@@ -8,9 +8,8 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  controlDir, controlPathFor, createSshTransport, sshBaseArgs,
-} from '../src/launcher/kinds/ssh.mjs';
+import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
+import { controlDir, controlPathFor, sshBaseArgs } from '../src/launcher/kinds/sshclient.mjs';
 import { stubSshCli } from './helpers.mjs';
 
 const PASSWORD_CONFIG = { host: '10.1.2.3', user: 'dev', password: 'pw' };
