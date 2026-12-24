@@ -36,14 +36,14 @@ an absolute path — which is what forces the store location below.
 | `src/api.mjs` | the REST surface (`docs/protocol.md` has the routes) |
 | `src/mcp.mjs` | the MCP tool catalog and `list_remotes`'s two views, text and typed JSON |
 | `src/launcher/protocol.mjs` | NDJSON codec, spec-fixed constants, stderr→code table |
-| `src/launcher/session.mjs` | the frame loop: handshake, routing, exec lifecycle, shutdown |
+| `src/launcher/session.mjs` | the frame loop: handshake, routing, ids, deadlines, one reap per command, shutdown |
 | `src/launcher/terminal.mjs` | every pty exec: the marker, output and input credit, held input, the resize relay, close and reap — composed into the session |
 | `src/launcher/ptyhost.mjs` | the host pty: the python3 probe and a driver for the vendored `ptyHelper.py` (a byte-for-byte copy of cc's) |
 | `src/launcher/shell.mjs` | one shell held open on a target: a script in, its output and status back |
 | `src/launcher/pool.mjs` | each remote's file shells: the queue, how many, what happens when one is lost ("The file shells" below) |
 | `src/launcher/fileops.mjs` | `readFile`/`writeFile` as scripts, once for every kind |
 | `src/launcher/list.mjs` | `listEntries` as one script around one `find`, and the drives of a Windows host |
-| `src/launcher/run.mjs` | run one script on a target as a process of its own — the baseline probe |
+| `src/launcher/run.mjs` | one command as a process of its own, from its request to its end (`startCommand`): every `exec` that is no file operation, and the baseline probe (`makeRunner`) |
 | `src/launcher/completion.mjs` | how a spawned command ended: the completion marks and the verdict |
 | `src/launcher/remotes.mjs` | `RemoteSource`: store-backed (production) and flag-backed (conformance) — `lookup` resolves a named target, `list` answers its configured set (`listRemotes`), both from one configuration predicate |
 | `src/launcher/kinds/` | one file per kind, plus the registry, the kill-relay script (`reapscript.mjs`) shared by `docker`, `ssh` and `agent`, the one for a Windows ssh host (`winreap.mjs`), what else is special about such a host (`windows.mjs`: which login shell answers, and the words for one that cannot be used), and the terminal trampoline (`ptyscript.mjs`) shared by every kind |
@@ -80,7 +80,7 @@ Two properties earn their keep:
 command starts: a command that cannot be on a Windows host's command line, because
 it is too long or because `cmd.exe` reads that line. The core
 always gives such a child a pipe, whatever the request's `stdinMode`, and sends
-the head first (`feedHead` in `src/launcher/run.mjs`), then the end, unless the
+the head first (`startCommand` in `src/launcher/run.mjs`), then the end, unless the
 command itself is to have an open stdin. A file shell's is written once, right after
 its client starts (`src/launcher/shell.mjs`), and a reap's is its client's input.
 `loginShell`, the stored `baseline.loginShell`, tells the kind which form to use.
@@ -131,16 +131,15 @@ says how one pool gets its shells on the target: `plan(token)`, the argv of one
 long-lived `/bin/sh`, with the token in its environment; and, for `ssh` alone, `open` and
 `close` for the connection they share. See "The file shells" below.
 
-`classifyFailure(config, {code, stdout, stderr, stderrTail, terminal, started})` is **optional** and reads the
+`classifyFailure(config, {code, stdout, stderr, stderrTail, terminal, loginShell, started})` is **optional** and reads the
 *transport's* own error vocabulary — a docker daemon response — turning a
 non-zero exit into a named protocol failure instead of an `exit` frame. Only the
 kind can own it: for a stopped container the store record exists, so
 `remotes.mjs` resolves the target happily and the failure appears solely as a
 non-zero exit of the docker CLI. It is consulted wherever a client can fail, so one
 implementation covers `exec`, a file shell that does not open and the baseline probe:
-`session.mjs`'s child-`close` handler (which keeps a bounded 512-byte head of
-each stream for it, and a bounded 512-byte TAIL of stderr), `openFailure` in
-`shell.mjs`, and `run.mjs`. The tail exists for `agent`, whose own diagnostic (a session lost
+`startCommand` in `run.mjs` (which keeps a bounded head of each stream for it, and a
+bounded TAIL of stderr) and `openFailure` in `shell.mjs`. The tail exists for `agent`, whose own diagnostic (a session lost
 mid-command) comes AFTER the command's output; the other kinds ignore it, except that
 ssh reads it for a terminal that ended before it started (`terminal: true`, with the
 remote's `loginShell`) on a host that may be Windows. Returning `null` — the common
@@ -1230,7 +1229,7 @@ rows on a cancelled operation.
 
 **How a spawned command's end is known** (`src/launcher/completion.mjs`). A client's
 exit status can be the command's or the client's own. `verdict` decides, for an `exec`
-frame (`session.mjs`) and for the probe (`run.mjs`) alike. A file shell needs none of it: a
+frame and for the probe alike (`startCommand` in `run.mjs`). A file shell needs none of it: a
 status is only ever read from the shell's own end mark.
 
 | What arrived | Answer | Reaped |

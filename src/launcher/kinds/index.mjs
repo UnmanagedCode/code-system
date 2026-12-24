@@ -180,7 +180,7 @@ import { CHANNEL_CAP } from '../pool.mjs';
  *
  * `stdinHead` is bytes the far side takes off stdin before the command starts.
  * The core sends them first, whatever the request's `stdinMode`; after them the
- * command's stdin is what `stdinMode` says (`feedHead` in run.mjs).
+ * command's stdin is what `stdinMode` says (`startCommand` in run.mjs).
  *
  * `client`: the child is a transport's client and not the command, so one killed by a
  * signal we did not send is a lost connection. `marked`: the far side prints the marks

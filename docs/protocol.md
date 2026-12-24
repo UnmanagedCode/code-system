@@ -1125,8 +1125,8 @@ refusal, but after the start mark, so it is the command's own exit with its text
 **The `env` row can be forged by the command.** Its bytes come after the start mark in
 both cases. A command's own 125 with `env:`
 text, or its own 127 followed by other stderr lines, usually gets an `exit` frame,
-but the classifier sees only the stderr head (`HEAD_BYTES` in `session.mjs`,
-`CLASSIFY_HEAD_BYTES` in `run.mjs`), so these residuals remain:
+but the classifier sees only the stderr head (`HEAD_BYTES` in
+`run.mjs`), so these residuals remain:
 
 - **Nested `env`.** A command whose only act is a failing nested `env` exec exits
   127 with a byte-identical `env: ` line and an empty stdout, which
