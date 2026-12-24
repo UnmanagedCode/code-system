@@ -39,11 +39,13 @@ import { makeNonce, shellQuote } from '../fileops.mjs';
 // The kill relay's far-side script is SHARED with `docker`: identical
 // mechanism, identical reason (a far-side child is not this process's OS
 // descendant).
-import { CMD_SHELL, NO_GIT_BASH, NO_GIT_BASH_TEXT, changedShellText, cmdShellText, isWindows } from '../hostos.mjs';
 import { PTY_INPUT_WINDOW_BYTES, ProtocolError } from '../protocol.mjs';
 import { openFailure } from '../shell.mjs';
 import { REAP_TAG, TOKEN_VAR, reapScriptFor, reapedCount } from './reapscript.mjs';
 import { PTY_ENV_BIN, trampoline } from './ptyscript.mjs';
+import {
+  CMD_SHELL, NO_GIT_BASH, NO_GIT_BASH_TEXT, askHost, changedShellText, cmdShellText, isWindows,
+} from './windows.mjs';
 import { buildWindowsReapScript } from './winreap.mjs';
 
 // THE ONE PLACE an ssh remote command string is made. Every builder hands it
@@ -1161,7 +1163,10 @@ export function createSshTransport({ cli, env = process.env } = {}) {
     // docker's, and lives once at kinds/docker.mjs → remoteDescriptors.
     remoteDescriptors: true,
 
-    mayBeWindows: true,
+    askHost,
+
+    // Any host not known to be something else: one that is not Windows lacks nothing.
+    hasDrives: (loginShell) => !notWindows(loginShell),
 
     validateConfig(raw) {
       const o = asObject(raw);

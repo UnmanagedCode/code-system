@@ -27,10 +27,6 @@
 // for every container — so a baseline failure on one Alpine container must not
 // mark the whole row broken. It is per-remote and belongs on the card.
 
-import {
-  CMD_SHELL, HOST_LINE, LOGIN_SHELL_CAPABILITY, NO_GIT_BASH, POWERSHELL_TEXT, loginShellFrom,
-} from './launcher/hostos.mjs';
-import { NOT_STARTED } from './launcher/completion.mjs';
 import { makeRunner } from './launcher/run.mjs';
 
 // The capabilities the probe reports on. A run that does not answer for every
@@ -67,7 +63,6 @@ export const PROBE_SCRIPT = [
   'fi',
   `if command -v base64 >/dev/null 2>&1; then printf 'OK\\tbase64\\n'; else printf 'FAIL\\tbase64\\tcommand -v base64\\tbase64 is not on PATH\\n'; fi`,
   `if [ -x /bin/bash ]; then printf 'OK\\tshell\\n'; else printf 'FAIL\\tshell\\t[ -x /bin/bash ]\\t/bin/bash is not executable on this target\\n'; fi`,
-  HOST_LINE,
 ].join('\n');
 
 /**
@@ -120,62 +115,27 @@ export function unknownBaseline() {
   return { state: 'unknown', fingerprint: null, missing: [], checkedAt: null };
 }
 
-// PowerShell refusing the probe: its category for text it cannot parse, a word that
-// is the same in every Windows language.
-const POWERSHELL_REFUSED = /\bParserError\b/;
-
-const wrongShell = (probe, detail) => ({
-  state: 'unsupported', missing: [{ capability: LOGIN_SHELL_CAPABILITY, probe, detail }],
-});
-
-// A login shell that ran nothing of ours still answered, with its own words and exit.
-// `verdict` (launcher/completion.mjs) tells that from a connection that ended first,
-// which is no answer, by the code of its error.
-const refusalOf = (e) => (e?.reason === NOT_STARTED && e.code === 'EUNKNOWN'
-  ? { code: e.exitCode, stdout: '', stderr: e.stderr ?? '' } : null);
-
 /**
- * One probe round trip, or two for a host whose login shell is cmd.exe. Returns the
- * new `baseline` object, or null when the probe could not be run at all — in which
- * case the stored verdict is left exactly as it was, because "we could not look" is
- * not the claim "unsupported".
+ * One probe. Returns the new `baseline` object, or null when the probe could not be run
+ * at all — in which case the stored verdict is left exactly as it was, because "we could
+ * not look" is not the claim "unsupported".
  *
- * IT ASKS AS IF NOTHING WERE STORED: what is stored is what it is there to correct.
- * A string sent that way runs nothing under cmd.exe, which says so (`CMD_SHELL`),
- * and only then is the probe sent the way cmd.exe needs. Only a kind that
- * `mayBeWindows` is read so, as only such a kind has a `loginShell`.
+ * A kind with `askHost` runs it its own way, and says what the host is reached through.
  */
 export async function probeBaseline(transport, record, fingerprint, { run = null } = {}) {
   const runner = run ?? makeRunner(transport, record.config ?? {}, record.remoteId);
-  let res;
-  let parsed;
-  let loginShell;
-  try { res = await runner({ script: PROBE_SCRIPT }); }
-  catch (e) {
-    res = refusalOf(e);
-    if (!res) {
-      if (!transport?.mayBeWindows || e?.reason !== CMD_SHELL) return null;
-      loginShell = 'cmd';
-      try { res = await runner({ script: PROBE_SCRIPT, loginShell }); }
-      catch (again) {
-        res = refusalOf(again);
-        if (!res && again?.reason !== NO_GIT_BASH) return null;
-        if (!res) parsed = wrongShell('cmd.exe', again.message);
-      }
-    }
-  }
-  if (!parsed && transport?.mayBeWindows && String(res.stdout) === '' && POWERSHELL_REFUSED.test(res.stderr)) {
-    parsed = wrongShell('PowerShell', POWERSHELL_TEXT);
-  }
-  parsed ??= parseProbeOutput(res);
-  if (transport?.mayBeWindows) loginShell ??= loginShellFrom(res?.stdout);
+  const answer = transport?.askHost
+    ? await transport.askHost(runner, PROBE_SCRIPT)
+    : await runner({ script: PROBE_SCRIPT }).then((res) => ({ res }), () => null);
+  if (!answer) return null;
+  const { state, missing } = answer.missing ? { state: 'unsupported', missing: answer.missing } : parseProbeOutput(answer.res);
   return {
-    state: parsed.state,
+    state,
     fingerprint: fingerprint ?? null,
-    missing: parsed.missing,
+    missing,
     checkedAt: new Date().toISOString(),
     // Not a capability: absent is the one spelling of "not determined".
-    ...(loginShell !== undefined ? { loginShell } : {}),
+    ...(answer.loginShell !== undefined ? { loginShell: answer.loginShell } : {}),
   };
 }
 

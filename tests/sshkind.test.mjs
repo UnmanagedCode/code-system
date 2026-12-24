@@ -27,6 +27,7 @@ import { stubWindowsSsh } from './windowsSsh.mjs';
 import { PROBE_SCRIPT, probeBaseline } from '../src/baseline.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import { trampoline } from '../src/launcher/kinds/ptyscript.mjs';
+import { HOST_LINE } from '../src/launcher/kinds/windows.mjs';
 import { reapScriptFor } from '../src/launcher/kinds/reapscript.mjs';
 import { buildWindowsReapScript } from '../src/launcher/kinds/winreap.mjs';
 
@@ -1861,7 +1862,7 @@ test('the baseline probe reaches ssh through the builder of an exec', async (t) 
   assert.match(w[8], /^CC_EXEC_TOKEN=./);
   // The command can read its token, and must not be able to print a mark with it.
   assert.ok(w[4].length > 0 && !w[8].includes(w[4]));
-  assert.deepEqual(w.slice(9), ['/bin/sh', '-c', PROBE_SCRIPT]);
+  assert.deepEqual(w.slice(9), ['/bin/sh', '-c', `${PROBE_SCRIPT}\n${HOST_LINE}`]);
 });
 
 // PINS quoting safety on the exec path: hostile argv survives the real

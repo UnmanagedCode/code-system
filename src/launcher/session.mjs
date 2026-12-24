@@ -568,8 +568,7 @@ export class Session {
       const answers = await listEntries(run, {
         paths: f.paths,
         maxEntries: Number.isInteger(f.maxEntries) ? f.maxEntries : undefined,
-        // Any host not known to be something else: one that is not Windows lacks nothing.
-        mayBeWindows: this.#transport.mayBeWindows === true && remote?.loginShell !== 'posix',
+        drives: this.#transport.hasDrives?.(remote?.loginShell),
       });
       return [
         ...answers.flatMap(({ children, ...result }) => [

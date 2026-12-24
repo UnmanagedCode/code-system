@@ -625,7 +625,7 @@ it, and cc takes a listing as complete.
 
 | | |
 |---|---|
-| Hosts | a kind with `Transport.mayBeWindows` (ssh) whose stored `baseline.loginShell` is not `posix`, an absent one included |
+| Hosts | a kind whose `Transport.hasDrives` says so (ssh), for one whose stored `baseline.loginShell` is not `posix`, an absent one included |
 | Requests | a path with `list` that spells `/` (`/`, `/.`, `/./.`). A looked-up `/` gets no drives |
 | Added | each top-level mount in the host's `/proc/mounts` that the listing lacks, once |
 | Left out | a mount that cannot be stat'd, such as a drive that is not ready; a mount below another folder; a name `/proc/mounts` escapes |
@@ -1065,7 +1065,7 @@ once, in `.wiki/gotchas/ssh-controlmaster-transport.md` §1.
 | 255 | stderr | `Host key verification failed` on a line of ssh's own **opening** — either the first line, or the second when ssh prefixes it (with CRLF) with `No <type> host key is known for … strict checking.` Reached only when `CODE_SYSTEM_SSH` forces strict checking | `EUNKNOWN` naming `known_hosts` and `CODE_SYSTEM_SSH`, same reason |
 | **127** | stderr | one line opening `env: ` — GNU `env: '<argv0>': No such file or directory`, BusyBox `env: can't execute '<argv0>': No such file or directory`. GNU adds a hint line, `env: use -[v]S to pass options in shebang lines`, when the command name contains whitespace; that exact line (`ENV_SHEBANG_HINT`) is the only permitted second line | `ENOENT` — §5's "a command that never started is an `error` frame, not an `exit` frame" |
 | **125** | stderr | `code-system: cannot change directory to <dir>: <the login /bin/sh's own cd diagnostic>`, **opening** stderr — our marker, from `RUN_SCRIPT` | `ENOENT`, same reason. **Note the different exit code.** `125` + an `env: ` line is the *command's own* failure (a nested `env`), and `127` + our marker is too |
-| **125** | stderr | `code-system: this login shell is cmd.exe`, **opening** stderr: the guard's answer | `EUNKNOWN` (`cmdShellText`, `src/launcher/hostos.mjs`): the shell is not the one last recorded, nothing was run, Disconnect and Connect |
+| **125** | stderr | `code-system: this login shell is cmd.exe`, **opening** stderr: the guard's answer | `EUNKNOWN` (`cmdShellText`, `src/launcher/kinds/windows.mjs`): the shell is not the one last recorded, nothing was run, Disconnect and Connect |
 | **125** | stderr | `code-system: Git Bash was not found`, **opening** stderr: the starter's answer | `EUNKNOWN` (`NO_GIT_BASH_TEXT`): the places looked in, and to install Git for Windows |
 | anything else | — | — | **not a transport failure**: the command's own `exit` frame |
 
@@ -1102,8 +1102,8 @@ normalised diagnostic as `stderr` and quote the **matched line** in the message,
 because ssh's host-key refusal spans two lines and the first is the less useful
 half.
 
-**The baseline probe acts on the two `cmd.exe` answers** (`probeBaseline` in
-`src/baseline.mjs`; `ProtocolError.reason`, which is on no wire). It always asks as
+**The baseline probe acts on the two `cmd.exe` answers** (`askHost` in
+`src/launcher/kinds/windows.mjs`; `ProtocolError.reason`, which is on no wire). It always asks as
 if no `loginShell` were stored:
 
 | Answer to the guarded probe | Then |

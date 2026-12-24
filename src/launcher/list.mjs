@@ -198,16 +198,16 @@ function parseFields(stdout, mark) {
  * @param {object} o
  * @param {{path:string, list?:boolean}[]} o.paths  absolute, handed on as they are
  * @param {number} [o.maxEntries]
- * @param {boolean} [o.mayBeWindows]  whether a listing of `/` is to be completed
+ * @param {boolean} [o.drives]  whether a listing of `/` is to be completed with a Windows host's drives
  * @returns {Promise<{entry?:object, children:object[], over?:true, code?:string, message?:string}[]>}
  *   one answer per path, in order, in the words of §6.1's frames; rejects when there is
  *   no answer for all of them
  */
-export async function listEntries(run, { paths, maxEntries, mayBeWindows = false }) {
+export async function listEntries(run, { paths, maxEntries, drives = false }) {
   const requests = paths.map(({ path, list }) => (list && ROOT.test(path) ? ROOT_REQUEST : `${list ? 'L' : 'S'}${path}`));
   const mark = doneMark(makeNonce());
-  const drives = mayBeWindows && requests.includes(ROOT_REQUEST);
-  const res = await run({ script: buildListScript(requests, { maxEntries, drives, mark }) });
+  const script = buildListScript(requests, { maxEntries, drives: drives && requests.includes(ROOT_REQUEST), mark });
+  const res = await run({ script });
   if (res.code !== 0) throw Object.assign(unreadable(res.stderr.trim() || `exit ${res.code}`), { exitCode: res.code, stderr: res.stderr });
 
   const { heads, drives: added, found, status, failed } = parseFields(res.stdout, mark);

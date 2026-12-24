@@ -45,9 +45,8 @@ an absolute path — which is what forces the store location below.
 | `src/launcher/list.mjs` | `listEntries` as one script around one `find`, and the drives of a Windows host |
 | `src/launcher/run.mjs` | run one script on a target as a process of its own — the baseline probe |
 | `src/launcher/completion.mjs` | how a spawned command ended: the completion marks and the verdict |
-| `src/launcher/hostos.mjs` | what the target's OS answer means: the one script (`HOST_LINE`), which login shell answered (`loginShellFrom`), and the words for a login shell that cannot be used |
 | `src/launcher/remotes.mjs` | `RemoteSource`: store-backed (production) and flag-backed (conformance) — `lookup` resolves a named target, `list` answers its configured set (`listRemotes`), both from one configuration predicate |
-| `src/launcher/kinds/` | one file per kind, plus the registry, the kill-relay script (`reapscript.mjs`) shared by `docker`, `ssh` and `agent`, the one for a Windows ssh host (`winreap.mjs`), and the terminal trampoline (`ptyscript.mjs`) shared by every kind |
+| `src/launcher/kinds/` | one file per kind, plus the registry, the kill-relay script (`reapscript.mjs`) shared by `docker`, `ssh` and `agent`, the one for a Windows ssh host (`winreap.mjs`), what else is special about such a host (`windows.mjs`: which login shell answers, and the words for one that cannot be used), and the terminal trampoline (`ptyscript.mjs`) shared by every kind |
 | `agent/agent.py` | the dial-in agent, one stdlib-only Python file; its `PROTOCOL` block is the agent wire's single source of truth |
 | `src/agent/protocol.mjs` | that block, read from `agent.py`; the codec, MACs, key ids, the timings seam, the build id, the bridge's outcome tags |
 | `src/agent/broker.mjs` | the broker process: bind order, signals, the tick ("The agent broker" below) |
@@ -99,9 +98,9 @@ Two more `SpawnPlan` fields say what the child's end proves:
 
 See "How a spawned command's end is known" below.
 
-`mayBeWindows` (ssh only) has the baseline probe record `loginShell`, and has the
-session add the drives to a listing of `/` unless that is `posix`
-(`src/launcher/list.mjs`).
+Two optional members are ssh's only, for a host that may be Windows. `askHost(run, script)`
+runs the baseline probe and finds the `loginShell` to store. `hasDrives(loginShell)` has the
+session add the drives to a listing of `/` (`src/launcher/list.mjs`), unless it is `posix`.
 
 **Adding a kind is one file under `kinds/` plus one line in `kinds/index.mjs`.**
 Nothing in `registration.mjs` or `store.mjs` changes.

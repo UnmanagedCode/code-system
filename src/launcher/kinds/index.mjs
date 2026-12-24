@@ -26,10 +26,13 @@ import { CHANNEL_CAP } from '../pool.mjs';
  * @property {boolean} remotes       Whether this kind advertises the `remotes`
  *                                   capability. CONSTANT PER KIND, never derived
  *                                   from store contents — see the note below.
- * @property {boolean} [mayBeWindows] Whether a target of this kind may run Windows.
- *                                   Then the baseline probe records `loginShell`,
- *                                   and unless that is `posix` a listing of `/`
- *                                   gets the drives (list.mjs). Absent means no.
+ * @property {(run:Function, script:string)
+ *            => Promise<{res?:object, missing?:object[], loginShell?:LoginShell}|null>} [askHost]
+ *   OPTIONAL. Runs the baseline probe on a target whose login shell must be found out,
+ *   with `run` as `makeRunner` gives it (`askHost` in kinds/windows.mjs).
+ * @property {(loginShell?:LoginShell) => boolean} [hasDrives]
+ *   OPTIONAL. Whether a listing of `/` is to be completed with drives (list.mjs).
+ *   Absent means never.
  * @property {(raw:unknown) => {ok:true,config:object}|{ok:false,error:string}} validateConfig
  * @property {(config:object, req:ExecRequest) => SpawnPlan} spawnPlan  PURE. No I/O,
  *                                   no spawning — the core spawns it, which is what
