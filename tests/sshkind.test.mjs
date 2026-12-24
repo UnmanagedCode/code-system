@@ -718,8 +718,7 @@ test('classifyFailure: an auth or host-key failure is EUNKNOWN, never ENOREMOTE'
   assert.notEqual(denied.code, 'ENOREMOTE');
   assert.match(denied.message, /ssh config|agent/i, 'and the message names where the fix lives');
 
-  // TWO MEASURED SHAPES, and the second is why the guard is `includes` rather
-  // than `startsWith`. With StrictHostKeyChecking `ask` the refusal is that line
+  // TWO MEASURED SHAPES, and the second is why the guard looks at every line. With StrictHostKeyChecking `ask` the refusal is that line
   // alone; with an explicit `StrictHostKeyChecking yes` ssh PREFIXES it, and
   // writes both lines with CRLF. A `startsWith` guard misses the
   // prefixed shape and reports a host-key refusal as the command's own exit 255
@@ -757,8 +756,8 @@ test('classifyFailure: an auth or host-key failure is EUNKNOWN, never ENOREMOTE'
 // ssh's changed-host-key refusal, the MEASURED bytes (OpenSSH_10.0p2, against
 // the live fixture with a wrong ed25519 key on file): 903 bytes, CRLF lines with
 // one bare LF inside. `Host key verification failed.` is the LAST line, past the
-// 512-byte head that session.mjs and run.mjs hand the classifier — so the row is
-// anchored on the banner's first two lines, and this test feeds the head only.
+// 512-byte head the classifier gets — so the row is anchored on the banner's own
+// title, and this test feeds the head only.
 const CHANGED_KEY_STDERR = '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\n'
   + '@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\n'
   + '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\n'
@@ -795,21 +794,23 @@ test('classifyFailure: a CHANGED host key is EUNKNOWN naming the change, from th
   // The guards every row shares.
   assert.equal(classify({ code: 255, stdout: 'out', stderr: head }), null, 'stdout means a command ran');
   assert.equal(classify({ code: 1, stdout: '', stderr: head }), null, 'ssh refuses with 255 only');
-  assert.equal(classify({ code: 255, stdout: '', stderr: `my own line\n${head}` }), null,
-    'the banner must OPEN stderr, or a command\'s own output got there first');
+  assert.equal(classify({ code: 255, stdout: '', stderr: head, started: true }), null, 'a nested ssh wrote it');
 });
 
 // PINS the first-connect lead-in. `accept-new` writes `Warning: Permanently
-// added …` before an authentication refusal, so without it among the measured
-// lead-in lines a first connect with a bad credential reads as the command's
-// own exit 255.
-test('classifyFailure: the known_hosts "Permanently added" lead-in does not hide an auth refusal', () => {
-  const v = classify({
-    code: 255, stdout: '',
-    stderr: `${KEY_RECORDED_LINE}root@172.17.0.4: Permission denied (publickey,password).\r\n`,
-  });
-  assert.equal(v?.code, 'EUNKNOWN');
-  assert.match(v.message, /Permission denied/, 'the message quotes the refusal, not the notice');
+// added …` before an authentication refusal, and a server its own banner. Neither may
+// hide the refusal, in either of ssh's two wordings for it.
+test('classifyFailure: what comes ahead of an auth refusal does not hide it', () => {
+  for (const lead of [KEY_RECORDED_LINE, 'Authorized use only.\r\n\r\nCall 555 for help.\r\n']) {
+    for (const refusal of [
+      'root@172.17.0.4: Permission denied (publickey,password).',
+      'Received disconnect from 172.17.0.4 port 22:2: Too many authentication failures',
+    ]) {
+      const v = classify({ code: 255, stdout: '', stderr: `${lead}${refusal}\r\n`, started: false });
+      assert.equal(v?.code, 'EUNKNOWN');
+      assert.ok(v.message.endsWith(refusal), 'the message quotes the refusal, and nothing else');
+    }
+  }
   assert.equal(classify({ code: 255, stdout: '', stderr: KEY_RECORDED_LINE }), null,
     'the notice alone classifies nothing');
 });
@@ -879,17 +880,16 @@ test('classifyFailure: a command cannot forge a transport verdict', () => {
   // there swallows the command's own exit status and points the operator at
   // their own ~/.ssh/config to fix somebody else's failure.
   //
-  // These bytes are INDISTINGUISHABLE from our own refusal by content — the
-  // discriminator is position: when OUR authentication fails the command never
-  // ran, so ssh's diagnostic OPENS stderr. A command that ran has its own
-  // output in front of it.
+  // These bytes are INDISTINGUISHABLE from our own refusal by content — what tells
+  // them apart is the start mark: when OUR authentication fails the command never ran.
   for (const stderr of [
     "Cloning into 'dep'...\nroot@inner: Permission denied (publickey).\nfatal: Could not read from remote repository.\n",
     "Cloning into 'dep'...\nHost key verification failed.\nfatal: Could not read from remote repository.\n",
     "Submodule 'x' (git@h:x) registered\nHost key verification failed.\n",
     "warning: something\nroot@inner: Permission denied (publickey).\n",
+    'root@inner: Permission denied (publickey).\n',
   ]) {
-    assert.equal(classify({ code: 255, stdout: '', stderr }), null,
+    assert.equal(classify({ code: 255, stdout: '', stderr, started: true }), null,
       `a nested ssh inside the command must stay the COMMAND's failure: ${JSON.stringify(stderr)}`);
   }
   // …and the same wording buried mid-LINE rather than mid-stream.
@@ -952,40 +952,6 @@ test('classifyFailure: the never-started arms cannot be crossed or forged', () =
   assert.equal(classify({ code: 125, stdout: '', stderr: 'code-system: some other message\n' }), null);
   assert.equal(classify({ code: 125, stdout: '', stderr: marker })?.code, 'ENOENT');
   assert.equal(classify({ code: 127, stdout: '', stderr: envLine })?.code, 'ENOENT');
-});
-
-// PINS THE BLANK-LINE BOUNDARY, in both directions, because the two differ and
-// nothing else fixes where the line falls. `allOf` trims the whole stream
-// before `sshOwnLine` splits it, so:
-//
-//  - a LEADING blank is normalised away and the wording still classifies. The
-//    wrong implementation this catches is an `allOf` that stopped trimming (or
-//    trimmed only `\r`): a genuine refusal arriving with a leading newline
-//    would then stop being classified at all.
-//  - an INTERIOR blank TERMINATES the walk. The wrong implementation this
-//    catches is the plausible "robustness" edit of SKIPPING blank lines instead
-//    of stopping at them — which re-opens the mid-stream hole for any command
-//    whose own output ends in a blank line before a nested ssh's message.
-//
-// The asymmetry is deliberate: ssh's own diagnostic has no interior blank line
-// (measured — the prefixed shape is two adjacent CRLF lines), so refusing a
-// shape ssh does not produce is the conservative direction, while a leading
-// newline changes nothing about who wrote the message.
-test('classifyFailure: a LEADING blank is normalised away; an INTERIOR one stops the walk', () => {
-  // Leading — still ours.
-  assert.equal(classify({ code: 255, stdout: '', stderr: '\nHost key verification failed.\n' })?.code,
-    'EUNKNOWN');
-  assert.equal(classify({ code: 255, stdout: '', stderr: '\r\n  \nroot@h: Permission denied (publickey).\n' })?.code,
-    'EUNKNOWN');
-
-  // Interior — between ssh's OWN preamble and the match, which is the only
-  // place a blank-skipping mutant differs from the shipped walk. ssh does not
-  // emit this, so refusing it is correct rather than merely safe.
-  assert.equal(classify({
-    code: 255, stdout: '',
-    stderr: 'No ED25519 host key is known for 1.2.3.4 and you have requested strict checking.\n'
-      + '\nHost key verification failed.\n',
-  }), null, 'a blank line is not one of ssh\'s own opening lines — the walk must stop, not skip');
 });
 
 // ── U13-U16: the async seams, driven through a stub ssh ──────────────
@@ -1762,8 +1728,9 @@ test('classifyFailure: a terminal that never started is named by what came last,
       assert.equal(v?.code, 'EUNKNOWN', stderrTail);
       assert.match(v.message, message);
     }
-    assert.equal(transport().classifyFailure(CONFIG, { ...res, terminal: true, loginShell: 'posix' }), null, stderrTail);
-    assert.equal(transport().classifyFailure(CONFIG, res), null, 'a command that printed it keeps its own result');
+    assert.deepEqual(transport().classifyFailure(CONFIG, { ...res, terminal: true, loginShell: 'posix' }),
+      transport().classifyFailure(CONFIG, res), stderrTail);
+    assert.equal(transport().classifyFailure(CONFIG, { ...res, started: true }), null, 'a command that printed it keeps its own result');
   }
   // The refused session is a failure only when the login that followed failed too.
   assert.equal(transport().classifyFailure(CONFIG, { code: 0, stderr: '', stderrTail: full, terminal: true }), null);

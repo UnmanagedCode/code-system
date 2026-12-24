@@ -1060,9 +1060,9 @@ once, in `.wiki/gotchas/ssh-controlmaster-transport.md` §1.
 |---|---|---|---|
 | 255 | stderr | `ssh: connect to host …` / `ssh: Could not resolve hostname …` | `ENOREMOTE`, naming the **configured** host |
 | 255 | stderr | `hostname contains invalid characters` | `ENOREMOTE`, naming the configured host |
-| 255 | stderr | `Permission denied (publickey…` on a line of ssh's own **opening**; ssh prefixes it on that line with `<user>@<host>: ` | `EUNKNOWN` naming `~/.ssh/config`, the agent and `CODE_SYSTEM_SSH` — **never `ENOREMOTE`**: our access failing is not the remote being absent |
-| 255 | stderr | `@@@…@` then `@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @` as the **first two lines** — a changed host key. ssh's `Host key verification failed.` closes this ~900-byte banner, past the 512-byte head the classifier receives, so the banner's opening is the anchor | `EUNKNOWN` naming the change and `ssh-keygen -R`, same reason |
-| 255 | stderr | `Host key verification failed` on a line of ssh's own **opening** — either the first line, or the second when ssh prefixes it (with CRLF) with `No <type> host key is known for … strict checking.` Reached only when `CODE_SYSTEM_SSH` forces strict checking | `EUNKNOWN` naming `known_hosts` and `CODE_SYSTEM_SSH`, same reason |
+| 255 | stderr | `Permission denied (publickey…` on any line, with or without `<user>@<host>: ` in front, or `Received disconnect from …: Too many authentication failures` | `EUNKNOWN` naming `~/.ssh/config`, the agent and `CODE_SYSTEM_SSH` — **never `ENOREMOTE`**: our access failing is not the remote being absent |
+| 255 | stderr | the line `@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @` — a changed host key. ssh's `Host key verification failed.` closes this ~900-byte banner, past the head the classifier receives | `EUNKNOWN` naming the change and `ssh-keygen -R`, same reason |
+| 255 | stderr | `Host key verification failed` at the start of any line; ssh may prefix it with the line `No <type> host key is known for … strict checking.` Reached only when `CODE_SYSTEM_SSH` forces strict checking | `EUNKNOWN` naming `known_hosts` and `CODE_SYSTEM_SSH`, same reason |
 | **127** | stderr | one line opening `env: ` — GNU `env: '<argv0>': No such file or directory`, BusyBox `env: can't execute '<argv0>': No such file or directory`. GNU adds a hint line, `env: use -[v]S to pass options in shebang lines`, when the command name contains whitespace; that exact line (`ENV_SHEBANG_HINT`) is the only permitted second line | `ENOENT` — §5's "a command that never started is an `error` frame, not an `exit` frame" |
 | **125** | stderr | `code-system: cannot change directory to <dir>: <the login /bin/sh's own cd diagnostic>`, **opening** stderr — our marker, from `RUN_SCRIPT` | `ENOENT`, same reason. **Note the different exit code.** `125` + an `env: ` line is the *command's own* failure (a nested `env`), and `127` + our marker is too |
 | **125** | stderr | `code-system: this login shell is cmd.exe`, **opening** stderr: the guard's answer | `EUNKNOWN` (`cmdShellText`, `src/launcher/kinds/windows.mjs`): the shell is not the one last recorded, nothing was run, Disconnect and Connect |
@@ -1085,22 +1085,12 @@ needs none: the local ssh client prints it, and no console host sees it.
 | the window title `…conhost.exe` | `changedShellText`: a Windows host whose default shell is not the one last recorded; nothing was run, Disconnect and Connect |
 | `Session open refused by peer`, at exit 255 | the shared connection had no room and a connection of its own failed, with ssh's last line. Not retried |
 
-**Two anchors are in use, and the difference is measured rather than stylistic.**
-The rows whose wording *opens the stream* are matched with `startsWith` on the
-stream — the strictest available; the changed-key banner opens it too, and is
-matched as its first two whole lines. The auth and unknown-host-key rows cannot
-be: neither
-wording opens the stream (ssh prefixes the first on its line and the second with
-a whole line). They are matched **per line, within ssh's own opening**: the walk
-takes the first line that matches, and stops as soon as a line is neither a
-match nor one of the measured lead-in lines (strict checking's `No <type> host
-key is known …`, and the `Warning: Permanently added …` notice a first
-connect writes). Forging either therefore requires exiting
-exactly 255 (or 127 / 125 with those rows' bytes), writing **nothing** to stdout, and putting
-ssh's exact bytes at the *start* of stderr. These rows report the **whole**
-normalised diagnostic as `stderr` and quote the **matched line** in the message,
-because ssh's host-key refusal spans two lines and the first is the less useful
-half.
+**A wording that opens the stream is matched there** (`startsWith`). The refused login, the
+two host key rows and the refused terminal are matched **on whichever line they stand**,
+because a server's banner, the `Warning: Permanently added …` notice of a first connect, or a
+line of ssh's own may come first. That is safe because these rows are read only where no
+command of a caller's has run: for an exec the start mark says so. They report the **whole**
+normalised diagnostic as `stderr` and quote the **matched line** in the message.
 
 **The baseline probe acts on the two `cmd.exe` answers** (`askHost` in
 `src/launcher/kinds/windows.mjs`; `ProtocolError.reason`, which is on no wire). It always asks as

@@ -839,22 +839,20 @@ const SOCKET_TAKEN = /^ControlSocket .+ already exists, disabling multiplexing$/
 const CONNECT_FAILED = 'ssh: connect to host ';
 const NO_RESOLVE = 'ssh: Could not resolve hostname ';
 const BAD_HOSTNAME = 'hostname contains invalid characters';
-// NEITHER OF THESE TWO OPENS THE STREAM (measured), which is what makes them
-// the awkward pair. ssh prefixes the auth refusal with `<dest>: ` on its own
-// line, and prefixes the host-key refusal with a whole extra LINE when strict
-// checking is requested explicitly. Either may also follow the known_hosts
-// notice a first connect writes (`KEY_RECORDED`).
+// NONE OF THESE NEEDS TO OPEN THE STREAM: a server's banner, the known_hosts notice of a
+// first connect (`KEY_RECORDED`) or ssh's own lead-in may come first (measured). So each
+// is looked for on every line, and only where no command of a caller's can be speaking: a
+// nested ssh prints the same bytes.
 //
-// So they are matched PER LINE, and only within ssh's own opening — see
-// `sshOwnLine`. An unanchored `includes` was the only thing that accepted both
-// measured shapes, and it also accepted a NESTED ssh inside a caller's own
-// command: a submodule fetch or a jump host printing these exact bytes to its
-// own stderr, exiting non-zero with an empty stdout. Reporting that as OUR
-// transport failing swallows the command's own exit status and sends the
-// operator to fix their `~/.ssh/config` for somebody else's failure.
-const AUTH_DENIED = /^(\S+: )?Permission denied \([a-z,-]+\)/;
-const HOSTKEY_FAILED = /^Host key verification failed/;
-const PTY_REFUSED = /^PTY allocation request failed/;
+// The second refusal is `MaxAuthTries` exceeded.
+const LOGIN_REFUSED = /^(?:(?:\S+: )?Permission denied \([a-z,-]+\)|Received disconnect from .*: Too many authentication failures).*$/m;
+const HOSTKEY_FAILED = /^Host key verification failed.*$/m;
+const PTY_REFUSED = /^PTY allocation request failed.*$/m;
+// A host key that differs from the recorded one. ssh's `Host key verification failed.` is
+// the last line of this ~900-byte banner, past the head `classifyFailure` gets.
+const HOSTKEY_CHANGED = /^@\s+WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\s+@$/m;
+// The line of `stderr` that `pattern` names.
+const lineOf = (stderr, pattern) => pattern.exec(allOf(stderr))?.[0];
 // A shared connection with no room for one more session. The client says so and logs
 // in on a connection of its own, so this is a failure only when that fails too.
 const SESSION_REFUSED = 'Session open refused by peer';
@@ -867,24 +865,6 @@ const joinWrapped = (text) => text.replace(/(.)\n\x1b\[\d+;\d+H\1/g, '$1');
 // The notice `accept-new` writes when it records an unknown key — FIRST on
 // stderr, ahead of an auth refusal on the same dial (measured, CRLF).
 const KEY_RECORDED = /^Warning: Permanently added .+ to the list of known hosts\.$/;
-
-// The lead-in lines measured in front of the pair above: strict checking's
-// unknown-key line, and the known_hosts notice. Deliberately not a general
-// "lines ssh might write" list: every entry here is a line a command's own
-// output is allowed to have in front of a match, so an unmeasured one is a hole
-// rather than robustness.
-const SSH_PREAMBLE = [/^No \S+ host key is known for .* strict checking\.$/, KEY_RECORDED];
-
-// ssh's refusal of a host key that differs from the recorded one OPENS with
-// these two lines (measured, CRLF). Its `Host key verification failed.` is the
-// last line of ~900 bytes — past the 512-byte head session.mjs and run.mjs hand
-// `classifyFailure` — so the banner's opening is the only anchor that reaches it.
-const CHANGED_BANNER = [/^@+$/, /^@\s+WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\s+@$/];
-
-function hostKeyChanged(stderr) {
-  const [a = '', b = ''] = allOf(stderr).split('\n');
-  return CHANGED_BANNER[0].test(a) && CHANGED_BANNER[1].test(b);
-}
 
 // ONE wording for a changed key, so `connect`'s throw and the exec path's
 // EUNKNOWN cannot drift. The banner's own `ssh-keygen -R` line names the exact
@@ -903,40 +883,6 @@ function failureLine(stderr) {
   return allOf(stderr).split('\n').find(line => !KEY_RECORDED.test(line)) ?? '';
 }
 
-/**
- * The matched line, iff it is one of ssh's OWN opening lines — i.e. every line
- * before it is itself a line ssh wrote. Null once a command's own output has
- * got there first.
- *
- * This is the ANCHOR-THEN-REFINE shape `docker.mjs` uses, generalised over that
- * one preamble.
- *
- * WHAT IT GUARANTEES, exactly: the wording must be part of ssh's own OPENING.
- * That stops a CHATTY command from reaching these rows, and stops a mid-line or
- * mid-stream occurrence — which was the reachable half of the hazard.
- *
- * A nested `ssh`/`scp`/git-over-ssh inside a caller's own command prints these exact
- * bytes too. For an exec, `started` keeps it out: the rows below read only what came
- * before the command. A file shell has no such mark, but no caller's command has run
- * when its open fails.
- *
- * @returns {string|null} the matched line, normalised (no CR)
- */
-function sshOwnLine(stderr, pattern) {
-  for (const line of allOf(stderr).split('\n')) {
-    if (pattern.test(line)) return line;
-    if (!SSH_PREAMBLE.some(p => p.test(line))) return null;
-  }
-  return null;
-}
-// A LOGIN REFUSED, on any line of a failed file shell's stderr: a server's own
-// banner may come first there, and no command of a caller's has run, so no
-// nested ssh can be speaking. The second is measured against OpenSSH_10.0p2 with
-// `MaxAuthTries` exceeded, which `classifyFailure` does not name.
-const LOGIN_REFUSED = [
-  /^(\S+: )?Permission denied \([a-z,-]+\)/m,
-  /^Received disconnect from .*: Too many authentication failures/m,
-];
 // `env` failing to exec the command opens stderr with this (GNU `env: 'x': No
 // such file or directory`, BusyBox `env: can't execute 'x': …`).
 const ENV_PREFIX = 'env: ';
@@ -1040,7 +986,7 @@ async function openMaster(cli, config, controlPath, { env, extra = [], signal } 
     cli, [...sshBaseArgs(controlPath, { master: 'yes', config }), ...extra, ...auth.args, '-N', '-f', '--', dest],
     { timeoutMs: CONNECT_TIMEOUT_MS, env: auth.env, abort: signal });
   if (res.code !== 0) {
-    const why = hostKeyChanged(res.stderr) ? changedKeyMessage(config)
+    const why = lineOf(res.stderr, HOSTKEY_CHANGED) ? changedKeyMessage(config)
       : failureLine(res.stderr) || res.error?.message
         || (res.signal ? `it was killed by ${res.signal} before answering`
           + ` (the bound is ${CONNECT_TIMEOUT_MS} ms)` : `exit ${res.code}`);
@@ -1339,7 +1285,7 @@ export function createSshTransport({ cli, env = process.env } = {}) {
       };
       const failure = async (e) => {
         if (e instanceof ProtocolError) return e;
-        const line = LOGIN_REFUSED.map((p) => p.exec(allOf(e.stderr))?.[0]).find(Boolean);
+        const line = lineOf(e.stderr, LOGIN_REFUSED);
         if (!line) return openFailure((res) => this.classifyFailure(config, res), e);
         const refusal = new ProtocolError('EUNKNOWN', `${authRefusedText(config, line)}`
           + ' — correct the credential, then Disconnect and Connect on the card', { stderr: allOf(e.stderr) });
@@ -1557,9 +1503,8 @@ export function createSshTransport({ cli, env = process.env } = {}) {
     // EVERY ROW IS GUARDED ON AN EMPTY STDOUT PLUS ssh's OWN WORDING, ANCHORED,
     // because EXIT 255 ON ITS OWN CLASSIFIES NOTHING: ssh forwards a remote
     // command's exit status verbatim, so a command may itself exit 255
-    // (measured). Two anchors are in use — `startsWith` on the stream where the
-    // wording opens it, `sshOwnLine` for the two that do not; see its doc above
-    // for what that guarantees and what it cannot. The measurements live in
+    // (measured). A wording that opens the stream is matched with `startsWith`, any
+    // other on whichever line it stands (`lineOf`). The measurements live in
     // .wiki/gotchas/ssh-controlmaster-transport.md, the contract and the
     // residual limitation in docs/protocol.md.
     classifyFailure(config, { code, stdout = '', stderr = '', stderrTail = '', terminal = false, loginShell, started }) {
@@ -1603,13 +1548,13 @@ export function createSshTransport({ cli, env = process.env } = {}) {
         // connection: under `-tt` ssh refuses it itself and never runs the
         // command (measured, OpenSSH 10). Through a multiplexed master it runs
         // the command tty-less instead, which the trampoline answers.
-        const ptyLine = sshOwnLine(stderr, PTY_REFUSED);
+        const ptyLine = lineOf(stderr, PTY_REFUSED);
         if (ptyLine) {
           return { code: 'EPTY', message: `'${dest}' refused this provider a terminal: ${ptyLine}`, stderr: allOf(stderr) };
         }
         // OUR ACCESS FAILING IS NOT THE REMOTE BEING ABSENT, so never
         // ENOREMOTE: that would send a user to rebuild a host that is fine.
-        const authLine = sshOwnLine(stderr, AUTH_DENIED);
+        const authLine = lineOf(stderr, LOGIN_REFUSED);
         if (authLine) {
           return {
             code: 'EUNKNOWN',
@@ -1620,7 +1565,7 @@ export function createSshTransport({ cli, env = process.env } = {}) {
         // THE known_hosts POLICY, surfacing. `accept-new` records an unknown
         // key, so the one refusal it makes is a CHANGED key — matched on the
         // banner's opening, because the classic wording is past the head.
-        if (hostKeyChanged(stderr)) {
+        if (lineOf(stderr, HOSTKEY_CHANGED)) {
           return { code: 'EUNKNOWN', message: changedKeyMessage(config), stderr: allOf(stderr) };
         }
         // An UNKNOWN key refused: strict checking the operator forced through
@@ -1630,7 +1575,7 @@ export function createSshTransport({ cli, env = process.env } = {}) {
         // host key is known for <ip> and you have requested strict checking.`
         // with both lines in CRLF (`yes`). The MATCHED line is what the message
         // quotes — stderr's first line is the less diagnostic half here.
-        const hostkeyLine = sshOwnLine(stderr, HOSTKEY_FAILED);
+        const hostkeyLine = lineOf(stderr, HOSTKEY_FAILED);
         if (hostkeyLine) {
           return {
             code: 'EUNKNOWN',
