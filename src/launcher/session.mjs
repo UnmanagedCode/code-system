@@ -19,16 +19,18 @@ import { Terminals } from './terminal.mjs';
 import { withinRoot } from './remotes.mjs';
 
 // THE ONE CWD A FENCE MUST NOT REFUSE, and it is cc's placeholder, not a
-// location: every derived operation (`stat`, `readDir`, `realpath`, `mkdir`,
-// `removeTree`, `unlink`, `chmod`) runs at `/` and carries its real target in
-// argv. A provider that fenced it would refuse EVERY derivation while `exec`
-// and the two file primitives kept working — which reads as cc being broken
-// rather than as a fence doing its job (systems-protocol.md §7, "Every derivation is sent with cwd: '/'").
+// location: every derived command (`stat`, `realpath`, `mkdir`, `removeTree`,
+// `chmod` and the like; folders are looked up with `listEntries` instead, which
+// this launcher advertises) runs at `/` and carries its real target in argv. A
+// provider that fenced it would refuse EVERY derivation while `exec` and the two
+// file primitives kept working — which reads as cc being broken rather than as a
+// fence doing its job (systems-protocol.md §7, "Every derivation is sent with
+// cwd: '/'").
 const PLACEHOLDER_CWD = '/';
 
 // Reaping must finish inside cc's own window: cc closes our stdin and SIGKILLs
 // us after `DEFAULT_SHUTDOWN_GRACE_MS` = 2000 (code-conductor
-// src/systems/providerConnection.ts, :75 at the pin). Past that we are killed
+// src/systems/providerConnection.ts). Past that we are killed
 // mid-reap and the orphans survive anyway.
 export const REAP_DEADLINE_MS = 1500;
 

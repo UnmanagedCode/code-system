@@ -710,6 +710,10 @@ retry button.
   login can also replace the first connection, which Disconnect then does not close: it ends
   by itself once it has been idle (`docs/architecture.md` → "The login rule"). A Connect that
   fails with "something else took the control socket" works when pressed again.
+- **Disconnect closes the connection for commands and terminals at once, not the file
+  shells' own.** That one stays logged in until the shells have had nothing to do for
+  `IDLE_CLOSE_MS` (`src/launcher/pool.mjs`). This is intended: new file operations are refused
+  as soon as the remote is off, so nothing new runs through it.
 
 ### Terminals
 
@@ -740,6 +744,13 @@ retry button.
 - Git Bash rewrites POSIX paths in the arguments of a **native Windows program** it starts (`git.exe` sees `/usr/bin` as `C:/…/Git/usr/bin`), as it does locally.
 - A command over 1 MiB is refused with an error that says so. The same limit holds for any ssh host until its card has been checked once. Put the data in a file or on stdin. A Linux host takes less, and nothing runs past its limit: about 128 KiB for any command once the card has been checked, and before that for a shell command or one with a CR in an argument. The errors are in `docs/protocol.md` → "`ssh` — what goes on the wire".
 - A terminal's command line is limited to about 8,000 characters on any ssh host until its card has been checked. On a checked Windows host the limit is `PTY_INPUT_WINDOW_BYTES` once encoded, about 190 KB of text.
+- **`chmod` has no effect.** Windows keeps no execute bit: Git Bash reports one for a file
+  that starts as a script.
+- **`ln -s` makes a copy**, not a link.
+- **Git returns `C:/` paths.**
+- **Non-ASCII output of PowerShell and `cmd` is garbled**, because the console code page is 437.
+  For PowerShell, set UTF-8 output encoding inside the command.
+- **`ls /` in a worker's Bash shows no drives**, although `/c` works.
 
 ### Terminals on a Windows ssh host
 

@@ -932,7 +932,7 @@ authentication failures`, on any line of the stderr of an ssh that opens a conne
 kept in `<identityHash>.refused` beside the sockets (0600, no password in it); every later
 request frame of the account gets it without a dial, in every launcher, until `connect`
 succeeds. The account is the ControlPath's identity: cards with the same user, host, port
-and credential (password, or the same key file) share it. Any other failure to open is
+and credential (a password, the same key file, or neither) share it. Any other failure to open is
 classified as below, kept nowhere, and tried again by the next operation. All that wait for
 one opening get its answer. Mechanics: `docs/architecture.md` → "The login rule".
 
@@ -1050,15 +1050,16 @@ refusal, but after the start mark, so it is the command's own exit with its text
 
 **The `env` row can be forged by the command.** Its bytes come after the start mark in both
 cases, and the classifier sees only the stderr head (`HEAD_BYTES`, `run.mjs`). A command's
-own 125 or 127 usually gets its `exit`, except (known limits):
+own 125 or 127 usually gets its `exit`; the classifier can be wrong in both directions
+(known limits):
 
 | Residual | Read as |
 |---|---|
 | a command whose only act is a failing nested `env` (byte-identical line, empty stdout) | never started |
 | an `env: …` line followed by exactly the hint line, exit 127, no stdout | never started |
 | a first `env: …` line as long as the head, then more lines | never started |
-| a first line so long that the head cuts the hint short (a whitespace command name) | `exit 127`; a hint prefix is deliberately not accepted |
-| BusyBox `env` with a newline in the command name (two lines) | `exit 127` |
+| a command that never started: a first line so long that the head cuts the hint short (a whitespace command name) | `exit 127`; a hint prefix is deliberately not accepted |
+| a command that never started: BusyBox `env` with a newline in the command name (two lines) | `exit 127` |
 
 ## `agent` — what goes on the wire
 
@@ -1652,8 +1653,9 @@ against the `outputSchema` in `conductor.plugin.json`, which owns the field list
 - **`reachability.detail` is scrubbed**: every stored value of a withheld field becomes
   `[withheld]` (ssh echoes a missing `-i` path: `Identity file <path> not accessible`).
   - A leading `~` is also scrubbed as ssh expands it, with the **passwd** home, and with
-    `$HOME` when different; for `~/rest` and `~<name>/rest` the suffix `/rest` too (another
-    user's home directory may still show).
+    `$HOME` when different. Only `~`, `~/rest` and `~<current user>/rest` get these home
+    forms; for any `~<name>/rest` the suffix `/rest` is scrubbed too (another user's home
+    directory may still show).
   - Each candidate is scrubbed in its first-line form too, as the probe keeps only ssh's
     first stderr line. A needle that is empty, blank or `/` is never used.
   - Only stored config values are covered: a `CODE_SYSTEM_SSH`/`CODE_SYSTEM_DOCKER`

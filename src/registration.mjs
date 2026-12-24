@@ -69,7 +69,7 @@ export function desiredRows() {
 //
 // cc answers EVERY /api/settings/systems refusal as `{"error":"<message>"}` and
 // nothing else — its shared router-tail handler strips the `code` its internal
-// errors carry (cc's src/routes.ts at the pin 8b7b10bf). The body has to be
+// errors carry (cc's src/routes.ts). The body has to be
 // unwrapped or the card shows a JSON envelope where docs/protocol.md promises
 // cc's own words, and the `.git`-ancestor placement refusal — the 400 a user is
 // most likely to meet — is exactly the message that must read as a sentence.

@@ -382,7 +382,8 @@ always in the DOM and `hidden` until shown; the "?" and the field's control carr
 `open` is the click toggle, `kbd` a focus no `pointerdown` preceded, and hover counts only
 under `(hover: hover)`. Escape or a click on the body dismisses until focus or hover starts
 afresh or the "?" is clicked. Not Radix Tooltip, which unmounts while closed (breaking
-`aria-describedby`) and does not open on tap.
+`aria-describedby`) and does not open on tap. Cards must not clip overflow: the tip hangs
+below its label row.
 
 **The Advanced group** (`RemoteForm`) is a native `<details>` with three kinds of member:
 
@@ -390,7 +391,7 @@ afresh or the "?" is clicked. Not Radix Tooltip, which unmounts while closed (br
 |---|---|---|
 | advanced config fields (`configFields` with `advanced: true`; same `configField(f)` builder as the others) | the config value | like any connection field: a change **resets the gate and the baseline** |
 | mirror form (checkbox `f-mirror-on`, root, excludes) | `{on, root, exclude}`, `exclude` as raw text | `mirrorPayload`; `mirrorSummary` is the badge. Resets neither |
-| channel cap (`f-max-channels`, only when the kind serves a `channelCap`) | the raw text, `''` = default | `maxChannelsPayload`: omitted on create, `null` on edit, a number for digits, else the trimmed text, so the backend is the only validator. Resets neither |
+| channel cap (`f-max-channels`, only when the kind serves a `channelCap`) | the raw text, `''` = default | `maxChannelsPayload`: an empty field is omitted on create and `null` on edit; otherwise a number for digits, else the trimmed text, so the backend is the only validator. Resets neither |
 
 - **Open state lives in the draft** (`draft.advancedOpen`, written back on `toggle`, never
   sent): a state derived from the checkbox would collapse the group under the cursor.
@@ -1220,12 +1221,13 @@ proves by count that the Python unit tests (`tests/python/test_agent.py`) ran.
 
 cc's own `tests/systems-protocol-conformance.test.mjs`, unedited (editing it is how a
 provider fakes conformance). Three runners; each skips cleanly without `CC_CHECKOUT` and is
-never part of `npm test`:
+never part of `npm test`. `conformance:docker` also skips, with exit 0, when no docker daemon
+is reachable:
 
 | Command | Against | Needs besides `CC_CHECKOUT` |
 |---|---|---|
 | `npm run conformance` | `--kind host` | nothing |
-| `npm run conformance:docker` | `--kind docker`, a container sharing this process's filesystem | a daemon, `CODE_SYSTEM_DOCKER` naming the invocation, a writable `<repo>/.conformance-tmp` inside a host bind |
+| `npm run conformance:docker` | `--kind docker`, a container sharing this process's filesystem | a daemon (tried through `CODE_SYSTEM_DOCKER`, or `docker` when unset, then `sudo -n docker`), a writable `<repo>/.conformance-tmp` inside a host bind |
 | `npm run conformance:agent` | `--kind agent`, a local broker and `agent.py` | Python 3.9+; not as root |
 
 ### The gated conformance run
@@ -1278,11 +1280,11 @@ and their printed reasons are the list of what the run does not check:
 | `CC_CONFORMANCE_REMOTE_ID binds the fixture handle, and an explicit remoteId still wins` | `asserts the unset default` |
 | `every code in the taxonomy is produced by a real failure somewhere in this suite` | `counts producers across rows a third-party run skips` |
 | `a provider without remoteListing refuses listRemotes EUNSUPPORTED, id-addressed` | `a provider that does not advertise a capability may ignore its frame (§2); the reference provider refuses it` — `tests/hostkind.test.mjs` pins our absent behaviour instead |
+| `a provider without listEntries refuses it EUNSUPPORTED, id-addressed` | `a provider that does not advertise a capability may ignore its frame (§2); the reference provider refuses it` |
 
 A skip not in this table, or another reason string, means the harness changed. The two
 `listRemotes` enumeration rows run on `host`, which advertises `remoteListing` whenever it
-is given `--remote`. A bound run also skips the `listEntries` absent-behaviour row and
-`CC_CONFORMANCE_REMOTE_ID binds …`.
+is given `--remote`.
 
 ### The bound conformance run
 
