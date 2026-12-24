@@ -178,11 +178,17 @@ test('a session\'s work lands on a Windows host', { skip: SKIP || (EXPECT === 'n
     assert.equal(outOf(l, `m${seq++}`).toString(), remoteId);
   }
   const files = filesOf(t, rig);
-  const data = Buffer.from(Array.from({ length: 1_000 }, (_, i) => i % 256));
-  await writeFileOp(files, { path: `${repo}/it's new`, data, mode: 0o755, atomic: true });
-  assert.equal(await seen(`cd ${q} && stat -c %a "it's new" && sha256sum < "it's new" | cut -c1-64`), `755\n${sha(data)}\n`);
+  const bytes = Buffer.from(Array.from({ length: 1_000 }, (_, i) => i % 256));
+  // Windows keeps no execute bit: Git Bash reports one for a file that starts as a script.
+  for (const [name, data, mode] of [
+    ["it's new", Buffer.concat([Buffer.from('#!/bin/sh\n'), bytes]), 0o755],
+    ["it's plain", bytes, 0o644],
+  ]) {
+    await writeFileOp(files, { path: `${repo}/${name}`, data, mode, atomic: true });
+    assert.equal(await seen(`cd ${q} && stat -c %a "${name}" && sha256sum < "${name}" | cut -c1-64`), `${mode.toString(8)}\n${sha(data)}\n`);
+    assert.deepEqual((await readFileOp(files, { path: `${repo}/${name}` })).data, data);
+  }
   assert.equal(await seen(`cd ${q} && ls -A | grep -c '\\.tmp$'; :`), '0\n', 'no temp file stays');
-  assert.deepEqual((await readFileOp(files, { path: `${repo}/it's new` })).data, data);
   l.closeStdin();
   await l.exited;
   assert.doesNotMatch(l.stderr, /reap failed/);
