@@ -85,13 +85,9 @@ export async function assertCancelsLeaveNothing(l, remoteId, look) {
   const framesOf = (id) => l.frames.filter((f) => f.id === id);
   // Whether `id` was found at work, the shell and what runs in it, before it was answered.
   async function atWork(id) {
-    let found = false;
-    const settled = await settle(async () => {
-      found = (await holders(look, remoteId)).length > 1;
-      return found || framesOf(id).length > 0;
-    }, 20_000);
+    const settled = await settle(async () => (await holders(look, remoteId)).length > 1 || framesOf(id).length > 0, 20_000);
     assert.ok(settled, `${id} neither runs nor is answered`);
-    return found && framesOf(id).length === 0;
+    return framesOf(id).length === 0;
   }
   async function cancel(id) {
     l.send({ type: 'close', id });
@@ -104,8 +100,10 @@ export async function assertCancelsLeaveNothing(l, remoteId, look) {
     for (const paths of [100, 1_000, 10_000, 100_000]) {
       const id = `cancel-list-${paths}`;
       send({ type: 'listEntries', id, paths: Array(paths).fill({ path: '/usr/bin', list: true }) });
-      if (await atWork(id)) await cancel(id);
-      if (framesOf(id).length === 0) return;
+      if (await atWork(id)) {
+        await cancel(id);
+        if (framesOf(id).length === 0) return;
+      }
       assert.equal((await answered(l, id)).type, 'end', id);
     }
     assert.fail('every listing was answered');

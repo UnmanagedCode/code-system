@@ -333,7 +333,8 @@ const sshRecord = (id, loginShell) => record(id, {
 // Four remotes on one stub: a Windows host answering with Git Bash, one with no
 // stored fact, one that is not Windows, and a Windows host answering with cmd.exe.
 //
-// `through` is the text of a script the launcher has for its ssh, given the stub.
+// `through` gets the path of the stub ssh and returns the text of a wrapper script, which
+// the launcher then runs as its ssh.
 async function rig(t, { through, env = {}, ...host } = {}) {
   const store = await tempStore();
   let l = null;
