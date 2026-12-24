@@ -16,6 +16,7 @@
 // THE FIXTURES BUILD IMAGES, RUN CONTAINERS AND GENERATE KEYS; THE PROVIDER
 // NEVER DOES. It is attach-only and never mutates the remote host.
 
+import './privateTmp.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';

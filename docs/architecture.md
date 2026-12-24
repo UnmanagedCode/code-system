@@ -1573,12 +1573,11 @@ global.
   `sessions` makes the shared connection full. `tests/ssh-windows.test.mjs` drives the builders and the real
   launcher through it. A change to the rule starts with a measurement on a real
   host; `tests/ssh-windows-live.test.mjs` runs there, gated by
-  `CODE_SYSTEM_WINDOWS_SSH`. **Give it a private, short `TMPDIR`**
-  (`TMPDIR=$(mktemp -d /tmp/w.XXXX)`): the ControlPath is made from `TMPDIR` and
-  the user, host, port and key, so otherwise it shares the connection of a live
-  remote with the same ones, and closes it. Short, because `controlPathFor`
-  refuses a long path. It writes only in a folder of its own that it
+  `CODE_SYSTEM_WINDOWS_SSH`. It writes only in a folder of its own that it
   removes.
+- **A test file that runs the ssh kind imports `tests/privateTmp.mjs`**, or sets a
+  `TMPDIR` of its own per test: the control directory is under `TMPDIR`, and is
+  otherwise the one a running cc uses.
 - **To cut a live connection from the test's side, kill its `ProxyCommand`**
   (`tests/cutProxy.mjs`, with `ControlPath=none`): the server is not touched, so it
   also works against a host whose sshd a test may not kill.

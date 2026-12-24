@@ -10,11 +10,6 @@
 // (DefaultShell is Git's bash.exe) or `none` (no DefaultShell value and no Git Bash
 // this user can reach, which is only asked how it is refused).
 //
-// GIVE IT A PRIVATE, SHORT TMPDIR, e.g. TMPDIR=$(mktemp -d /tmp/w.XXXX). The
-// ControlPath is made from TMPDIR and the connection's identity, so otherwise this
-// shares the connection of a live remote with the same host, user and key, and
-// closes it.
-//
 // Every check compares bytes or a checksum taken on the far side: that host can
 // report exit 0 for a command that never finished. Logins go one at a time.
 //
@@ -22,6 +17,7 @@
 // login directory, and removes it. What it leaves there is read back through a login
 // of its own.
 
+import './privateTmp.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
@@ -85,9 +81,9 @@ function looker({ tr, baseline }) {
       const plan = tr.spawnPlan(...args);
       return { ...plan, args: plan.args.map(a => (a.startsWith('ControlPath=') ? 'ControlPath=none' : a)) };
     },
-  }, CONFIG, 'known', { loginShell: baseline.loginShell });
+  }, CONFIG, 'known');
   return async (script) => {
-    const res = await alone({ script });
+    const res = await alone({ script, loginShell: baseline.loginShell });
     assert.equal(res.code, 0, res.stderr);
     return res.stdout.toString();
   };
@@ -399,7 +395,7 @@ test('a kill, an own 255 and a cut connection are told apart on a Windows host',
 
     // The control: the same cut of an operation whose loss nobody acts on.
     t.after(() => sleeps(control, 'kill -9 "${d#/proc/}"'));
-    const unreaped = makeRunner(createSshTransport({ cli: throughProxy('control') }), CONFIG, 'known', { loginShell })({ script: `sleep ${control}; :` })
+    const unreaped = makeRunner(createSshTransport({ cli: throughProxy('control') }), CONFIG, 'known')({ script: `sleep ${control}; :`, loginShell })
       .then(() => null, e => e);
     assert.ok(await settle(async () => (await running(control)) === '1', 15_000), 'the control runs');
     cut('control');

@@ -629,12 +629,12 @@ test('a nested ssh that is refused is the command\'s own exit; our own refusal i
   await withTmpdir(t);
   const refusal = 'me@inner: Permission denied (publickey).';
   const far = await stubWindowsSsh(t, { windows: false });
-  const run = (cli) => makeRunner(createSshTransport({ cli }), CONFIG, 'r1', { loginShell: 'posix' });
-  const nested = await run(far.cli)({ script: `echo '${refusal}' >&2; exit 255` });
+  const run = (cli, script) => makeRunner(createSshTransport({ cli }), CONFIG, 'r1')({ script, loginShell: 'posix' });
+  const nested = await run(far.cli, `echo '${refusal}' >&2; exit 255`);
   assert.deepEqual([nested.code, nested.stderr], [255, `${refusal}\n`]);
 
   const refused = await stubSsh(t, { execStdout: '', execExit: 255, execStderr: `${refusal}\n` });
-  const own = await run(refused.cli)({ script: 'true' }).catch(e => e);
+  const own = await run(refused.cli, 'true').catch(e => e);
   assert.equal(own.code, 'EUNKNOWN');
   assert.match(own.message, /could not authenticate/);
 });

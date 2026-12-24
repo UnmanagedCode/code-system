@@ -62,7 +62,7 @@ export async function blockingFifo(t, cli, box, marker) {
 }
 
 /**
- * THE CANCEL ROW: a running read, write, list and marked command are each closed, and
+ * THE CANCEL ROW: a running read, write, marked command and list are each closed, and
  * then nothing on the target holds a token of the remote's.
  *
  * @param {import('./helpers.mjs').Launcher} l  greeted, and idle on `remoteId`
@@ -80,20 +80,44 @@ export async function assertCancelsLeaveNothing(l, remoteId, look) {
       l.send({ type: 'data', id: 'cancel-write', seq: 0, dataB64: Buffer.from(text).toString('base64') });
       l.send({ type: 'end', id: 'cancel-write' });
     },
-    // Long enough to be found at work.
-    list: () => send({ type: 'listEntries', id: 'cancel-list', paths: Array(3_000).fill({ path: '/usr/bin', list: true }) }),
     marked: () => send({ type: 'exec', id: 'cancel-marked', cwd: '/', argv: ['sleep', '1000'], stdin: 'ignore', fileOp: true }),
   };
+  const framesOf = (id) => l.frames.filter((f) => f.id === id);
+  // Whether `id` was found at work, the shell and what runs in it, before it was answered.
+  async function atWork(id) {
+    let found = false;
+    const settled = await settle(async () => {
+      found = (await holders(look, remoteId)).length > 1;
+      return found || framesOf(id).length > 0;
+    }, 20_000);
+    assert.ok(settled, `${id} neither runs nor is answered`);
+    return found && framesOf(id).length === 0;
+  }
+  async function cancel(id) {
+    l.send({ type: 'close', id });
+    let left;
+    assert.ok(await settle(async () => { left = await holders(look, remoteId); return left.length === 0; }, 20_000), `${id} left ${JSON.stringify(left)}`);
+  }
+  // A listing ends by itself, and before its `find` starts the shell sorts the paths, so no
+  // one length suits every target: it gets longer until one is cancelled at work.
+  async function cancelList() {
+    for (const paths of [100, 1_000, 10_000, 100_000]) {
+      const id = `cancel-list-${paths}`;
+      send({ type: 'listEntries', id, paths: Array(paths).fill({ path: '/usr/bin', list: true }) });
+      if (await atWork(id)) await cancel(id);
+      if (framesOf(id).length === 0) return;
+      assert.equal((await answered(l, id)).type, 'end', id);
+    }
+    assert.fail('every listing was answered');
+  }
   try {
     for (const [name, start] of Object.entries(running)) {
       start();
-      // The shell, and what runs in it.
-      assert.ok(await settle(async () => (await holders(look, remoteId)).length > 1, 20_000), `${name} runs`);
-      l.send({ type: 'close', id: `cancel-${name}` });
-      let left;
-      assert.ok(await settle(async () => { left = await holders(look, remoteId); return left.length === 0; }, 20_000), `${name} left ${JSON.stringify(left)}`);
-      assert.deepEqual(l.frames.filter((f) => f.id === `cancel-${name}`), [], name);
+      assert.ok(await atWork(`cancel-${name}`), `${name} runs`);
+      await cancel(`cancel-${name}`);
+      assert.deepEqual(framesOf(`cancel-${name}`), [], name);
     }
+    await cancelList();
   } finally {
     // A write killed hard leaves its staging file.
     await look(`rm -rf -- ${quote(dir)}; grep -lF ${text} /tmp/cc-write-* 2>/dev/null | while read -r f; do rm -f -- "$f"; done; :`);

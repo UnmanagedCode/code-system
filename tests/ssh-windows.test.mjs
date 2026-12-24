@@ -4,6 +4,7 @@
 // cmd.exe behind Win32-OpenSSH do to a command string, in front of a real bash. No
 // ssh and no docker. tests/ssh-windows-live.test.mjs asks a real host the same questions.
 
+import './privateTmp.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -331,17 +332,25 @@ const sshRecord = (id, loginShell) => record(id, {
 
 // Four remotes on one stub: a Windows host answering with Git Bash, one with no
 // stored fact, one that is not Windows, and a Windows host answering with cmd.exe.
-async function rig(t, { env = {}, ...host } = {}) {
+//
+// `through` is the text of a script the launcher has for its ssh, given the stub.
+async function rig(t, { through, env = {}, ...host } = {}) {
   const store = await tempStore();
   let l = null;
   // Ahead of the stub's own, which removes the folder this launcher's ssh writes in.
   t.after(async () => { l?.closeStdin(); await l?.exited; await store.cleanup(); });
   const stub = await stubWindowsSsh(t, host);
+  let ssh = stub.env;
+  if (through) {
+    const file = path.join(stub.dir, 'through');
+    await fs.writeFile(file, through(stub.cli[0]), { mode: 0o755 });
+    ssh = JSON.stringify([file]);
+  }
   await writeRecord(store.dir, sshRecord('yes', 'git-bash'));
   await writeRecord(store.dir, sshRecord('unset', undefined));
   await writeRecord(store.dir, sshRecord('no', 'posix'));
   await writeRecord(store.dir, sshRecord('cmd', 'cmd'));
-  l = new Launcher(['--kind', 'ssh'], { CODE_SYSTEM_STORE: store.dir, CODE_SYSTEM_SSH: stub.env, ...env });
+  l = new Launcher(['--kind', 'ssh'], { CODE_SYSTEM_STORE: store.dir, CODE_SYSTEM_SSH: ssh, ...env });
   await l.hello();
   return { l, stub, store };
 }
@@ -1034,13 +1043,9 @@ async function listed(l, id, remoteId, folder) {
 // no table of them, which fails exactly the listings that need it.
 for (const cmd of [false, true]) {
   test(`a listing of / has the drives on a host that may be Windows (${cmd ? 'cmd.exe' : 'Git Bash'})`, async (t) => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-windrives-'));
-    t.after(() => fs.rm(dir, { recursive: true, force: true }));
-    const stub = await stubWindowsSsh(t, { cmd });
-    const ssh = path.join(dir, 'ssh');
-    await fs.writeFile(ssh, `#!/bin/bash\ncase " $* " in *" ProxyCommand=false "*) ;; *) exec ${stub.cli[0]} "$@" ;; esac\n`
-      + `sed -u 's#/proc/mounts#/no-such-table#g' | ${stub.cli[0]} "$@"\n`, { mode: 0o755 });
-    const { l } = await rig(t, { env: { CODE_SYSTEM_SSH: JSON.stringify([ssh]) } });
+    const through = (ssh) => `#!/bin/bash\ncase " $* " in *" ProxyCommand=false "*) ;; *) exec ${ssh} "$@" ;; esac\n`
+      + `sed -u 's#/proc/mounts#/no-such-table#g' | ${ssh} "$@"\n`;
+    const { l } = await rig(t, { cmd, through });
     for (const remoteId of cmd ? ['cmd'] : ['yes', 'unset']) {
       const end = await listed(l, `root-${remoteId}`, remoteId, '/.');
       assert.deepEqual([end.type, end.code], ['error', 'EUNKNOWN'], JSON.stringify(end));
