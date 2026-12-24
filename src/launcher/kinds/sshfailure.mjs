@@ -18,11 +18,8 @@ export const SSH_ENV = 'CODE_SYSTEM_SSH';
 const ENV_EXEC_EXIT = 127;
 
 export const first = (s) => String(s ?? '').split('\n')[0].trim();
-// The WHOLE diagnostic, for the `stderr` a transport row reports to cc. ssh's
-// host-key refusal spans TWO lines and writes them with CRLF (measured), and the
-// first line alone is the less useful half — so these rows report all of it,
-// normalised. The streams reaching classifyFailure are already capped at 512
-// bytes by session.mjs and run.mjs, so there is no bound to add here.
+// The WHOLE diagnostic, for the `stderr` a row reports to cc: ssh's host-key refusal spans
+// two lines, in CRLF.
 export const allOf = (s) => String(s ?? '').replace(/\r/g, '').trim();
 
 export function destFor(config) {
@@ -60,9 +57,8 @@ const joinWrapped = (text) => text.replace(/(.)\n\x1b\[\d+;\d+H\1/g, '$1');
 // stderr, ahead of an auth refusal on the same dial (measured, CRLF).
 const KEY_RECORDED = /^Warning: Permanently added .+ to the list of known hosts\.$/;
 
-// ONE wording for a changed key, so `connect`'s throw and the exec path's
-// EUNKNOWN cannot drift. The banner's own `ssh-keygen -R` line names the exact
-// entry, but it falls past the classified head — so this names the shape.
+// The banner names the exact entry too, past the head `classifyFailure` gets, so this names
+// its shape.
 export function changedKeyMessage(config) {
   const host = String(config?.host ?? '');
   const entry = config?.port !== undefined ? `'[${host}]:${config.port}'` : host;
@@ -80,9 +76,8 @@ export function failureLine(stderr) {
 // `env` failing to exec the command opens stderr with this (GNU `env: 'x': No
 // such file or directory`, BusyBox `env: can't execute 'x': …`).
 const ENV_PREFIX = 'env: ';
-// GNU `env` follows its refusal with this second line when the command name
-// contains whitespace (measured, exit 127). The ONE trailing line the 127 arm
-// permits; any other second line is the command's own output.
+// GNU `env`'s second line when the command name contains whitespace: the one line that may
+// follow. Any other is the command's own output.
 const ENV_SHEBANG_HINT = 'env: use -[v]S to pass options in shebang lines';
 
 // What to fix when authentication is refused: the card's own credential when it
@@ -98,17 +93,13 @@ function authAdvice(config) {
 export const authRefusedText = (config, line) => `ssh could not authenticate to '${destFor(config)}' — the host is reachable`
   + ` but this provider was refused. ${authAdvice(config)}: ${line}`;
 
-// THE TRANSPORT'S OWN ERROR VOCABULARY, read once. An unreachable host
-// cannot be caught by remotes.mjs — the store record exists, so the lookup
-// succeeds and the failure appears only as a non-zero exit of ssh.
+// What a failed ssh means, as an error for cc; null when the failure is the command's own.
+// The rows, and what a command can still forge: docs/protocol.md, "How an ssh failure
+// becomes a code".
 //
-// EVERY ROW IS GUARDED ON AN EMPTY STDOUT PLUS ssh's OWN WORDING, ANCHORED,
-// because EXIT 255 ON ITS OWN CLASSIFIES NOTHING: ssh forwards a remote
-// command's exit status verbatim, so a command may itself exit 255
-// (measured). A wording that opens the stream is matched with `startsWith`, any
-// other on whichever line it stands (`lineOf`). The measurements live in
-// .wiki/gotchas/ssh-controlmaster-transport.md, the contract and the
-// residual limitation in docs/protocol.md.
+// EXIT 255 ON ITS OWN CLASSIFIES NOTHING: ssh forwards a command's exit status, which may be
+// 255. So every row wants ssh's own words and an empty stdout. A wording that opens the
+// stream is matched with `startsWith`, any other on whichever line it stands (`lineOf`).
 export function classifyFailure(config, { code, stdout = '', stderr = '', stderrTail = '', terminal = false, loginShell, started }) {
   const host = String(config?.host ?? '');
   const dest = destFor(config);
@@ -154,8 +145,7 @@ export function classifyFailure(config, { code, stdout = '', stderr = '', stderr
     if (ptyLine) {
       return { code: 'EPTY', message: `'${dest}' refused this provider a terminal: ${ptyLine}`, stderr: allOf(stderr) };
     }
-    // OUR ACCESS FAILING IS NOT THE REMOTE BEING ABSENT, so never
-    // ENOREMOTE: that would send a user to rebuild a host that is fine.
+    // Never ENOREMOTE: that would send a user to rebuild a host that is fine.
     const authLine = lineOf(stderr, LOGIN_REFUSED);
     if (authLine) {
       return {
@@ -164,19 +154,10 @@ export function classifyFailure(config, { code, stdout = '', stderr = '', stderr
         stderr: allOf(stderr),
       };
     }
-    // THE known_hosts POLICY, surfacing. `accept-new` records an unknown
-    // key, so the one refusal it makes is a CHANGED key — matched on the
-    // banner's opening, because the classic wording is past the head.
     if (lineOf(stderr, HOSTKEY_CHANGED)) {
       return { code: 'EUNKNOWN', message: changedKeyMessage(config), stderr: allOf(stderr) };
     }
-    // An UNKNOWN key refused: strict checking the operator forced through
-    // CODE_SYSTEM_SSH (their options precede ours, and ssh keeps the first
-    // value). Both measured shapes are accepted: `Host key verification
-    // failed.` alone (`ask`), and the same line preceded by `No ED25519
-    // host key is known for <ip> and you have requested strict checking.`
-    // with both lines in CRLF (`yes`). The MATCHED line is what the message
-    // quotes — stderr's first line is the less diagnostic half here.
+    // An UNKNOWN key refused: strict checking the operator forced through CODE_SYSTEM_SSH.
     const hostkeyLine = lineOf(stderr, HOSTKEY_FAILED);
     if (hostkeyLine) {
       return {
@@ -190,17 +171,10 @@ export function classifyFailure(config, { code, stdout = '', stderr = '', stderr
     }
   }
 
-  // §5's "a command that never started is an `error` frame, not an `exit`
-  // frame", in TWO arms that each need their own code AND their own bytes,
-  // so a command's own 125/127 is not read as ours:
-  //  - the trampoline refusing the cwd: OUR marker opens stderr at our own
-  //    exit code, so a nested `env` emitting 125 can no longer pass;
-  //  - `env` failing to exec: exit 127 and a stderr opening `env: ` that is
-  //    a SINGLE line (plus GNU's whitespace hint), so a chatty command's
-  //    own 127 cannot.
-  // Both are printed behind the start mark, and what cmd.exe says never is.
-  // What stays unseparable is a command whose only act is a nested failing
-  // `env`: it prints those same bytes at 127 (docs/protocol.md).
+  // A command that never started is an `error` frame (§5). Each arm needs its own code AND
+  // its own bytes, so a command's own 125 or 127 is not read as ours:
+  //  - the cwd: OUR marker opens stderr;
+  //  - `env` could not exec: a stderr that is its one line, plus GNU's hint.
   if (stdout === '') {
     // THE LOGIN SHELL IS cmd.exe and ran nothing of ours: the guard's answer, and
     // the starter's when there is no Git Bash to run. `reason` is for the
@@ -220,6 +194,5 @@ export function classifyFailure(config, { code, stdout = '', stderr = '', stderr
     }
   }
 
-  // The common case by far: the failure is the command's own.
   return null;
 }

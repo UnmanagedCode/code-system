@@ -141,22 +141,13 @@ export function createSshTransport({ cli, env = process.env } = {}) {
   return {
     kind: 'ssh',
 
-    // FINAL, not "until this card". Advertising `true` obliges SIGNAL FIDELITY
-    // (§5: "delivers exactly that signal"), i.e. a whole `Transport.signal`
-    // seam relaying into the far host — for a capability whose only consumer at
-    // the pin is one call site meaning "kill the command". `false` costs
-    // nothing: the core sets `descendantsMaySurvive: true` on every exit it
-    // terminated and `reap` SIGKILLs the far-side subtree anyway. The argument
-    // is docker's, and lives once at kinds/docker.mjs → processGroupSignal.
+    // The argument is docker's: kinds/docker.mjs → processGroupSignal.
     processGroupSignal: false,
 
-    // ALWAYS TRUE, never derived from store contents: cc memoises the handshake
-    // per connection generation, so a capability that flapped as remotes were
-    // added would be memoised wrong. One row serves every host.
+    // Never derived from store contents: cc memoises the handshake per connection generation.
     remotes: true,
 
-    // ALWAYS TRUE, with the per-remote answer in the frame. The argument is
-    // docker's, and lives once at kinds/docker.mjs → remoteDescriptors.
+    // The per-remote answer is in the frame: kinds/docker.mjs → remoteDescriptors.
     remoteDescriptors: true,
 
     askHost,
@@ -215,15 +206,9 @@ export function createSshTransport({ cli, env = process.env } = {}) {
       };
     },
 
-    // PURE. No I/O and no spawning — the core spawns what this returns, which
-    // is what makes the whole argv assertable with no ssh present.
-    //
-    // `master: 'no'` ON EVERY OPERATION, AND THAT IS WHAT KEEPS THIS PURE.
-    // `no` means "use a master if one exists, never create one" — so this path
-    // multiplexes when it can, connects normally when it cannot, and needs no
-    // control directory. `auto` would have to BIND one, and nothing here may
-    // create it, because this function is pure. Measurements, with controls, in
-    // .wiki/gotchas/ssh-controlmaster-transport.md §4-§5.
+    // PURE, so the whole argv is assertable with no ssh present. `master: 'no'` uses a master
+    // if there is one and never creates one, so nothing here needs the control directory
+    // (docs/architecture.md, "Who carries which `ControlMaster`").
     spawnPlan(config, req) {
       const dest = destFor(config);
       const controlPath = controlPathFor(config);
@@ -233,40 +218,21 @@ export function createSshTransport({ cli, env = process.env } = {}) {
         ? [SHELL_INTERPRETER, '-lc', req.shell]
         : [String(req.argv?.[0]), ...(req.argv ?? []).slice(1)];
 
-      // THE INHERIT BRANCH MUST NOT CALL `execEnv`, and this is a trap rather
-      // than a style choice. Its signature is
-      // `execEnv(frameEnv, remoteId, base = process.env)` (kinds/config.mjs).
-      // This kind is always `remotes:true`, so `remoteId` is always set, so
-      // `execEnv(null, id)` returns `{...process.env, CC_REMOTE}` — it would
-      // ship THE LAUNCHER's whole environment across the wire, destroying §7's
-      // promise that an absent `env` means the far side's own PATH and
-      // toolchain, and breaking every fileops script and the baseline probe.
-      // `docker` avoids it the same way: by not calling it on that branch.
+      // THE INHERIT BRANCH MUST NOT CALL `execEnv`: its base is the launcher's own
+      // environment, which would replace the far side's PATH and toolchain (§7).
       const assignments = req.env === null
         ? [
             ...(req.remoteId !== null ? [`CC_REMOTE=${req.remoteId}`] : []),
             `${TOKEN_VAR}=${req.token}`,
           ]
-        // REPLACE, exactly as posix_spawn does (§5's `env` row). `{}` as the
-        // base so the launcher's environment cannot leak even if this branch
-        // were ever reached with a null frameEnv. CC_REMOTE is overlaid AFTER
-        // the replacement, so the provider's binding beats a frame-supplied one.
+        // REPLACE (§5's `env` row), with `{}` as the base so the launcher's environment cannot
+        // leak. The provider's binding beats a frame-supplied one.
         : Object.entries({ ...execEnv(req.env, req.remoteId, {}), [TOKEN_VAR]: req.token })
           .map(([k, v]) => `${k}=${v}`);
 
-      // TERMINATOR 2 — `env`'s own option section. Frame-supplied env KEYS
-      // are arbitrary strings and `env` reads leading-`-` operands as ITS OWN
-      // options until the first non-option operand: measured for docker,
-      // `env -i '--chdir=/tmp' PATH=/usr/bin pwd` runs at /tmp and
-      // `--argv0=EVIL` spoofs `$0`. NEEDED IN BOTH ENV BRANCHES — on the
-      // inherit branch the assignments are ours, but `command[0]` is the
-      // FRAME's argv[0] and may start with `-`.
-      //
-      // The nonce and `<dir>` are positional parameters of the script and never
-      // begin with `-` (see `cdOperand`), and it `shift`s them off before
-      // `env` sees its arguments, so neither is part of `env`'s option
-      // section. The script's `cd` replaces docker's `-w`, which has no ssh
-      // equivalent.
+      // `--` ENDS `env`'s OWN OPTIONS, in both branches: a frame's env key or argv[0] may
+      // start with `-`. The nonce and `<dir>` never do (`cdOperand`), and the script takes
+      // them off before `env` sees its arguments.
       const { command: remote, stdinHead } = execDelivery([
         req.nonce,
         cdOperand(req.cwd),
@@ -282,37 +248,22 @@ export function createSshTransport({ cli, env = process.env } = {}) {
           ...argv0.slice(1),
           ...sshBaseArgs(controlPath, { master: 'no', config }),
           ...auth.args,
-          // TERMINATOR 1 — ssh's option section. Measured: WITH it, a
-          // leading-dash host is refused by ssh itself (`hostname contains
-          // invalid characters`); WITHOUT it, `-badhost true` makes ssh read
-          // `-b` as an option, swallow `adhost`, and take the COMMAND as the
-          // hostname (`ssh: Could not resolve hostname true`). Both exit 255,
-          // which is why the pinning test asserts THIS argv and not stderr.
+          // `--` ENDS ssh's OPTIONS: without it `-badhost` is read as some, and the COMMAND as the
+          // hostname.
           '--',
           dest,
-          // ONE element: ssh joins everything after the destination with spaces
-          // and the remote login shell re-parses it, so a command split across
-          // elements loses its quoting (measured).
+          // ONE element: the far login shell parses it again (sshcommand.mjs).
           remote,
         ],
-        // `cwd` UNSET: the frame's cwd rides in the remote command, not as the
-        // host client's working directory (see SpawnPlan's typedef).
-        // `env` is set ONLY for a password remote: it carries the password.
+        // No `cwd`: the frame's is in the remote command. `env` carries a password, if any.
         env: auth.env,
-        // NOT detached. session.#terminate reads `detached` as "a group kill
-        // reached the far side"; for ssh it did not — the remote command is not
-        // our OS descendant at all — so claiming it would make every terminated
-        // exec falsely omit `descendantsMaySurvive`.
+        // NOT detached: a group kill here does not reach the far side, and saying it did would
+        // take `descendantsMaySurvive` off every exec we end.
         detached: false,
         client: true,
         marked: true,
         ...(stdinHead ? { stdinHead } : {}),
       };
-      // `stdinMode` needs nothing here: the core opens ssh's stdin. With no
-      // `stdinHead`, 'ignore' gives ssh a closed stdin and 'pipe' an open one.
-      // With one, ssh always gets a pipe: the head, then writeFile's base64
-      // payload if there is one, then the end unless the pipe is to stay open.
-      // Either way it cannot eat the launcher's frame stream. No `-n`, no `-i`.
     },
 
     // ONE CONNECTION FOR ALL FILE SHELLS OF A POOL, never the one commands and
@@ -428,18 +379,12 @@ export function createSshTransport({ cli, env = process.env } = {}) {
       };
     },
 
-    // TIER 1 of the two-tier baseline probe: it reads a HOST-SIDE artifact —
-    // the ControlPath socket — and never makes a round trip INTO the target,
-    // because this runs on every card render.
-    //
-    // IT NEVER CONNECTS. `-O check` asks the socket and nothing else, so a card
-    // render cannot side-effect a connection into existence.
+    // `-O check` asks the local socket and nothing else: this runs on every card render, so it
+    // makes no round trip and never connects.
     async reachability(config) {
       const dest = destFor(config);
-      // `fingerprint` MUST be null on every non-connected answer:
-      // baseline.mjs's needsProbe treats a falsy fingerprint as "probe again",
-      // so a non-null one here would cache a stale verdict against a host we
-      // could not reach.
+      // A null `fingerprint` makes `needsProbe` probe again; any other would cache a stale
+      // verdict.
       const no = (detail) => ({ connected: false, detail, fingerprint: null });
 
       let controlPath;
@@ -459,17 +404,12 @@ export function createSshTransport({ cli, env = process.env } = {}) {
           + ` — the control socket is '${controlPath}' (${SSH_ENV} sets the ssh invocation)`);
       }
 
-      // THE FINGERPRINT RECIPE IS THE ONE ALREADY LOCKED at
-      // .wiki/gotchas/baseline-probe-two-tier.md: the config hash plus the
-      // socket's inode and ctime. A new master means a new socket means a new
-      // inode, which is exactly the property needsProbe needs — and it is NOT
-      // parsed out of `Master running (pid=…)`, which would never move across a
-      // reconnect that reused a pid.
+      // A new master is a new socket, so a new inode (docs/architecture.md, "`reachability`
+      // never connects").
       let st;
       try { st = await fs.stat(controlPath); }
       catch (e) {
-        // `-O check` said yes and the socket is not there. Claiming connected
-        // without a fingerprint would cache a verdict keyed on nothing.
+        // A fingerprint keyed on nothing would cache a verdict nobody can justify.
         return no(`ssh reports a master for '${dest}' but its control socket '${controlPath}'`
           + ` cannot be read: ${e instanceof Error ? e.message : String(e)}`);
       }
@@ -495,10 +435,8 @@ export function createSshTransport({ cli, env = process.env } = {}) {
 
     async disconnect(config) { await closeMaster(argv0, config, controlPathFor(config), env); },
 
-    // PROTOCOL MUST 3. A remote command is not the ssh client's OS descendant:
-    // killing the local slave leaves the remote process running, so the kill
-    // has to be relayed to the far side. Same token scan `docker` uses, from
-    // the same module (kinds/reapscript.mjs).
+    // PROTOCOL MUST 3: killing the local client leaves the far command running, so the kill
+    // has to be relayed to the far side.
     async reap(config, handle) {
       const dest = destFor(config);
       if (!dest || !handle?.token) return 0;

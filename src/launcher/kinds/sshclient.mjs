@@ -57,19 +57,15 @@ const CHECK_TIMEOUT_MS = 5_000;
 // returns as soon as authentication succeeds, so there is no polling loop.
 const CONNECT_TIMEOUT_MS = 15_000;
 
-// Seconds, for ssh's own ConnectTimeout. Half of criterion 10: nothing waits on
-// TCP past this, so an unreachable host answers ENOREMOTE in seconds rather
-// than hanging past cc's deadline.
+// Seconds, for ssh's own ConnectTimeout: an unreachable host answers inside cc's deadline.
 const CONNECT_TIMEOUT_S = 5;
 
 // A FINITE idle expiry, so a master orphaned by a crashed launcher reaps
 // itself. `yes` or `0` would persist for ever.
 const CONTROL_PERSIST = '600';
 
-// Linux `sun_path` is 108 bytes including the NUL, so 107 are usable. We refuse
-// well inside it: a truncated socket path is a DIFFERENT socket for the
-// launcher than for the backend, which is the one thing the no-IPC design
-// cannot tolerate.
+// Linux takes 107 bytes. A truncated socket path would be a DIFFERENT socket for the
+// launcher than for the backend, so past this it is refused.
 export const CONTROL_PATH_MAX = 100;
 
 /**
@@ -100,20 +96,13 @@ export function identityHash(config) {
 }
 
 /**
- * THE ONE SOURCE OF TRUTH for where a remote's master socket lives, so the
- * launcher and the backend compute the same path from the same config with no
- * message between them.
+ * Where a remote's shared connection has its socket: the same for the launcher and the
+ * backend, from the same config, with no message between them. Keyed on the connection's
+ * identity and not on `remoteId`, so an edited `host` never reuses a live master
+ * (docs/architecture.md, "The ControlPath formula").
  *
- * KEYED ON THE RESOLVED CONNECTION IDENTITY (user, host, port, credential), NOT ON `remoteId`.
- * Two remoteIds naming the same target share one master, which is what "one
- * ControlMaster per remote" means once the remote is understood as the target
- * rather than the record. More importantly, editing a remote's `host` yields a
- * DIFFERENT socket, so a live master is never silently reused against a host it
- * was not opened to; the old one expires on ControlPersist.
- *
- * @throws when TMPDIR pushes the result past the socket ceiling. NEVER a silent
- *   fallback to a second formula — that would hand the launcher and the backend
- *   two different paths and break the no-IPC agreement invisibly.
+ * @throws when TMPDIR makes the path too long. NEVER a second formula, which would give
+ *   the two processes two paths.
  */
 export function controlPathFor(config) {
   return requireFits(path.join(controlDir(), identityHash(config)));
@@ -130,17 +119,11 @@ export function requireFits(p) {
 }
 
 /**
- * Create the control directory, refusing one we cannot trust. Called ONLY where a
- * socket is bound: `connect` and the opening of a file shell. Never from the factory and
- * never from `spawnPlan`: the handshake must be a pure function of the launch
- * argv (.wiki/gotchas/active-registration.md) and `spawnPlan` must be pure
- * (kinds/index.mjs), and MEASUREMENT is what makes that affordable —
- * `ControlMaster=no` uses an existing master, never binds one, and runs fine
- * with no directory at all.
+ * Create the control directory, refusing one we cannot trust. Called ONLY where a socket is
+ * bound: the factory must do no I/O and `spawnPlan` is pure.
  *
- * An existing directory with the wrong owner or mode is REFUSED, not repaired:
- * on a world-writable /tmp that shape is suspicious, and chmod-ing it would
- * paper over exactly the hijack the mode is there to prevent.
+ * One with the wrong owner or mode is REFUSED, not repaired: another local user may have
+ * put a socket of theirs in it.
  */
 export async function ensureControlDir() {
   const dir = controlDir();
@@ -160,40 +143,19 @@ export async function ensureControlDir() {
 }
 
 /**
- * The option block EVERY invocation shares, so no call site can drift from
- * another. `master` is the only thing that varies.
+ * The option block EVERY invocation shares, so no call site can drift from another. The
+ * measurements are in .wiki/gotchas/ssh-controlmaster-transport.md §6-§8 and §13.
  *
- * Three of these are easy to get wrong, so each says what it prevents. The
- * measurements are all in .wiki/gotchas/ssh-controlmaster-transport.md §6-§8;
- * the user-facing policy is docs/features.md.
- *
- * NO `-M` ANYWHERE: appended after `-o ControlMaster=yes` it yields an
- * EFFECTIVE `ask`, which `BatchMode=yes` cannot answer. One mechanism only,
- * from one builder.
- *
- * `StrictHostKeyChecking=accept-new` AND NO `UserKnownHostsFile`: that is THE
- * known_hosts POLICY. An unknown host key is accepted on first use and recorded
- * in the operator's own known_hosts (whichever file their config names; keyed
- * `[host]:port` on a non-22 port), so later dials verify against it; a CHANGED
- * key is refused, with no prompt on either credential path. Being on the command
- * line it beats a `StrictHostKeyChecking` in `~/.ssh/config`; options in
- * `CODE_SYSTEM_SSH` precede ours and win, which is how an operator keeps strict
- * checking.
- *
- * `-T` IS LOAD-BEARING: we honour the operator's ssh config, so a `RequestTTY
- * force` in it would give us a pty, and a pty's CR translation corrupts
- * fileops' `CCSTAT` header parse (src/launcher/fileops.mjs). Only a TERMINAL
- * (`ptyPlan`) passes `tty: true`, for `-tt`: a tty forced although the client's
- * own stdin is the helper's pty, not a terminal ssh was started from.
- *
- * NO CONFIG VALUE EVER BECOMES AN `-o`. Every value here is a provider-owned
- * constant or the provider-computed ControlPath. Config values reach
- * argv only as a flag's optarg: `identityFile` as `-i`'s in `sshAuth` (already
- * required absolute) and `port` as `-p`'s here (already a validated integer).
- *
- * `BatchMode` IS THE ONE OPTION A CREDENTIAL CHANGES: `yes` disables password
- * prompts, askpass included (measured, .wiki/gotchas/ssh-controlmaster-transport.md
- * §13), so only a password remote gets `no`. This is the one place it is emitted.
+ * - `StrictHostKeyChecking=accept-new` and no `UserKnownHostsFile` is THE known_hosts
+ *   POLICY (docs/features.md). It beats `~/.ssh/config`; options in `CODE_SYSTEM_SSH`
+ *   precede ours and win, which is how an operator keeps strict checking.
+ * - `-T` IS LOAD-BEARING: a `RequestTTY force` in the operator's config would give a pty,
+ *   whose CR translation corrupts what fileops parses. Only a terminal passes `tty`, for
+ *   `-tt`: a tty forced although the client's own stdin is the helper's pty.
+ * - NO `-M`: after `-o ControlMaster=yes` it yields an effective `ask`.
+ * - NO CONFIG VALUE EVER BECOMES AN `-o`: `port` is `-p`'s optarg and `identityFile`
+ *   `-i`'s (`sshAuth`), both validated.
+ * - `BatchMode=yes` disables askpass too, so only a password remote gets `no`.
  *
  * @param {'no'|'yes'} master
  * @param {object} [config] the remote's stored config
@@ -247,29 +209,13 @@ export function sshAuth(config, baseEnv = process.env) {
 }
 
 /**
- * The single funnel for every ssh invocation this module makes. Bounded, and
- * never rejects for a non-zero exit: the caller reads `code`/`stderr`.
+ * One ssh, run to its end and bounded. Never rejects for a non-zero exit: the caller reads
+ * `code` and `stderr`.
  *
- * `signal` IS SEPARATE FROM `code` ON PURPOSE, and it is the difference between
- * "ssh answered no" and "ssh never got to answer". A child that dies by signal
- * reports `code === null`, and this function's OWN timeout is implemented as a
- * group SIGKILL — so without this field a timed-out invocation is
- * indistinguishable from a clean exit 1, and `connect`'s reclaim would unlink a
- * LIVE master's socket on a check that never completed.
- *
- * `code ?? 1` stays, and the three callers that live with it do NOT all read a
- * signalled invocation the same way:
- *
- * - `reachability` and `reap` get their ordinary negative — "not connected",
- *   "could not prove the relay" — which is the safe reading for each.
- * - `disconnect` THROWS. A signalled `-O exit` carries no cold-shape prefix on
- *   stderr (empty, when the kill lands before ssh writes), so it matches
- *   neither the exit-0 return nor the `NO_CONTROL_SOCKET` one and reports
- *   `exit 1`. That is correct, not a gap: a disconnect that was killed closed
- *   nothing, and "already closed" would be a claim it cannot make.
- *
- * `connect` is the one caller that must not collapse it at all, and it is the
- * only one that reads `signal`.
+ * `signal` IS SEPARATE FROM `code`: it tells "ssh answered no" from "ssh never got to
+ * answer". The timeout is a group SIGKILL, and a check that timed out must not read as "no
+ * master" (`openMaster`). `reachability` and `reap` may read both as their ordinary
+ * negative, and `closeMaster` throws for both.
  *
  * `abort` kills it as the timeout does: its caller is going away. `timedOut` is true for
  * the timeout alone. `input` is all its stdin gets; without it there is none.
@@ -331,13 +277,9 @@ export function runSsh(cli, args, { timeoutMs, env, abort, input }) {
 }
 
 /**
- * THE ONE `-O check` INVOCATION. `reachability` and `connect` must ask the
- * socket the SAME way, or the probe and the connect path could disagree about
- * the same master — and `connect`'s decision to reclaim a stale ControlPath
- * rests on this answering exactly as the probe does.
- *
- * Returns the RAW result: each caller owns its own interpretation of a non-zero
- * exit (`reachability` words it for a card, `connect` reads it as "no master").
+ * THE ONE `-O check` INVOCATION, so that `reachability` and `openMaster` cannot disagree
+ * about the same master. Returns the raw result: each caller reads a non-zero exit its own
+ * way.
  */
 export function checkMaster(cli, controlPath, config, env, { timeoutMs = CHECK_TIMEOUT_MS, abort } = {}) {
   const auth = sshAuth(config, env);
@@ -378,49 +320,16 @@ async function requireUsableKeyFile(file) {
   catch (e) { throw new Error(`the private key file '${file}' cannot be read: ${e?.code ?? e}`); }
 }
 
-// ssh's own wordings, MEASURED against OpenSSH_10.0p2. Every one of these is
-// exit 255, which is why the text is what classifies and the code never can:
-// a missing control socket, an unreachable host, a bad hostname and a remote
-// command that itself exits 255 are all exit 255.
 const NO_CONTROL_SOCKET = 'Control socket connect(';
-// MEASURED, and it is the whole reason exit 0 could not be trusted: a second
-// `ControlMaster=yes` against an EXISTING ControlPath does not fail. ssh prints
-// this, disables multiplexing, connects normally and EXITS 0 — leaving a
-// background `ssh -N` that owns no socket and that `-f` has already daemonised
-// out of our process group. (rig RESULTS §C2, OpenSSH_10.0p2.)
-//
-// NOTHING IN OUR ARGV BOUNDS THAT SURVIVOR. `ControlPersist` governs how long a
-// MASTER lingers idle, and this one is not a master — it is an ordinary client
-// that lost its multiplexing. It lives until the connection drops or someone
-// kills it. Its actual lifetime is UNMEASURED; the fix is not to bound it but
-// not to create it.
-//
-// Matched as a WHOLE LINE (`^…$` under /m), not as a substring. A line match is
-// safe HERE where a loose one is not in `classifyFailure`: `-N` carries no
-// remote command, so nothing but ssh writes to this stream.
-//
-// THE LINE IS CRLF-TERMINATED (measured, `od -c`), and the anchoring survives
-// that without help: ECMAScript counts `\r` as a LineTerminator, so `$` under
-// /m matches before it exactly as it does before `\n`. Verified both ways, and
-// the stub feeds the guard the real CRLF bytes. `allOf` is applied for
-// consistency with this module's other stderr readers and for nothing else — it
-// is NOT what makes this fire, nor what the refusal quotes (that is `first`).
-// What would break is dropping /m for a whole-string anchor: that one really
-// does need the CR gone.
+// ssh's words for a `ControlMaster=yes` against a ControlPath that is taken: it connects
+// without multiplexing and EXITS 0, leaving a background `ssh -N` that owns no socket and
+// that nothing of ours ends (OpenSSH_10.0p2). A whole line, ended by CRLF, which `$` under
+// /m matches before.
 const SOCKET_TAKEN = /^ControlSocket .+ already exists, disabling multiplexing$/m;
 
-// THE DEDICATED MASTER. `-N` (no remote command) + `-f` (background only
-// AFTER authentication succeeds), so success is bounded by ConnectTimeout
-// with no polling loop — and then it PROVES itself rather than trusting
-// exit 0.
-//
-// IT IS IDEMPOTENT, and that is not free: a `ControlMaster=yes` over a LIVE
-// ControlPath does NOT fail. ssh says `ControlSocket … already exists,
-// disabling multiplexing`, connects normally and EXITS 0 — so the far side
-// authenticates again and the backgrounded `ssh -N` owns no socket, while a
-// trailing `-O check` inspects the ORIGINAL master and reports success.
-// Hence the pre-check below: the only way not to spawn that is not to spawn
-// it. (.wiki/gotchas/ssh-controlmaster-transport.md)
+// Open a master at `controlPath`, or find the one that is up. `-N -f`: ssh goes to the
+// background only AFTER authentication succeeds, so there is no polling loop. Why each step
+// is there: docs/architecture.md, "`connect` is IDEMPOTENT" and what follows it.
 //
 // The caller has made sure of the control directory. A failure of ssh's own carries its
 // `stderr` and `exitCode`.
@@ -433,17 +342,8 @@ export async function openMaster(cli, config, controlPath, { env, extra = [], si
 
   // ── (a) IS ONE ALREADY LIVE? ────────────────────────────────────
   const pre = await checkMaster(cli, controlPath, config, env, { abort: signal });
-  // A CHECK THAT DID NOT COMPLETE IS NOT A "NO". Any non-zero exit below is
-  // read as "no master" and licenses the unlink at (b) — so a check that
-  // could not run, or that was KILLED BEFORE IT ANSWERED, must never reach
-  // it: unlinking then would orphan a live master and re-authenticate,
-  // which is the very pair of legs this method exists to prevent.
-  //
-  // `signal` is the load-bearing half. `runSsh` collapses a signal death to
-  // `code: 1` for its other callers, and its own timeout kills the group —
-  // so a pre-check that merely TIMED OUT against a healthy master arrives
-  // here indistinguishable from a clean "no master" unless the signal is
-  // read. The ControlPath is left exactly as it was found.
+  // A CHECK THAT DID NOT COMPLETE IS NOT A "NO", which would license the unlink below and
+  // orphan a live master. A timeout arrives here as a `signal`.
   if (pre.error || pre.code === null || pre.signal !== null) {
     const why = pre.error?.message
       ?? (pre.signal ? `it was killed by ${pre.signal} before answering`
@@ -453,29 +353,13 @@ export async function openMaster(cli, config, controlPath, { env, extra = [], si
       + ` (override the ssh invocation with ${SSH_ENV})`);
   }
   if (pre.code === 0) {
-    // IDEMPOTENT. Nothing is spawned and nothing authenticates — the master
-    // that is already there IS the requested state, exactly as "already
-    // closed" is `disconnect`'s.
+    // Nothing is spawned and nothing authenticates.
     return { controlPath, detail: first(pre.stderr) };
   }
 
   // ── (b) NOT LIVE. CLEAR A DEAD SOCKET OUT OF THE WAY ────────────
-  // ssh unlinks its socket on `-O exit` but NOT when the master dies, so a
-  // SIGKILL or a reboot leaves the file behind. `connect` reclaims it: this
-  // is the only path out, because `disconnect` reads every cold shape as
-  // "already disconnected" and never clears stray files. The path is ours
-  // and nothing else's — inside the 0700 directory just ensured — and (a)
-  // has just proved nothing is listening on it. A directory here fails with
-  // EISDIR and is reported with its errno; there is no recursive delete.
-  //
-  // ON EVERY PATH THAT REACHES (c) THE CONTROLPATH IS NOW ABSENT — that is
-  // the precondition (d)'s proof rests on. The errno branch does not reach
-  // (c) at all; it throws, and leaves whatever it found in place.
-  //
-  // It also makes failure self-healing, in the shape that matters: a
-  // `connect` that died leaving a DEAD socket is reclaimed here by the next
-  // one. (A failure that left a LIVE master is healed at (a) instead — the
-  // next `connect` reuses it and returns.)
+  // ssh leaves its socket behind when the master is killed. The path is ours alone, and (a)
+  // has proved that nothing listens on it. From here on it is ABSENT, which (d) rests on.
   try { await fs.unlink(controlPath); }
   catch (e) {
     if (e?.code !== 'ENOENT') {
@@ -500,30 +384,11 @@ export async function openMaster(cli, config, controlPath, { env, extra = [], si
   }
 
   // ── (d) PROVE THE MASTER **THIS CALL** IS RESPONSIBLE FOR ───────
-  // The criterion is not "does A master answer at this path" — that is what
-  // let a degraded call report the original master's health as its own. It
-  // is "did THIS call put one there", as two facts: ssh did not announce the
-  // degrade, and a socket exists now that did not exist a moment ago —
-  // guaranteed by (b), which leaves the path absent either way.
+  // Not "does A master answer here" but "did this call put one there": ssh did not announce
+  // that it was too late, and there is a socket where (b) left none.
   //
-  // WHAT IT GUARANTEES: a redundant or degraded master cannot report
-  // success, and neither can an exit 0 that created nothing.
-  //
-  // WHAT IT DOES NOT GUARANTEE: a concurrent `connect()` FROM ANOTHER
-  // PROCESS can bind at any point from (b) until (d)'s `lstat` — not merely
-  // until (c) — and a socket that appears in that whole window passes the
-  // `lstat` and the check identically. Nothing in `-O check`'s output
-  // identifies the owner: `Master running (pid=…)` is the MASTER's pid,
-  // which we never learn because `-f` daemonises it. So the loser of that
-  // race is caught only by the WORDING below — which holds for stock ssh
-  // and is what the fixture measures, but is not a proof: an operator
-  // wrapper that rewrites stderr, or a future OpenSSH rewording, and the
-  // loser reports a success it did not earn. Closing this properly needs a
-  // mechanism this module does not have.
-  //
-  // No in-process lock is taken: connect state lives in the socket, not in
-  // memory (see the header of ssh.mjs), and a lock would not cover two
-  // processes anyway.
+  // Another PROCESS can still bind it between (b) and here. That is told by ssh's words
+  // alone, as `-O check` does not say whose master answers.
   if (SOCKET_TAKEN.test(allOf(res.stderr))) {
     throw new Error(`ssh did not open the master to '${dest}': something else took the control`
       + ` socket '${controlPath}' first, so this connection degraded to no multiplexing`
@@ -536,9 +401,7 @@ export async function openMaster(cli, config, controlPath, { env, extra = [], si
   }
   const check = await checkMaster(cli, controlPath, config, env, { abort: signal });
   if (check.code !== 0 || check.signal !== null) {
-    // `exit ${code}` is the LAST resort, and it must not render `exit null`:
-    // a check that could not run has no exit status to report, so say what
-    // actually happened to it.
+    // A check that could not run has no exit status to report.
     const why = first(check.stderr) || check.error?.message
       || (check.signal ? `it was killed by ${check.signal} before answering`
         : `exit ${check.code}`);
@@ -548,9 +411,7 @@ export async function openMaster(cli, config, controlPath, { env, extra = [], si
   return { controlPath, detail: first(check.stderr) };
 }
 
-// IDEMPOTENT: "already closed" IS the requested state, and the measured wording for it
-// is exit 255 with `Control socket connect(…): No such file or directory`. The
-// fixture's own teardown depends on that.
+// Already closed is no failure: ssh says so with exit 255 and `NO_CONTROL_SOCKET`.
 export async function closeMaster(cli, config, controlPath, env) {
   const dest = destFor(config);
   const auth = sshAuth(config, env);
