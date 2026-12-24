@@ -38,13 +38,14 @@ const ROOT_REQUEST = 'L/.';
 // - A start named "." is one to list (`-prune` stops at any other), so `x/.` is looked
 //   up as `x/`.
 // - `M`: `many` counts a pattern that matches nothing as one entry, and has three.
+// - `exec` in a substitution saves bash a process.
 // - A `find` that did not run, or was ended by a signal, says nothing: that is `bad`.
 const SORT = `many() {
   d=$1; set -- "$d"/*
   [ $# -gt "$M" ] || { set -- "$@" "$d"/.[!.]* "$d"/..?*; [ $# -gt "$M" ]; }
 }
 ran() { [ "$r" -le 1 ] || bad="find ended with status $r: $e"; }
-fails() { e=$(LC_ALL=C find "$@" 2>&1 >/dev/null); r=$?; ran; [ "$r" != 0 ]; }
+fails() { e=$(LC_ALL=C exec find "$@" 2>&1 >/dev/null); r=$?; ran; [ "$r" != 0 ]; }
 n=$# bad= add=
 while [ "$n" -gt 0 ]; do
   a=$1; p=\${a#?}; shift; n=$((n-1))

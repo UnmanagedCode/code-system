@@ -1275,7 +1275,7 @@ the script reading exactly its bytes:
 
 | Mode | Script |
 |---|---|
-| `atomic` | `mkdir -p` the parent if missing, decode to `<path>.<pid>.<seq>.tmp`, read the line behind the payload, `chmod`, `mv -f` over — the rename is what makes `mode` **preserving** |
+| `atomic` | `mkdir -p` the parent if missing, decode to `<path>.<pid>.<seq>.tmp`, read the line behind the payload, `chmod`, `mv -f` over — the rename is what makes `mode` **preserving**. For mode 0644 a `umask` around the decoder replaces `chmod`: in a folder with a default ACL such a file gets what the folder's rule gives. Every other mode is exact |
 | `exclusive` | `set -C` (noclobber) around the redirect, so the create is atomic (a pre-check gives the common case a clean `EEXIST` first); check the size; delete the file it created if the decode or the check fails |
 | plain | decode to `/tmp/cc-write-<random>` (mode 0600), check the size, `cat` over the target, delete the temp file. Writing over the target keeps its mode, inode and symlink, as `fs.writeFile` does |
 | `atomic` + `exclusive` | **refused** — an atomic write ends in a rename, which overwrites by definition |

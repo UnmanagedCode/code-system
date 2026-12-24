@@ -140,9 +140,14 @@ const octal = (mode) => (mode & 0o7777).toString(8).padStart(4, '0');
 // that all of the payload did.
 const PAYLOAD_END = '.';
 
-// ATOMIC: temp-then-rename, so a reader never sees a torn write, and `chmod` lands on the
+// ATOMIC: temp-then-rename, so a reader never sees a torn write, and the mode is on the
 // temp before it is installed, so an edited script stays executable. It creates the
 // parent directory (systems-protocol.md §6).
+//
+// 0644, the mode of nearly every file, comes from a `umask` around the decoder alone, which
+// saves the start of `chmod`. A folder's default ACL overrides a umask, so there such a
+// file gets what the folder's rule gives. Any other mode is set by `chmod`: a file asked
+// for as 0600 must never come out wider.
 //
 // It runs in the held shell itself and starts only what it cannot do without, because
 // process starts are what costs on Windows. After a refusal the payload is still
@@ -151,7 +156,9 @@ function buildAtomicWriteScript({ path, encodedBytes, mode, tmpPath, nonce }) {
   const no = (code, text, arg) => `{ printf '${ERR_TAG}-${nonce} ${code}\\n%s: ${text}\\n' ${arg} >&2; (exit 2); }`;
   // Git's tools split a path at a backslash too, so only its own `dirname` can tell.
   const dir = path.includes('\\') ? '$(dirname -- "$p")' : shellQuote(posix.dirname(path));
-  const chmod = mode === null ? '' : `LC_ALL=C chmod ${octal(mode)} -- "$t" && `;
+  const byUmask = mode !== null && octal(mode) === '0644';
+  const decode = byUmask ? '{ umask 0133; LC_ALL=C exec base64 -d > "$t"; }' : 'LC_ALL=C base64 -d > "$t"';
+  const chmod = mode === null || byUmask ? '' : `LC_ALL=C chmod ${octal(mode)} -- "$t" && `;
   return `p=${shellQuote(path)}
 t=${shellQuote(tmpPath)}
 d=${dir}
@@ -160,7 +167,7 @@ if [ ! -d "$d" ] && [ -e "$d" ]; then ${no('ENOTDIR', 'Not a directory', '"$d"')
 elif [ ! -d "$d" ]; then ${no('ENOENT', 'No such file or directory', '"$d"')}
 elif [ -d "$p" ]; then ${no('EISDIR', 'Is a directory', '"$p"')}
 elif [ ! -w "$d" ]; then ${no('EACCES', 'Permission denied', '"$d"')}
-elif ! { head -c ${encodedBytes} | LC_ALL=C base64 -d > "$t"; }; then rm -f -- "$t"; (exit 1)
+elif ! { head -c ${encodedBytes} | ${decode}; }; then rm -f -- "$t"; (exit 1)
 elif go=; read -r go; [ "$go" != '${PAYLOAD_END}' ]; then
   rm -f -- "$t"; ${no('ETRANSPORT', 'the payload did not fully arrive; the file was not changed', '"$p"')}
 elif ${chmod}LC_ALL=C mv -f -- "$t" "$p"; then printf '${doneMark(nonce)}\\n'

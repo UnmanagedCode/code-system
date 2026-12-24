@@ -10,7 +10,7 @@ import path from 'node:path';
 import { buildWrite, writeFileOp } from '../src/launcher/fileops.mjs';
 import { cutTransport } from './cutTransport.mjs';
 import { tempStore } from './helpers.mjs';
-import { SHELLS, localShells, poolRunner, until } from './shellFixture.mjs';
+import { SHELLS, localKind, localShells, poolRunner, until } from './shellFixture.mjs';
 
 const ORIGINAL = 'the original contents\n';
 const ORIGINAL_MODE = 0o751;
@@ -151,7 +151,8 @@ for (const [name, tool, body, modes] of SHIMS) {
       }
       const rec = recording(run);
       await assert.rejects(writeFileOp(rec.run, {
-        path: target, data: PAYLOAD, mode: 0o100644, ...MODES[mode],
+        // 0644 starts no `chmod`.
+        path: target, data: PAYLOAD, mode: tool === 'chmod' ? 0o100755 : 0o100644, ...MODES[mode],
       }));
       await assertUntouched({ dir: store.dir, target, staged: rec.staged }, mode);
     });
@@ -272,6 +273,26 @@ test('a plain write keeps an existing mode, and a new file gets the normal umask
   await writeFileOp(plainRun, { path: made, data: PAYLOAD });
   assert.equal((await fs.stat(made)).mode, (await fs.stat(control)).mode);
 });
+
+// PINS that an atomic write gives exactly the mode asked for, whatever umask the file shell
+// has, and leaves that umask as it was.
+for (const shell of SHELLS) {
+  for (const umask of ['0077', '0000']) {
+    test(`an atomic write under ${shell} with umask ${umask} gives the exact mode`, async (t) => {
+      const dir = await freshDir(t);
+      const kind = localKind(dir, { shell, before: `umask ${umask}` });
+      const run = poolRunner(t, kind.transport, { remoteId: 'alpha' });
+      for (const mode of [0o644, 0o600, 0o444, 0o755]) {
+        const target = path.join(dir, mode.toString(8));
+        await writeFileOp(run, { path: target, data: PAYLOAD, mode: 0o100000 | mode, atomic: true });
+        assert.equal(((await fs.stat(target)).mode & 0o7777).toString(8), mode.toString(8));
+        assert.ok((await fs.readFile(target)).equals(PAYLOAD));
+        assert.equal((await run({ script: 'umask' })).stdout.toString().trim(), umask);
+      }
+      assert.equal(await kind.opened(), 1, 'one shell served all of it');
+    });
+  }
+}
 
 // ── no completion line, no success ───────────────────────────────────
 
@@ -416,7 +437,7 @@ const STEPS = [
   ['atomic', 'base64', {}],
   ['plain', 'base64', {}],
   ['exclusive', 'base64', {}],
-  ['atomic', 'chmod', { mode: 0o100644 }],
+  ['atomic', 'chmod', { mode: 0o100755 }],
   ['atomic', 'mv', {}],
   ['plain', 'cat', {}],
   ['plain', 'chmod', { mode: 0o100644 }],
