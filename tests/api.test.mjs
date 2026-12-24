@@ -14,7 +14,7 @@ import { CHANNEL_CAP } from '../src/launcher/pool.mjs';
 import { createTransport } from '../src/launcher/kinds/index.mjs';
 import { operatorError } from '../src/launcher/kinds/config.mjs';
 import { dockerOverrideArgv } from '../src/launcher/kinds/dockerCli.mjs';
-import { sshCliArgv } from '../src/launcher/kinds/ssh.mjs';
+import { sshCliArgv } from '../src/launcher/kinds/sshclient.mjs';
 import { Launcher, fakeConductor, record, stubDockerCli, stubSshCli, withApi, writeRecord } from './helpers.mjs';
 
 // What a GNU coreutils target answers the baseline probe, so a stub-driven
@@ -362,8 +362,8 @@ test('a container stopped out of band shows on the next refresh, gate untouched'
 });
 
 // PINS THE SAME FOR SSH, and the distinction that matters most in the UI: a
-// master dropped out of band leaves the remote ENABLED. Commands still run,
-// unmultiplexed — losing the master is losing multiplexing, not losing
+// master dropped out of band leaves the remote ENABLED. Commands still run: the
+// next one opens the connection again. Losing the master is not losing
 // capability, and the card must not say otherwise.
 test('an ssh master dropped out of band shows on the next refresh, gate untouched', async (t) => {
   const stub = await stubSshCli(t, {
@@ -384,7 +384,7 @@ test('an ssh master dropped out of band shows on the next refresh, gate untouche
   const after = (await call('GET', '/remotes')).body.remotes[0];
   assert.equal(after.reachability.connected, false);
   assert.equal(after.enabled, true,
-    'a dropped master is NOT a withdrawn permission — commands still run, unmultiplexed');
+    'a dropped master is NOT a withdrawn permission: the next command opens the connection again');
 });
 
 // PINS: an edit takes effect on the NEXT operation, with no restart — the same

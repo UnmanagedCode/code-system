@@ -6,17 +6,15 @@
 // `host` passing cc's conformance suite a statement about the core that every
 // kind inherits.
 
-import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
   CHUNK_BYTES, DEFAULT_KILL_GRACE_MS, MAX_FILE_BYTES, PROTOCOL_VERSION,
-  REQUEST_FRAMES, classifySpawnError,
+  ProtocolError, REQUEST_FRAMES,
 } from './protocol.mjs';
-import { Completion, verdict } from './completion.mjs';
 import { makeNonce, readFileOp, shellQuote, writeFileOp } from './fileops.mjs';
 import { listEntries } from './list.mjs';
 import { createPools } from './pool.mjs';
-import { feedHead, stdinFor } from './run.mjs';
+import { startCommand } from './run.mjs';
 import { Terminals } from './terminal.mjs';
 import { withinRoot } from './remotes.mjs';
 
@@ -33,14 +31,6 @@ const PLACEHOLDER_CWD = '/';
 // src/systems/providerConnection.ts, :75 at the pin). Past that we are killed
 // mid-reap and the orphans survive anyway.
 export const REAP_DEADLINE_MS = 1500;
-
-// How much of each stream is retained for `classifyFailure`. The transport
-// diagnostics it reads are a single short line arriving before anything else —
-// or, for a transport that can fail MID-COMMAND (`agent`), the last line, which
-// is why stderr also keeps a bounded TAIL of the same size.
-const HEAD_BYTES = 512;
-
-const tailOf = (prev, b) => (prev + b.toString('utf8')).slice(-HEAD_BYTES);
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms).unref?.());
 
@@ -98,6 +88,7 @@ export class Session {
     this.#terminals = new Terminals({
       transport, write, warn, pools: this.#pools, interpreter: ptyInterpreter,
       reap: (config, handle) => this.#reap({ config, handle }),
+      whenConnected: (...args) => this.#whenConnected(...args),
     });
   }
 
@@ -167,6 +158,9 @@ export class Session {
           return;
         }
       }
+      // One that cannot be read is an answer too: thrown here, it would end the session.
+      const refused = await this.#transport.refused?.(remote.config).catch((e) => e);
+      if (refused) { this.#failWith(String(f.id), refused); return; }
     }
 
     switch (f.type) {
@@ -209,6 +203,26 @@ export class Session {
     };
   }
 
+  // ── the shared connection ──────────────────────────────────────────
+
+  // Calls `start` once the remote's connection is up, or `fail`. At once for a kind that
+  // keeps none; otherwise the frames behind this one do not wait for it, so whoever asks
+  // may be over by then.
+  #whenConnected(remote, start, fail) {
+    if (!this.#transport.ensureConnected) { start(); return; }
+    this.#connected(remote).then(start, fail);
+  }
+
+  // A connection opened here may be younger than a Disconnect that found none to close.
+  async #connected(remote) {
+    if (!await this.#transport.ensureConnected(remote.config)) return;
+    const now = await this.#source.lookup(remote.remoteId);
+    if (now.ok) return;
+    await this.#transport.disconnect(remote.config).catch((e) => this.#warn(
+      `code-system launcher: could not close the connection to remote '${remote.remoteId}': ${errMsg(e)}`));
+    throw new ProtocolError(now.code, now.message, { stderr: now.stderr ?? null });
+  }
+
   // ── exec ───────────────────────────────────────────────────────────
 
   #exec(f, remote) {
@@ -238,151 +252,84 @@ export class Session {
       nonce: makeNonce(),
       loginShell: remote?.loginShell,
     };
-    let plan;
-    try { plan = this.#transport.spawnPlan(remote?.config ?? {}, req); }
-    catch (e) { this.#fail(id, classifySpawnError(e), errMsg(e)); return; }
-
-    let child;
-    try {
-      child = spawn(plan.file, plan.args, {
-        cwd: plan.cwd,
-        env: plan.env ?? undefined,
-        detached: plan.detached === true,
-        stdio: [stdinFor(plan, stdinMode), 'pipe', 'pipe'],
-      });
-    } catch (e) {
-      // spawn throws SYNCHRONOUSLY for an invalid argument (a NUL byte in an
-      // argv entry). Either way the command NEVER STARTED, which is an `error`
-      // frame, not an `exit` frame.
-      this.#fail(id, classifySpawnError(e), errMsg(e));
-      return;
-    }
-
+    const config = remote?.config ?? {};
     const state = {
-      child,
+      id,
       seq: 0,
       timer: null,
-      // The SIGTERM→SIGKILL backstop #terminate schedules. Held so the close
-      // handler can cancel it: without that it outlives the exec it belonged to.
+      // The SIGTERM→SIGKILL backstop #terminate schedules. Held so the end can cancel it:
+      // without that it outlives the exec it belonged to.
       killTimer: null,
-      // The bound on waiting for `close` once #terminate has killed the command.
+      // The bound on waiting for the end once #terminate has killed the command.
       settleTimer: null,
       timedOut: false,
       orphaned: false,
       closed: false,
-      terminated: false,
-      // A BOUNDED HEAD of each stream, for `classifyFailure` only. The
-      // transport's own diagnostics are one short line and arrive first, so a
-      // cap is enough — and it is what stops a chatty command turning this into
-      // an unbounded buffer beside the frames we already streamed.
-      head: '',
-      errHead: '',
-      errTail: '',
-      detached: plan.detached === true,
-      config: remote?.config ?? {},
-      handle: {
-        pid: child.pid ?? null, token, remoteId: remote?.remoteId ?? null, loginShell: remote?.loginShell,
-        startedAt: Date.now(), anyProgram: true,
-      },
+      // Null until it starts. One that is over before that never does.
+      command: null,
+      config,
+      handle: null,
       killGraceMs: typeof f.killGraceMs === 'number' ? f.killGraceMs : DEFAULT_KILL_GRACE_MS,
     };
     this.#execs.set(id, state);
-    feedHead(child, plan, { end: stdinMode === 'ignore' });
-
-    const marks = plan.marked ? new Completion(req.nonce) : null;
-    for (const stream of ['stdout', 'stderr']) {
-      child[stream]?.on('data', b => this.#chunk(id, state, stream, marks ? marks.push(stream, b) : b));
-    }
-    child.on('error', (e) => {
-      if (state.closed) return;
-      state.closed = true;
-      this.#disarm(state);
-      this.#execs.delete(id);
-      this.#fail(id, classifySpawnError(e), errMsg(e));
-    });
-    // The exec's answer. A command that exited ON ITS OWN is not reaped: it has
-    // already ended on the far side, and a round trip per command buys nothing.
-    // One WE TERMINATED was reaped by #terminate, with the kill.
-    const settle = (code, signal) => {
-      if (state.closed) return;
-      if (marks) for (const stream of ['stdout', 'stderr']) this.#chunk(id, state, stream, marks.flush(stream));
-      state.closed = true;
-      this.#disarm(state);
-      this.#execs.delete(id);
-      // THE TRANSPORT'S OWN FAILURE, not the command's: a stopped or missing
-      // container is a non-zero exit of the docker CLI and nothing else, so
-      // without this it would be reported as the command's `exit`. The kind
-      // decides; a null verdict is the common case. §1 MUST 5 only requires the
-      // id to TERMINATE in a frame, and an `error` frame is one — the stdout and
-      // stderr frames already streamed are not retracted.
-      // Not consulted for an exec WE killed: that failure is ours, and reading
-      // it through the transport's vocabulary could only mislabel it.
-      const end = state.timedOut || state.terminated ? { code: code ?? 1, signal } : verdict({
-        marks,
-        client: plan.client === true,
-        classify: (res) => this.#transport.classifyFailure?.(state.config, res),
-        code,
-        signal,
-        stdout: state.head,
-        stderr: state.errHead,
-        stderrTail: state.errTail,
-      });
-      if (end.error) {
-        this.#failWith(id, end.error);
-        // Its connection is gone and it may run on. A command that never started is not
-        // asked after: that is one more login on a host that just refused one.
-        if (end.lost) void this.#reap(state);
-      } else {
-        this.#write({
-          type: 'exit',
-          id,
-          // 124 on timeout, matching timeout(1) — the convention cc's callers
-          // already branch on.
-          code: state.timedOut ? 124 : end.code,
-          signal: end.signal ?? null,
-          timedOut: state.timedOut,
-          ...(state.orphaned ? { descendantsMaySurvive: true } : {}),
-        });
-      }
-    };
-    child.on('close', settle);
-    // The bound: something we cannot reach still holds the child's output.
-    state.abandon = () => { state.orphaned = true; settle(child.exitCode, child.signalCode); };
-
     if (typeof f.timeoutMs === 'number') {
       state.timer = setTimeout(() => {
         state.timedOut = true;
         this.#terminate(state, 'SIGTERM', true);
       }, f.timeoutMs);
     }
+    this.#whenConnected(remote, () => {
+      if (state.closed) return;
+      state.command = startCommand(this.#transport, config, req, (type, b) => {
+        if (!state.closed) this.#write({ type, id, seq: state.seq++, dataB64: b.toString('base64') });
+      });
+      state.handle = {
+        pid: state.command.pid, token, remoteId: req.remoteId, loginShell: req.loginShell, anyProgram: true,
+      };
+      void state.command.ended.then((end) => this.#ended(state, end));
+    }, (error) => this.#ended(state, { error }));
   }
 
-  // One piece of an exec's output: kept for the classifier, and sent.
-  #chunk(id, state, type, b) {
-    if (b.length === 0) return;
-    const head = type === 'stdout' ? 'head' : 'errHead';
-    if (state[head].length < HEAD_BYTES) {
-      state[head] = (state[head] + b.toString('utf8')).slice(0, HEAD_BYTES);
+  // The exec's answer: one frame. A failure to start, and the transport's own (a stopped
+  // container is a non-zero exit of the docker CLI and nothing else), is an `error` frame
+  // and not an `exit`; what was already streamed is not retracted.
+  //
+  // A command that ended ON ITS OWN is not reaped: it has already ended on the far side,
+  // and a round trip per command buys nothing. One WE TERMINATED was reaped by
+  // #terminate, with the kill.
+  #ended(state, end) {
+    if (state.closed) return;
+    const { id } = state;
+    state.closed = true;
+    this.#disarm(state);
+    this.#execs.delete(id);
+    if (end.error) {
+      this.#failWith(id, end.error);
+      // Its connection is gone and it may run on. A command that never started is not
+      // asked after: that is one more login on a host that just refused one.
+      if (end.lost) void this.#reap(state);
+      return;
     }
-    if (type === 'stderr') state.errTail = tailOf(state.errTail, b);
-    if (!state.closed) this.#write({ type, id, seq: state.seq++, dataB64: b.toString('base64') });
+    this.#write({
+      type: 'exit',
+      id,
+      // 124 on timeout, matching timeout(1) — the convention cc's callers
+      // already branch on.
+      code: state.timedOut ? 124 : end.code,
+      signal: end.signal ?? null,
+      timedOut: state.timedOut,
+      ...(state.orphaned ? { descendantsMaySurvive: true } : {}),
+    });
   }
 
   // SIGTERM now, SIGKILL after the grace — a script that traps or ignores
   // SIGTERM would otherwise never die.
   #terminate(state, signal, group) {
-    state.terminated = true;
-    const reach = group && state.detached;
+    if (!state.command) { this.#ended(state, { code: 1, signal }); return; }
     // Without group reach we terminated the direct child only, so grandchildren
     // may still be running and every result we terminated must say so.
-    if (!reach) state.orphaned = true;
-    const send = (sig) => {
-      if (state.closed) return;
-      try {
-        if (reach && state.child.pid) process.kill(-state.child.pid, sig);
-        else state.child.kill(sig);
-      } catch { /* already gone */ }
-    };
+    if (!group || !state.command.detached) state.orphaned = true;
+    const send = (sig) => { if (!state.closed) state.command.stop(sig, { group }); };
     send(signal);
     if (signal === 'SIGTERM') {
       // One backstop at a time: a second SIGTERM must not strand the first.
@@ -400,7 +347,10 @@ export class Session {
     // includes the grace because settling cancels the SIGKILL still pending.
     if (signal === 'SIGTERM' || signal === 'SIGKILL') {
       if (state.settleTimer) clearTimeout(state.settleTimer);
-      state.settleTimer = setTimeout(state.abandon, state.killGraceMs + this.#reapDeadlineMs);
+      state.settleTimer = setTimeout(() => {
+        state.orphaned = true;
+        state.command.abandon();
+      }, state.killGraceMs + this.#reapDeadlineMs);
       state.settleTimer.unref?.();
     }
   }
@@ -429,7 +379,7 @@ export class Session {
     const state = this.#execs.get(id);
     if (state) {
       this.#execs.delete(id);
-      this.#terminate(state, 'SIGKILL', true);
+      if (state.command) this.#terminate(state, 'SIGKILL', true);
       state.closed = true;
       this.#disarm(state);
     }
@@ -454,8 +404,7 @@ export class Session {
   //
   // THE STREAM HANDLERS STAY ATTACHED, reading and discarding: §5 measured that
   // pausing them blocks a survivor still writing and destroying them kills it
-  // with SIGPIPE. `state.closed` is what silences the frames, and `head` /
-  // `errHead` are already capped at HEAD_BYTES.
+  // with SIGPIPE. `state.closed` is what silences the frames.
   //
   // `exec` IDS ONLY (§5). A detach naming a file operation or an id we do not
   // have is DROPPED — the same answer §4 gives every frame for a closed id.
@@ -568,8 +517,7 @@ export class Session {
       const answers = await listEntries(run, {
         paths: f.paths,
         maxEntries: Number.isInteger(f.maxEntries) ? f.maxEntries : undefined,
-        // Any host not known to be something else: one that is not Windows lacks nothing.
-        mayBeWindows: this.#transport.mayBeWindows === true && remote?.loginShell !== 'posix',
+        drives: this.#transport.hasDrives?.(remote?.loginShell),
       });
       return [
         ...answers.flatMap(({ children, ...result }) => [
@@ -703,12 +651,10 @@ export class Session {
     for (const [, state] of this.#execs) {
       state.closed = true;
       this.#disarm(state);
+      if (!state.command) continue;
       // The host-side child (its group where the kind detached it) goes first,
       // then the kind reaps whatever it left on the far side.
-      try {
-        if (state.detached && state.child.pid) process.kill(-state.child.pid, 'SIGKILL');
-        else state.child.kill('SIGKILL');
-      } catch { /* already gone */ }
+      state.command.stop('SIGKILL', { group: true });
       pending.push(this.#reap(state));
     }
     this.#execs.clear();

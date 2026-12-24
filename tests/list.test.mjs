@@ -260,7 +260,7 @@ bothShells('a listing leaves the shell as it found it', async (t, shell) => {
   const r = await rig(t, shell);
   const state = async () => (await r.run({ script: 'printf "%s|" "$-" "${LC_ALL-unset}" "$PWD" /*; env | grep -v ^_= | sort' })).stdout.toString();
   const before = await state();
-  await r.list([{ path: '/', list: true }, { path: r.at('gone') }], { mayBeWindows: true });
+  await r.list([{ path: '/', list: true }, { path: r.at('gone') }], { drives: true });
   assert.equal(await state(), before);
 });
 
@@ -292,7 +292,7 @@ exec "$FIND" "$@"`,
     }
     return r.run({ ...op, script });
   };
-  return { ...r, list: (paths, o) => r.list(paths, { mayBeWindows: true, run, ...o }) };
+  return { ...r, list: (paths, o) => r.list(paths, { drives: true, run, ...o }) };
 }
 
 // The rest must add nothing: listed already, `/` itself, twice, nested, escaped, not
@@ -315,7 +315,7 @@ bothShells('no other request, and no other host, gets the mounts', async (t, she
   const r = await windowsLike(t, shell, MOUNTS);
   const got = await r.list([{ path: '/' }, { path: '/.' }, { path: r.root, list: true }]);
   assert.deepEqual(got.map(brief), [[], [], ['mounts']]);
-  assert.deepEqual(names((await r.list([{ path: '/.', list: true }], { mayBeWindows: false }))[0]), visible());
+  assert.deepEqual(names((await r.list([{ path: '/.', list: true }], { drives: false }))[0]), visible());
 });
 
 bothShells('the limit counts the mounts too', async (t, shell) => {

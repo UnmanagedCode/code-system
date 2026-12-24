@@ -153,20 +153,16 @@ for (const trigger of TRIGGERS) {
   // PINS: the reap goes out with the kill, without waiting for the child's
   // streams, and is what ends the wait. The bound is far past the polling
   // ceiling, so only the reap can explain an answer. And its handle says what the kind
-  // needs to look for the command: that it can be any program, and when it was started.
+  // needs to look for the command: that it can be any program.
   test(`${trigger.name}: the reap is sent with the kill, and ends the wait`, async (t) => {
     const r = await rig(t, { onReap: fx => fx.killHolder(), reapDeadlineMs: 60_000 });
-    const asked = Date.now();
     await trigger.start(r);
-    const up = Date.now();
     const exit = await r.exitOf('x');
     assert.ok(exit, 'answered');
     assert.equal(exit.timedOut, trigger.timedOut);
     assert.equal(r.reaps.length, 1, 'exactly one reap');
     assert.equal(r.reaps[0].afterExit, false, 'sent before the answer');
     assert.equal(r.reaps[0].handle.anyProgram, true, 'a caller\'s command can have started anything');
-    const { startedAt } = r.reaps[0].handle;
-    assert.ok(startedAt >= asked && startedAt <= up, 'with the time the command was started');
   });
 
   // PINS: a target that never lets go is still answered; output from before the

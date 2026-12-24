@@ -13,6 +13,7 @@ import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { createHostTransport } from '../src/launcher/kinds/host.mjs';
+import { trampoline } from '../src/launcher/kinds/ptyscript.mjs';
 import { REMOTE_ID_MAX } from '../src/launcher/protocol.mjs';
 import { Launcher, tempStore } from './helpers.mjs';
 
@@ -341,10 +342,13 @@ test('the unfenced seam does not substitute for the general one', async () => {
 // helper's own resize is the terminal's.
 test('host ptyPlan: env-prefixed plumbing ahead of the trampoline, exec mode, no relay', () => {
   const t = createHostTransport();
-  const command = ['/bin/sh', '-c', 'TRAMPOLINE', 'sh', 'nonce'];
-  assert.deepEqual(t.ptyPlan({}, { command, token: 'tok', remoteId: 'a' }),
-    { file: '/usr/bin/env', args: ['--', 'CC_REMOTE=a', 'CC_EXEC_TOKEN=tok', ...command] });
-  assert.deepEqual(t.ptyPlan({}, { command, token: 'tok', remoteId: null }).args,
+  const ptyReq = {
+    nonce: 'n', token: 'tok', cwd: '/w', cols: 80, rows: 24, argv: ['x'], overlay: Buffer.from('abc'), remoteId: 'a',
+  };
+  const { command, answers } = trampoline(ptyReq, { mode: 'exec' });
+  assert.deepEqual(t.ptyPlan({}, ptyReq),
+    { file: '/usr/bin/env', args: ['--', 'CC_REMOTE=a', 'CC_EXEC_TOKEN=tok', ...command], answers });
+  assert.deepEqual(t.ptyPlan({}, { ...ptyReq, remoteId: null }).args,
     ['--', 'CC_EXEC_TOKEN=tok', ...command]);
   assert.equal(t.ptyMode, 'exec');
   assert.notEqual(t.ptyResizeRelay, true);

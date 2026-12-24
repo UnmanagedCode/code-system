@@ -26,10 +26,13 @@ import { CHANNEL_CAP } from '../pool.mjs';
  * @property {boolean} remotes       Whether this kind advertises the `remotes`
  *                                   capability. CONSTANT PER KIND, never derived
  *                                   from store contents — see the note below.
- * @property {boolean} [mayBeWindows] Whether a target of this kind may run Windows.
- *                                   Then the baseline probe records `loginShell`,
- *                                   and unless that is `posix` a listing of `/`
- *                                   gets the drives (list.mjs). Absent means no.
+ * @property {(run:Function, script:string)
+ *            => Promise<{res?:object, missing?:object[], loginShell?:LoginShell}|null>} [askHost]
+ *   OPTIONAL. Runs the baseline probe on a target whose login shell must be found out,
+ *   with `run` as `makeRunner` gives it (`askHost` in kinds/windows.mjs).
+ * @property {(loginShell?:LoginShell) => boolean} [hasDrives]
+ *   OPTIONAL. Whether a listing of `/` is to be completed with drives (list.mjs).
+ *   Absent means never.
  * @property {(raw:unknown) => {ok:true,config:object}|{ok:false,error:string}} validateConfig
  * @property {(config:object, req:ExecRequest) => SpawnPlan} spawnPlan  PURE. No I/O,
  *                                   no spawning — the core spawns it, which is what
@@ -37,17 +40,16 @@ import { CHANNEL_CAP } from '../pool.mjs';
  *                                   docker and no ssh.
  * @property {(config:object, ctx:{remoteId:string|null, loginShell?:LoginShell}) => FileShells} fileShells
  *   PURE. How one pool (src/launcher/pool.mjs) gets its shells on the target.
- * @property {(config:object, req:{command:string[], token:string, remoteId:string|null, nonce:string, loginShell?:LoginShell})
- *            => {file:string, args:string[], env?:Record<string,string>, typed?:Buffer}} [ptyPlan]
- *   OPTIONAL, and PURE. A TERMINAL's client: wraps `command` — the far-side
- *   trampoline (kinds/ptyscript.mjs), opaque here — in whatever reaches the
+ * @property {(config:object, req:PtyRequest)
+ *            => {file:string, args:string[], env?:Record<string,string>, answers:PtyAnswers}} [ptyPlan]
+ *   OPTIONAL, and PURE. A TERMINAL's client: wraps the far-side `trampoline`
+ *   (kinds/ptyscript.mjs) in whatever reaches the
  *   target WITH A TTY, putting `token` (as CC_EXEC_TOKEN) and `remoteId` (as
  *   CC_REMOTE) on the trampoline's own environment and nothing else. The env
  *   overlay never appears here: the core sends it in-band over the terminal,
  *   and no argv may carry it (/proc/<pid>/cmdline is world-readable). The core runs it
  *   under the host pty helper. A kind without it never advertises `pty`.
- *   `typed` is what the core types into the terminal when the far side prints
- *   `<nonce> COMMAND` (`findMarker`), for a kind that cannot put `command` in argv.
+ *   `answers` is `trampoline`'s, with a `command` for a kind that cannot put it in argv.
  * @property {'exec'|'child'} [ptyMode]  Whether the trampoline `exec`s the program
  *                                   or stays as its parent and reports its exit
  *                                   code in-band (`ExitTitle`), for a client whose
@@ -80,22 +82,28 @@ import { CHANNEL_CAP } from '../pool.mjs';
  *   open still implements them — `docker`'s are a documented no-op pass,
  *   because every `docker exec` is a fresh client.
  *
- *   For `ssh` they open and close the ControlMaster: `connect` is the one
- *   operation that BINDS the control socket (and so the only one allowed the
- *   I/O that builds its directory), `disconnect` is `ssh -O exit`. BOTH ARE
+ *   For `ssh` they open and close the ControlMaster: `connect` binds the
+ *   control socket, as `ensureConnected` does; `disconnect` is `ssh -O exit`. BOTH ARE
  *   IDEMPOTENT — "already open" and "already closed" are each the requested
  *   state, and for `connect` that costs a pre-check because ssh's own
  *   `ControlMaster=yes` over a live socket degrades and exits 0 rather than
  *   failing. They govern the MULTIPLEXED MASTER ONLY, never authorization:
- *   an `exec` after a `disconnect` still succeeds, unmultiplexed. That measured
- *   fact is exactly WHY the gate is a separate mechanism rather than something
- *   derivable from the socket — see .wiki/gotchas/gate-versus-probe.md.
+ *   an `exec` after a `disconnect` still succeeds. That is exactly WHY the gate
+ *   is a separate mechanism rather than something derivable from the socket — see .wiki/gotchas/gate-versus-probe.md.
  *
  *   `connect` MAY THROW, and the backend's route leaves the gate OFF when it
  *   does: "enabled" must never mean "enabled but we could not".
  *   `disconnect` throwing is a warning on an otherwise-successful disable —
  *   disabling is a safety action and must not be blockable.
- * @property {(config:object, res:{code:number, stdout:string, stderr:string, stderrTail?:string, terminal?:boolean, started?:boolean})
+ * @property {(config:object) => Promise<boolean>} [ensureConnected]
+ *   OPTIONAL. Awaited before each command and terminal is started, so it is cheap while the
+ *   connection they share is up, and then resolves to false. Otherwise it opens the
+ *   connection, once for all who wait, and resolves to true, or rejects with the
+ *   `ProtocolError` each of them gets. Without it a command starts in the same tick.
+ * @property {(config:object) => Promise<Error|null>} [refused]
+ *   OPTIONAL. The refusal that answers every request frame of a remote, or null. It must
+ *   not contact the target.
+ * @property {(config:object, res:{code:number, stdout:string, stderr:string, stderrTail?:string, terminal?:boolean, loginShell?:LoginShell, started?:boolean})
  *            => {code:string, message:string, stderr?:string, reason?:string}|null} [classifyFailure]
  *   OPTIONAL. Reads THE TRANSPORT's own error vocabulary — a docker daemon
  *   response, an ssh refusal — and turns a non-zero exit into a named protocol
@@ -107,11 +115,10 @@ import { CHANNEL_CAP } from '../pool.mjs';
  *   `stdout`/`stderr` are bounded HEADS of each stream; `stderrTail` is the
  *   bounded END of stderr, for a transport whose own diagnostic can arrive
  *   after the command's output (`agent`: a session lost mid-command). It is
- *   absent where no tail exists (a terminal that never started, unless `terminal`).
+ *   absent for a terminal whose far side has spoken, as nothing may be quoted then.
  *
- *   `terminal` marks a terminal whose client ended before any marker, on a host that
- *   may be Windows: no command has run, and `stderrTail` ends with the client's last
- *   words.
+ *   `terminal` marks a terminal whose client ended before it started: no command has
+ *   run. `loginShell` comes with it.
  *
  *   `started` comes with a plan that is `marked`, and says whether the command did
  *   start. When it did not, both stderr texts are from before it would have; when it
@@ -150,6 +157,16 @@ import { CHANNEL_CAP } from '../pool.mjs';
  */
 
 /**
+ * @typedef {{nonce:string, token:string, cwd:string, cols:number, rows:number, argv:string[]|null,
+ *            overlay:Buffer, remoteId:string|null, loginShell?:LoginShell}} PtyRequest
+ * `overlay` is the program's environment (`overlayBlob`); no `argv` means the login shell.
+ *
+ * @typedef {{command?:Buffer, overlay:Buffer, started?:Buffer}} PtyAnswers
+ * What the core types into the terminal when the far side prints the marker of that name
+ * (`findMarker`). A marker without one is answered with nothing.
+ */
+
+/**
  * What answers a command string on an ssh host, as the last baseline probe found
  * it. `posix`: a machine that is not Windows. `git-bash`: a Windows machine that
  * answered through a POSIX shell. `cmd`: cmd.exe. Absent: not determined. A kind
@@ -169,7 +186,7 @@ import { CHANNEL_CAP } from '../pool.mjs';
  *
  * `stdinHead` is bytes the far side takes off stdin before the command starts.
  * The core sends them first, whatever the request's `stdinMode`; after them the
- * command's stdin is what `stdinMode` says (`feedHead` in run.mjs).
+ * command's stdin is what `stdinMode` says (`startCommand` in run.mjs).
  *
  * `client`: the child is a transport's client and not the command, so one killed by a
  * signal we did not send is a lost connection. `marked`: the far side prints the marks
@@ -190,11 +207,9 @@ import { CHANNEL_CAP } from '../pool.mjs';
 /** @typedef {{connected:boolean, detail:string, fingerprint:string|null}} Reachability */
 /**
  * @typedef {{pid:number|null, token:string, remoteId:string|null, sid?:string|null, loginShell?:LoginShell,
- *            startedAt?:number, anyProgram?:boolean}} ExecHandle
+ *            anyProgram?:boolean}} ExecHandle
  * `sid` is set only for a terminal whose trampoline reported its session: the
  * reap is then scoped to it (`reapScriptFor`, kinds/reapscript.mjs).
- * `startedAt` is `Date.now()` from just before the command was sent. A reap that could not
- * read a process tells by it whether that one can be the command's; without it, any can.
  * `anyProgram` is set for a command that is a caller's own, which can start any program. A
  * script of ours starts only the tools it names.
  */

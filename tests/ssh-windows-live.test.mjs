@@ -27,7 +27,8 @@ import { fileURLToPath } from 'node:url';
 import { probeBaseline } from '../src/baseline.mjs';
 import { readFileOp, shellQuote, writeFileOp } from '../src/launcher/fileops.mjs';
 import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
-import { buildWindowsReapScript, readWindowsReap } from '../src/launcher/kinds/winreap.mjs';
+import { reapedCount } from '../src/launcher/kinds/reapscript.mjs';
+import { buildWindowsReapScript } from '../src/launcher/kinds/winreap.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import { settle, tempDir } from './dockerFixture.mjs';
 import { HOSTILE, batches, randomWords, tracingWords } from './hostileWords.mjs';
@@ -62,6 +63,19 @@ async function probed(t) {
   assert.deepEqual([baseline.loginShell, baseline.state],
     { cmd: ['cmd', 'ok'], 'git-bash': ['git-bash', 'ok'], none: ['cmd', 'unsupported'] }[EXPECT], JSON.stringify(baseline));
   return { cli, store, tr, baseline };
+}
+
+// The rig with a client that, while `direct(true)` holds, takes every command and terminal
+// over a login of its own, as one past the server's MaxSessions is.
+async function detourable(t, rig) {
+  const dir = await tempDir(t);
+  const [gate, bin] = [path.join(dir, 'direct'), path.join(dir, 'client')];
+  await fs.writeFile(bin, '#!/bin/sh\n'
+    + `[ -e '${gate}' ] || exec "$@"\n`
+    + 'case " $* " in *" -N "*|*" -O "*|*" ProxyCommand=false "*) exec "$@" ;; esac\n'
+    + 'c=$1; shift; exec "$c" -o ControlPath=none "$@"\n', { mode: 0o755 });
+  const direct = (on) => (on ? fs.writeFile(gate, '') : fs.rm(gate, { force: true }));
+  return { rig: { ...rig, cli: [bin, ...rig.cli] }, direct };
 }
 
 function launch(t, { cli, store }) {
@@ -227,13 +241,13 @@ test('/ is advertised, and each way cc lists it names every drive once', { skip:
 test('commands reach a Windows host byte for byte', { skip: SKIP || (EXPECT === 'none' && NOT('cmd')), timeout: 600_000 }, async (t) => {
   const config = CONFIG;
   const rig = await probed(t);
-  const { store, tr } = rig;
-  await tr.disconnect(config);
+  const { store } = rig;
+  const { rig: detour, direct } = await detourable(t, rig);
   const unset = { ...rig.baseline };
   delete unset.loginShell;
   await writeRecord(store.dir, record('known', { kind: 'ssh', config, baseline: rig.baseline }));
   await writeRecord(store.dir, record('unset', { kind: 'ssh', config, baseline: unset }));
-  const l = launch(t, rig);
+  const l = launch(t, detour);
   let seq = 0;
   const exec = async (over, { remoteId = 'known' } = {}) => {
     const id = `x${seq++}`;
@@ -259,7 +273,7 @@ test('commands reach a Windows host byte for byte', { skip: SKIP || (EXPECT === 
   const digest = (words) => `${sha(words.map(w => `${w}\0`).join(''))}\n`;
 
   for (const arm of ['direct', 'over a master']) {
-    if (arm !== 'direct') await tr.connect(config);
+    await direct(arm === 'direct');
     await t.test(`hostile argv, script text, environment and cwd, ${arm}`, async () => {
       for (const words of GROUPS) {
         assert.equal((await ok({ argv: ['/bin/sh', '-c', summed, 'sh', ...words] })).toString(), digest(words));
@@ -287,7 +301,7 @@ test('commands reach a Windows host byte for byte', { skip: SKIP || (EXPECT === 
     }
     assert.equal((await ok({ argv: ['/bin/sh', '-c', '[ -e "$1" ] && echo RAN || echo CLEAN', 'sh', trace] })).toString(), 'CLEAN\n');
   });
-  await tr.disconnect(config);
+  await direct(true);
 
   await t.test('a heredoc writes its exact text, and sed gets its exact expression', async () => {
     const text = 'C:\\\\dir\\\\\nregex \\\\d+\\\\\\\\\n"\\\\"\n';
@@ -501,35 +515,14 @@ test('a token that opens the environment block of a native program is found, exa
   const out = await seen([
     `cd -- ${shellQuote(scratch)}`,
     `powershell.exe -NoProfile -Command ${shellQuote(start)} </dev/null >/dev/null 2>&1`,
-    list, 'echo --', `/bin/bash -c ${shellQuote(buildWindowsReapScript({ token, anyProgram: true }, { ageMs: 60_000 }))}`, 'echo --', list,
+    list, 'echo --', `/bin/bash -c ${shellQuote(buildWindowsReapScript({ token, anyProgram: true }))}`, 'echo --', list,
     `powershell.exe -NoProfile -Command 'Get-Process | Where-Object { $_.Path -like "*\\${path.basename(scratch)}\\*" } | Stop-Process -Force' </dev/null`,
   ].join('\n'));
   const [before, answer, after] = out.split('--\n').map(part => part.replaceAll(/cc[0-9a-f]{8}/g, ''));
   assert.deepEqual(before.trim().split('\n').sort(), ['END', 'first', 'name', 'value']);
-  const { ended, doubt } = readWindowsReap(answer);
   // Its console host has the same environment, and may be counted with it.
-  assert.ok(ended >= 1 && doubt === null, answer);
+  assert.ok(reapedCount(answer) >= 1, answer);
   assert.deepEqual(after.trim().split('\n').sort(), ['END', 'name', 'value']);
-});
-
-// PINS, on a real Git Bash, that a reader stuck on an entry is stepped over and ended, and
-// what is listed after it still found. The entry is a FIFO, as no process can be made to
-// block its readers on demand.
-test('an entry that blocks its reader does not stop a reap on a Windows host', { skip: CMD_SKIP, timeout: 60_000 }, async (t) => {
-  const rig = await probed(t);
-  const seen = looker(rig);
-  const token = randomBytes(12).toString('hex');
-  const scratch = `${(await seen('cd && pwd')).trim()}/cc-ssh-baseline/stuck-${token.slice(0, 8)}`;
-  t.after(() => removed(seen, scratch));
-  const script = buildWindowsReapScript({ token }, { ageMs: 60_000, proc: `${scratch}/proc` });
-  const out = await seen(`mkdir -p -- ${scratch}/proc/1; cd -- ${scratch}/proc; mkfifo 1/environ; echo '1 (x) S 1 1 1 0 -1 0 1 1 0 0 1 1 1 1 20 0 0 0 5 1' > 1/stat
-CC_EXEC_TOKEN=${token} sleep 60 & p=$!; mkdir $p; printf 'A=1\\0CC_EXEC_TOKEN=${token}\\0' > $p/environ
-/bin/bash -c ${shellQuote(script)}
-sleep 0.3; kill -0 $p 2>/dev/null && { echo ALIVE; kill -9 $p; }
-for d in /proc/[0-9]*; do tr '\\0' ' ' < $d/cmdline 2>/dev/null; echo; done | grep -c '^/bin/bash -c LC_ALL.*proc=${scratch}'; :`);
-  const [answer, ...rest] = out.split(/(?<=\n)/);
-  assert.deepEqual(readWindowsReap(answer), { ended: 1, doubt: null }, out);
-  assert.deepEqual(rest, ['0\n'], 'it is gone, and no reader is left');
 });
 
 // PINS that cancels which follow each other at once are neither reported as failed nor
@@ -572,9 +565,10 @@ for (const arm of ['direct', 'over a master']) {
   test(`terminals on a Windows host, ${arm}`, { skip: SKIP || (EXPECT === 'none' && NOT('cmd')), timeout: 600_000 }, async (t) => {
     const rig = await probed(t);
     const shared = arm !== 'direct';
-    if (!shared) await rig.tr.disconnect(CONFIG);
+    const { rig: detour, direct } = await detourable(t, rig);
+    await direct(!shared);
     await writeRecord(rig.store.dir, record('known', { kind: 'ssh', config: CONFIG, baseline: rig.baseline }));
-    const launcher = async () => { const x = launch(t, rig); await x.hello(); return x; };
+    const launcher = async () => { const x = launch(t, detour); await x.hello(); return x; };
     const l = await launcher();
     const seen = looker(rig);
     // Programs under names only this run has, so that a list of them is a list of ours.

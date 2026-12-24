@@ -36,18 +36,21 @@ an absolute path — which is what forces the store location below.
 | `src/api.mjs` | the REST surface (`docs/protocol.md` has the routes) |
 | `src/mcp.mjs` | the MCP tool catalog and `list_remotes`'s two views, text and typed JSON |
 | `src/launcher/protocol.mjs` | NDJSON codec, spec-fixed constants, stderr→code table |
-| `src/launcher/session.mjs` | the frame loop: handshake, routing, exec lifecycle, shutdown |
+| `src/launcher/session.mjs` | the frame loop: handshake, routing, ids, deadlines, one reap per command, shutdown |
 | `src/launcher/terminal.mjs` | every pty exec: the marker, output and input credit, held input, the resize relay, close and reap — composed into the session |
 | `src/launcher/ptyhost.mjs` | the host pty: the python3 probe and a driver for the vendored `ptyHelper.py` (a byte-for-byte copy of cc's) |
 | `src/launcher/shell.mjs` | one shell held open on a target: a script in, its output and status back |
 | `src/launcher/pool.mjs` | each remote's file shells: the queue, how many, what happens when one is lost ("The file shells" below) |
 | `src/launcher/fileops.mjs` | `readFile`/`writeFile` as scripts, once for every kind |
 | `src/launcher/list.mjs` | `listEntries` as one script around one `find`, and the drives of a Windows host |
-| `src/launcher/run.mjs` | run one script on a target as a process of its own — the baseline probe |
+| `src/launcher/run.mjs` | one command as a process of its own, from its request to its end (`startCommand`): every `exec` that is no file operation, and the baseline probe (`makeRunner`) |
 | `src/launcher/completion.mjs` | how a spawned command ended: the completion marks and the verdict |
-| `src/launcher/hostos.mjs` | what the target's OS answer means: the one script (`HOST_LINE`), which login shell answered (`loginShellFrom`), and the words for a login shell that cannot be used |
 | `src/launcher/remotes.mjs` | `RemoteSource`: store-backed (production) and flag-backed (conformance) — `lookup` resolves a named target, `list` answers its configured set (`listRemotes`), both from one configuration predicate |
 | `src/launcher/kinds/` | one file per kind, plus the registry, the kill-relay script (`reapscript.mjs`) shared by `docker`, `ssh` and `agent`, the one for a Windows ssh host (`winreap.mjs`), and the terminal trampoline (`ptyscript.mjs`) shared by every kind |
+| `src/launcher/kinds/sshclient.mjs` | how the `ssh` kind connects: the ssh invocation, the credential, the control directory, opening and closing a connection, and the one function that logs in (`logIn`) |
+| `src/launcher/kinds/sshfailure.mjs` | what ssh's own words mean, as an error for cc (`classifyFailure`) |
+| `src/launcher/kinds/sshcommand.mjs` | how words become the one string the far shell reads (`remoteCommand`, `wireQuote`), and the scripts in front of a command (`RUN_SCRIPT`, `CHDIR_SCRIPT`) |
+| `src/launcher/kinds/windows.mjs` | what is special about a Windows login shell: finding it (`askHost`), getting a command through it (`commandDelivery`), and the words for one that cannot be used |
 | `agent/agent.py` | the dial-in agent, one stdlib-only Python file; its `PROTOCOL` block is the agent wire's single source of truth |
 | `src/agent/protocol.mjs` | that block, read from `agent.py`; the codec, MACs, key ids, the timings seam, the build id, the bridge's outcome tags |
 | `src/agent/broker.mjs` | the broker process: bind order, signals, the tick ("The agent broker" below) |
@@ -81,7 +84,7 @@ Two properties earn their keep:
 command starts: a command that cannot be on a Windows host's command line, because
 it is too long or because `cmd.exe` reads that line. The core
 always gives such a child a pipe, whatever the request's `stdinMode`, and sends
-the head first (`feedHead` in `src/launcher/run.mjs`), then the end, unless the
+the head first (`startCommand` in `src/launcher/run.mjs`), then the end, unless the
 command itself is to have an open stdin. A file shell's is written once, right after
 its client starts (`src/launcher/shell.mjs`), and a reap's is its client's input.
 `loginShell`, the stored `baseline.loginShell`, tells the kind which form to use.
@@ -99,9 +102,27 @@ Two more `SpawnPlan` fields say what the child's end proves:
 
 See "How a spawned command's end is known" below.
 
-`mayBeWindows` (ssh only) has the baseline probe record `loginShell`, and has the
-session add the drives to a listing of `/` unless that is `posix`
-(`src/launcher/list.mjs`).
+Two optional members are ssh's only, for a host that may be Windows. `askHost(run, script)`
+runs the baseline probe and finds the `loginShell` to store. `hasDrives(loginShell)` has the
+session add the drives to a listing of `/` (`src/launcher/list.mjs`), unless it is `posix`.
+
+Two more are ssh's only, for the connection its commands share. `ensureConnected(config)`
+opens it when it is not up; `refused(config)` answers with the refusal that is on file. See
+"The login rule".
+
+**The route of an `exec`**:
+
+1. `Session.handle`: which remote, is it switched on, was its login refused.
+2. `Session.#exec` registers the id and arms the deadline.
+3. `Session.#whenConnected` waits for the shared connection, outside the chain that keeps
+   frames in order. A kind without `ensureConnected` goes on in the same tick.
+4. `startCommand` spawns the plan and says how it ended.
+5. `Session.#ended` writes one frame, and reaps if the command was lost.
+
+A `signal`, `close`, `detach`, `timeoutMs` or shutdown before step 4 means the command never
+starts: no process, no reap, and the answer it would have given a running one. A terminal
+takes the same step 3 (`Terminals.open`); `input` is held, and a `resize` is the size it
+opens at.
 
 **Adding a kind is one file under `kinds/` plus one line in `kinds/index.mjs`.**
 Nothing in `registration.mjs` or `store.mjs` changes.
@@ -116,8 +137,8 @@ kind that needs it puts it on the far side inside its own `spawnPlan`.
 `reap` may **throw**, and that is part of the contract: a kind that cannot prove
 its relay reached the far side must say so rather than return quietly. The core
 reports it and carries on. It resolves to how many processes it ended, which decides
-whether a later trigger sends another ("Shutdown and reaping"). `handle` also carries
-`startedAt` and, for a caller's own command, `anyProgram`; the typedef says who reads them.
+whether a later trigger sends another ("Shutdown and reaping"). For a caller's own command `handle`
+also carries `anyProgram`; the typedef says what for.
 
 `connect(config)` / `disconnect(config)` are **required on every registered
 kind** — they are the operator gate's per-kind side effect, not a multiplexing
@@ -132,27 +153,28 @@ says how one pool gets its shells on the target: `plan(token)`, the argv of one
 long-lived `/bin/sh`, with the token in its environment; and, for `ssh` alone, `open` and
 `close` for the connection they share. See "The file shells" below.
 
-`classifyFailure(config, {code, stdout, stderr, stderrTail, terminal, started})` is **optional** and reads the
+`classifyFailure(config, {code, stdout, stderr, stderrTail, terminal, loginShell, started})` is **optional** and reads the
 *transport's* own error vocabulary — a docker daemon response — turning a
 non-zero exit into a named protocol failure instead of an `exit` frame. Only the
 kind can own it: for a stopped container the store record exists, so
 `remotes.mjs` resolves the target happily and the failure appears solely as a
 non-zero exit of the docker CLI. It is consulted wherever a client can fail, so one
 implementation covers `exec`, a file shell that does not open and the baseline probe:
-`session.mjs`'s child-`close` handler (which keeps a bounded 512-byte head of
-each stream for it, and a bounded 512-byte TAIL of stderr), `openFailure` in
-`shell.mjs`, and `run.mjs`. The tail exists for `agent`, whose own diagnostic (a session lost
+`startCommand` in `run.mjs` (which keeps a bounded head of each stream for it, and a
+bounded TAIL of stderr) and `openFailure` in `shell.mjs`. The tail exists for `agent`, whose own diagnostic (a session lost
 mid-command) comes AFTER the command's output; the other kinds ignore it, except that
-`src/launcher/terminal.mjs` passes ssh `terminal: true` and a tail for a terminal that
-ended before any marker on a host that may be Windows. Returning `null` — the common
+ssh reads it for a terminal that ended before it started (`terminal: true`, with the
+remote's `loginShell`) on a host that may be Windows. Returning `null` — the common
 case, and every kind without the member — leaves behaviour exactly as it was.
 
-`ptyPlan(config, {command, token, remoteId, nonce, loginShell})` is **optional** and **pure**, with
-`ptyMode` (`'exec'`/`'child'`) and `ptyResizeRelay`. It wraps the far-side
-command `src/launcher/terminal.mjs` hands it — the shared trampoline — in the
-kind's client, which the pty helper then runs under a host pty. `nonce` is the
-terminal's marker secret. A plan with `typed` (ssh to a Windows host) has the core type
-those bytes when the far side prints `<nonce> COMMAND`. A kind without
+`ptyPlan(config, req)` is **optional** and **pure**, with
+`ptyMode` (`'exec'`/`'child'`) and `ptyResizeRelay`. `req` is the terminal as asked for
+(`PtyRequest` in `kinds/index.mjs`), with `nonce`, its marker secret. The kind gets the
+far-side command and its `answers` from the shared `trampoline` (`kinds/ptyscript.mjs`)
+and wraps the command in its client, which the pty helper then runs under a host pty.
+`answers` says what `src/launcher/terminal.mjs` types when the far side prints each
+marker: the environment on `OVERLAY`, and for ssh to a Windows host also the command on
+`COMMAND` and a go on `STARTED`. A kind without
 it never advertises `pty`. See "Terminals" below.
 
 **`ExecRequest.env` is THE FRAME'S OWN `env`**, with `null` meaning "inherit the
@@ -889,7 +911,7 @@ surfaces.
 | `PORT` | `server.mjs` | the backend's listen port, conductor-allocated. Default `4310`, for the same standalone-runnable reason |
 | `PLUGIN_BACKEND` | `frontend/vite.config.ts` | `npm run dev` only: the backend the Vite dev server proxies `/api` to. Default `http://127.0.0.1:4310` |
 | `CODE_SYSTEM_DOCKER` | `kinds/dockerCli.mjs` → `dockerOverrideArgv` / `createDockerCliResolver` | the **whole docker invocation** as a JSON array, e.g. `["sudo","-n","docker"]`. Unset → the resolver decides (bare `docker`, else `sudo -n docker` on a socket denial). Malformed → throws an `operatorError` naming the variable, its expected shape and the value → launcher exit 2 before any frame; the backend answers 500 with that message verbatim |
-| `CODE_SYSTEM_SSH` | `kinds/ssh.mjs` → `sshCliArgv` | the **whole ssh invocation** as a JSON array, e.g. `["ssh","-F","/path/ssh_config"]`. Default `["ssh"]` — the operator's own `~/.ssh/config` and agent. Malformed → throws an `operatorError` naming the variable, its expected shape and the value → launcher exit 2 before any frame; the backend answers 500 with that message verbatim |
+| `CODE_SYSTEM_SSH` | `kinds/sshclient.mjs` → `sshCliArgv` | the **whole ssh invocation** as a JSON array, e.g. `["ssh","-F","/path/ssh_config"]`. Default `["ssh"]` — the operator's own `~/.ssh/config` and agent. Malformed → throws an `operatorError` naming the variable, its expected shape and the value → launcher exit 2 before any frame; the backend answers 500 with that message verbatim |
 | `CODE_SYSTEM_ALLOW_HOST_KIND` | `kinds/host.mjs` | permits `--kind host` at all |
 | `CODE_SYSTEM_ALLOW_HOST_KIND_UNFENCED` | `kinds/host.mjs` | permits `--kind host` with no `--remote` fence. **No shipped path sets it** |
 | `CODE_SYSTEM_FAKE_TRANSPORT` | `main.mjs` | module path for `--kind fake`. Tests only |
@@ -902,7 +924,7 @@ surfaces.
 | `CC_CHECKOUT` | `tests/ccCheckout.mjs` | gates every conformance run |
 | `CODE_SYSTEM_PYTHON` | `launcher/ptyhost.mjs` → `pythonName`; `tests/agentFixture.mjs`, `tests/conformance-agent.mjs` | the python3 that runs the pty helper; in tests, also the one that runs `agent.py` (the agent suites skip loudly, naming it, without a Python ≥ 3.9) |
 | `CODE_SYSTEM_ALLOW_UNSHARED_PID` | `tests/conformance-docker.mjs` | `=1` permits the bound run when the daemon refuses `--pid=container:`. **Refused by default**: cc's suite SIGKILLs a far-side pid in this namespace, and an unoccupied low pid range is luck, not a guard |
-| `TMPDIR` | `kinds/ssh.mjs` → `controlDir`, via `os.tmpdir()` | the ControlPath's parent directory; `controlPathFor` refuses rather than truncates past the ceiling. Also **set** by `tests/conformance-docker.mjs`, to redirect cc's own fixture roots |
+| `TMPDIR` | `kinds/sshclient.mjs` → `controlDir`, via `os.tmpdir()` | the ControlPath's parent directory; `controlPathFor` refuses rather than truncates past the ceiling. Also **set** by `tests/conformance-docker.mjs`, to redirect cc's own fixture roots |
 
 **Why the docker and ssh CLIs are env vars rather than store fields or launch
 flags.** One argument, and it covers both.
@@ -1073,7 +1095,7 @@ brings a subshell of its own; a marked command always gets one.
 terminals share, because the server's `MaxSessions` counts sessions per connection.
 
 - Its ControlPath is `f<nonce>` in the directory of the others, new for every pool. It is
-  opened by the steps `connect` uses (`openMaster`), closed with the pool, and ended by
+  opened by `logIn`, as the shared one is, closed with the pool, and ended by
   `ControlPersist` if the launcher is killed.
 - `FILE_KEEPALIVE` ends the connection of a remote that went silent: ssh gives up one
   interval after the last of its unanswered keep-alives, 60 s after the last byte it
@@ -1082,11 +1104,7 @@ terminals share, because the server's `MaxSessions` counts sessions per connecti
 - `ProxyCommand=false` on every file shell: when the server refuses another session, ssh
   would log in by itself; with this it fails at once. So a cap above `MaxSessions` gives
   fewer shells, not more logins.
-- **A refused login is tried once.** Every operation after it gets the same error without a
-  dial, until somebody presses Connect. The launcher and the backend are two processes, so
-  this is a file beside the sockets: `<identityHash>.refused`, mode 0600, with the
-  error's code and message. `fileShells().open` writes and reads it, `connect` removes it. Unreachable,
-  a timeout and any other failure write nothing. Commands and terminals do not read it.
+- A refused login is remembered for the whole remote: see "The login rule".
 
 **Limits**
 
@@ -1114,7 +1132,7 @@ how it is built. Measurements: `.wiki/gotchas/pty-transport.md`.
 | Module | Owns | Does not |
 |---|---|---|
 | `src/launcher/ptyhost.mjs` | the probe, and driving `ptyHelper.py` over its stdio protocol: `v` first (always `{}`), `d`/`r` in, `S`/`o`/`w`/`x`/`e` out, with `pause`/`resume`/`close` | know about frames, kinds or the far side |
-| `src/launcher/kinds/ptyscript.mjs` | the far-side trampoline, its console form for a Windows host, its markers (`findMarker`, `ExitTitle`), the in-band environment it reads (`overlayBlob`, `typedBlob` — never argv), and the resize relay's script | spawn anything |
+| `src/launcher/kinds/ptyscript.mjs` | the far-side trampoline, its console form for a Windows host, its markers (`findMarker`, `ExitTitle`), the in-band environment it reads (`overlayBlob`, `typedBlob` — never argv), what is typed at each marker (`trampoline`), and the resize relay's script | spawn anything |
 | `src/launcher/terminal.mjs` | `Terminals`: validation, the plan, the marker, credit, held input, the relay, close/shutdown | build argv (the kind does) |
 
 `Session` only routes: an `exec` with `pty` to `Terminals.open` (after the
@@ -1213,7 +1231,7 @@ anyway, with `descendantsMaySurvive`, and nothing follows it. The grace is part
 of the delay because answering cancels the pending SIGKILL. Other signals arm no
 bound: a command may handle one and carry on, and must stay open. The same
 constraint applies to the other waits on a killed child: a cancelled file operation
-is answered at the cancel, and `runSsh` (`kinds/ssh.mjs`) settles at its own timeout.
+is answered at the cancel, and `runSsh` (`kinds/sshclient.mjs`) settles at its own timeout.
 
 **An operation in a file shell is reaped by the shell's token.** It has no process of its
 own on this side; what the launcher can kill is the shell's client, and that ends nothing
@@ -1229,7 +1247,7 @@ rows on a cancelled operation.
 
 **How a spawned command's end is known** (`src/launcher/completion.mjs`). A client's
 exit status can be the command's or the client's own. `verdict` decides, for an `exec`
-frame (`session.mjs`) and for the probe (`run.mjs`) alike. A file shell needs none of it: a
+frame and for the probe alike (`startCommand` in `run.mjs`). A file shell needs none of it: a
 status is only ever read from the shell's own end mark.
 
 | What arrived | Answer | Reaped |
@@ -1292,7 +1310,7 @@ on the next card render with nothing restarted, because every `reachability`
 re-asks the socket.
 
 **The ControlPath formula**, the one source of truth both processes compute
-independently (`kinds/ssh.mjs`):
+independently (`kinds/sshclient.mjs`):
 
 ```
 controlPathFor(config) → <os.tmpdir()>/code-system-ssh-<uid>/<sha256(user \0 host [\0port:<port>] [\0password | \0key:<identityFile>])[0..20]>
@@ -1346,10 +1364,11 @@ design's load-bearing detail, and it was forced by measurement:
 |---|---|---|
 | `spawnPlan` (every `exec` with a process of its own, the probe) | `-o ControlMaster=no` | **no — pure** |
 | `reachability` | `-o ControlMaster=no -O check` | yes |
-| `reap` | `-o ControlMaster=no` | yes |
+| `reap` | `-o ControlMaster=no`, and `-o ProxyCommand=false` while a refused login is on file | yes |
 | `disconnect` | `-o ControlMaster=no -O exit` | yes |
 | `connect` | `-o ControlMaster=no -O check`, then `-o ControlMaster=yes -N -f` **only if that says no**, then `-O check` again | yes, and it creates the control directory |
-| `fileShells().open` | the same steps, on a ControlPath of its own | yes, the same |
+| `ensureConnected` (before every command and terminal) | connects to the socket and closes it again, no ssh; the steps of `connect` **only if nothing answers** | yes, the same |
+| `fileShells().open` | the steps of `connect`, on a ControlPath of its own | yes, the same |
 | `fileShells().plan` | `-o ControlMaster=no -o ProxyCommand=false`, on that ControlPath | **no — pure** |
 
 `ControlMaster=no` is not "don't multiplex": it means **use a master if one
@@ -1357,10 +1376,9 @@ exists, never create one**. Measured, it multiplexes onto a live master at zero
 further authentications and runs fine with **no directory at all** — whereas
 `auto` must *bind*, and with the directory absent it exits 255. Since
 `spawnPlan` must stay pure (`kinds/index.mjs`) and the handshake must do no I/O
-(`.wiki/gotchas/active-registration.md`), nothing on the exec path may create
-that directory — so `auto` would make a first `exec` against a fresh remote
-fail. `no` makes the pure path total: it multiplexes when it can and connects
-normally when it cannot.
+(`.wiki/gotchas/active-registration.md`), no plan may create that directory.
+`no` makes the pure path total: it multiplexes when it can and connects
+normally when it cannot, as a command past the server's `MaxSessions` does.
 
 **`connect` is IDEMPOTENT, and the pre-check is the only way it can be.** A
 `ControlMaster=yes` over a **live** ControlPath does not fail: ssh prints
@@ -1384,19 +1402,19 @@ What the proving check asks changed with it: not "does *a* master answer at this
 path" — that is what let a degraded call launder the original's health — but
 "did **this call** put one there", as two facts. ssh did not announce the
 degrade, and a socket exists now that did not exist a moment ago. The residual
-bound is a **concurrent `connect` from another process** binding between the
+bound is a **concurrent login from another process** binding between the
 unlink and the spawn; nothing in `-O check`'s output identifies a master's
 owner, so the loser is caught only by ssh's degrade **wording** — good enough
 for stock ssh, and what the fixture measures, but not a proof: rewrite that
 stderr and the loser reports an unearned success. The orphan it leaves is
 **not** bounded by `ControlPersist`, which governs an idle *master*; a degraded
-survivor is an ordinary client and lives until its connection drops. Its
-lifetime is unmeasured. No in-process lock is taken — connect state lives in the
-socket, and a lock would not cover two processes anyway.
+survivor is an ordinary client and lives until its connection drops (measured:
+it outlives both `ControlPersist` and `-O exit`). No lock is taken between
+processes; what each order of events leaves is in "The login rule".
 
 **A stale ControlPath is RECLAIMED, not refused.** ssh unlinks its socket on
 `-O exit` but not when the master dies, so a SIGKILL or a reboot leaves the file
-behind. `connect` unlinks it and opens fresh, and that is the **only** path out:
+behind. Opening a connection unlinks it first, and that is the **only** path out:
 `disconnect` reads every cold shape as "already disconnected" and clearing stray
 files is explicitly not its job. Refusing would leave the remote permanently
 unconnectable with no in-product remedy. It is safe because the path is ours and
@@ -1410,10 +1428,47 @@ ControlPath fails `unlink` with `EISDIR` and is reported with its errno. It also
 makes failure self-healing — a `connect` that dies after the spawn leaves a
 socket the next one reclaims.
 
-The consequence, stated rather than hidden: **an `exec` never creates the
-master.** Without a `connect` every command pays its own authentication and
-still works. That is the degradation the transport is designed around, and both
-directions are pinned by `tests/ssh-live.test.mjs`.
+### The login rule
+
+**Every login that opens a connection goes through `logIn`** (`kinds/sshclient.mjs`), and
+after a refused one nothing logs in to that account again until somebody presses Connect.
+
+| Caller | Opens | |
+|---|---|---|
+| `connect` (backend) | the shared connection | `asked`: tries whatever was refused, and clears the refusal once a connection is up |
+| `ensureConnected` (launcher) | the shared connection, when nothing answers at its socket | all who wait share one opening, its failure included |
+| `fileShells().open` (launcher) | a pool's own connection | |
+
+- **Whether the connection is up** is asked of the local socket (`masterAnswers`): no
+  process, nothing sent to the remote, and the master is left alone.
+- **The logins of one account run one after another in a process** (`inTurn`). The next one
+  finds the refusal of the one before it and does not log in.
+- **The refusal is a file beside the sockets**, as the launcher and the backend are two
+  processes: `<identityHash>.refused`, mode 0600, with the error's code and message.
+- **Only the words of the login's own ssh are remembered**, which runs no command of
+  anybody's. A `git push` that prints the same words changes nothing. Unreachable, a timeout
+  and a host key failure are the answer of whoever waited, and are kept nowhere.
+- **`Session.handle` answers every request frame with a refusal on file**, right after
+  `lookup`. A command that is running goes on. Its kill relay uses the connection while it is
+  up, with `ProxyCommand=false`, so that it never logs in: with no connection, or no room on
+  it, the reap is reported as not proved, with the refusal.
+- **A Disconnect during an opening**: the route switches the remote off before it closes the
+  socket. Whoever waited looks the remote up again (`Session.#connected`), closes the
+  connection if it is off, and answers so.
+
+**Two processes at the same moment** can each make one attempt: a second launcher, or
+Connect on another remote with the same account. There is no lock. File connections cannot
+collide, as each has a path of its own. For the shared one:
+
+| The later process | Then | What stays behind |
+|---|---|---|
+| checks after the first has opened | finds it up and does not log in | nothing |
+| logs in while the first does, and finds the socket taken (`SOCKET_TAKEN`) | has logged in once for nothing. `ensureConnected` sees the socket answer and goes on; a Connect reports the error and works when pressed again | an idle `ssh -N` that owns no socket, until its connection drops or it is killed. It runs nothing and cannot cause a login |
+| checks before the first has opened, and unlinks after | removes the first's live socket and opens its own | the first connection, out of reach of Disconnect, until `ControlPersist` ends it. Ending, it may remove the second's socket; the next command then opens another |
+
+**Outside the rule**: past `MaxSessions` a command or terminal logs in by itself, and a
+refusal of that login is its own error, not remembered. A kill relay whose connection is gone
+does too, unless a refusal is on file. The baseline probe opens nothing.
 
 **`reachability` never connects.** It is `-O check` against the socket, bounded
 at 5 s, mirroring docker's "a daemon query, never a round trip INTO the target,
@@ -1459,35 +1514,30 @@ says so of the stored `loginShell`; a host not determined gets the shared script
 | | First look | Second look |
 |---|---|---|
 | Finds | Git Bash's own processes and the native programs they started, in `/proc` | every native program of the same user |
-| When | always | only with `handle.anyProgram` (set in `Session.#spawnExec`) and on Git Bash, not WSL |
-| How | bash builtins; a background reader prints one line per entry | PowerShell compiles a small class (`NATIVE_CLASS`) |
+| When | always | only with `handle.anyProgram` (set in `Session.#exec`) and on Git Bash, not WSL |
+| How | one loop of bash builtins | PowerShell compiles a small class (`NATIVE_CLASS`) |
 | Match | one entry of `/proc/<pid>/environ` equal to `CC_EXEC_TOKEN=<token>` | the same entry in the start-up environment block |
 | Ends it with | `kill -9`; a terminal's session gets HUP first | `TerminateProcess` through the handle it was read with, so a reused pid cannot be hit |
 
 - **The second look ended something:** the first is taken once more, as a native program
   can have started a shell.
-- **An entry that does not answer within `READ_LIMIT_S`:** the reader is killed and a new
-  one goes on behind that entry. After `MAX_STOPS` of them the rest is given up.
-- **Such an entry is in doubt only if its process started after the command**, by its
-  `stat` and `handle.startedAt`. Age never decides whether a process is read: a wrong age
-  must not hide one of the command's.
-- **Limits:** `WINDOWS_REAP_TIMEOUT_MS` for the client, longer than the script takes by its
-  own (`READ_LIMIT_S`, `NATIVE_LIMIT_S`). Nothing waits for it except shutdown, which
-  stays at `REAP_DEADLINE_MS`; a script whose client has gone still finishes.
+- **The script has no limit of its own:** `WINDOWS_REAP_TIMEOUT_MS` bounds the client.
+  Nothing waits for it except shutdown, which stays at `REAP_DEADLINE_MS`; a script whose
+  client has gone still finishes.
+- **Known limit:** reading the `/proc` entry of a stuck Windows process may never return.
+  The reap then ends with `no answer within <n> ms`, and what is listed after that entry
+  stays.
 - **The count may include a program's console host**, which has the same environment.
 
 | The script answers | Result |
 |---|---|
 | `CCREAP ok <ended> <read>` | success |
 | `CCREAP blind`, exit 3 | warning: no environment could be read |
-| `CCREAP partial … unread=<pids>` | warning: these started after the command and could not be checked |
-| `CCREAP partial … skipped=<n>` | warning: given up after too many that could not be read |
-| `CCREAP partial … native=none` | warning: PowerShell did not answer, or may not compile |
-| `CCREAP partial … left=<n>` | warning: found, but could not be ended |
+| `CCREAP partial <ended> <read> <why>` | warning that quotes the line: native programs could not be looked for, or not ended |
 
 A `partial` counts as a failed reap for the rule above, pinned by the
-`tests/sshkind.test.mjs` test "reap: every doubt in a Windows host's answer fails it, by
-name". What the script itself finds, ends and answers is pinned by
+`tests/sshkind.test.mjs` test "reap: every doubt in a Windows host's answer fails it, in
+the script's own words". What the script itself finds, ends and answers is pinned by
 `tests/winreap.test.mjs`, and on a real host by `tests/ssh-windows-live.test.mjs`.
 
 ## Test patterns
@@ -1560,6 +1610,10 @@ global.
   assertable. They live in `helpers.mjs` because the kind suites and the API
   suite all drive them; a second copy would be a second place for the argv
   contract to drift.
+- **A stand-in ssh that counts logins** (`tests/fakeSsh.mjs` → `sshRig`): the real
+  kind, `Session` and pools over it. A login can be held (`hang`) or refused
+  (`fail`). Its connections, like those of the stand-in below, listen on a real
+  unix socket (`tests/fakeMaster.mjs`), because the provider connects to it.
 - **A stand-in Windows ssh host** (`tests/windowsSsh.mjs`): `windowsReceives` is
   the measured rule for what Git Bash behind Win32-OpenSSH does to a command
   string, and `stubWindowsSsh` is an `ssh` that applies it and runs the result in

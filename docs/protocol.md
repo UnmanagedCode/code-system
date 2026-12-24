@@ -423,13 +423,13 @@ characters per terminal.
 
 On a remote whose stored `loginShell` is `cmd` or `git-bash`, a console host stands
 between the trampoline and ssh. It sends what a screen shows, not the bytes written,
-and ssh's exit status is 0 for any command that ran; a login that fails still gives 255. `ptyTrampolineArgv({…, viaConsole: true})` and
-`src/launcher/terminal.mjs` therefore differ from the above in this:
+and ssh's exit status is 0 for any command that ran; a login that fails still gives 255. `trampoline(req, {viaConsole: true})`
+(`kinds/ptyscript.mjs`) therefore differs from the above in this:
 
 | What | Console form |
 |---|---|
 | every marker | a window title, `ESC ] 0 ; <marker> BEL`, which comes through whole. `findMarker` takes both endings |
-| the command | `<nonce> COMMAND` first: Git Bash is there, raw and `-echo`; the launcher types the plan's `typed` ("`ssh` — what goes on the wire") |
+| the command | `<nonce> COMMAND` first: Git Bash is there, raw and `-echo`; the launcher types the plan's `answers.command` ("`ssh` — what goes on the wire") |
 | the environment | on `OVERLAY`, one line of ASCII, `eval "$(echo <base64>\|base64 -d)"` (`typedBlob`), of which `<N>` is the length. A CR in a value is spelled as `$1` of a function, because Git Bash ignores a literal one in script text and a variable could be one the environment sets |
 | the size | not set by the trampoline: ssh has set it |
 | the start | after `STARTED` the trampoline waits for one byte. The launcher sends `\n`, ahead of any held input; then the terminal's settings come back, the screen is cleared and the program starts |
@@ -437,9 +437,9 @@ and ssh's exit status is 0 for any command that ran; a login that fails still gi
 - ssh is not waited for after `EXIT`: it stays while a job the program left holds the
   console.
 - What the launcher types earns no `inputAck`, and nothing is quoted from `COMMAND` on.
-- **The client ends before any marker**, on a remote whose `loginShell` is not
-  `posix`: `classifyFailure` also gets `terminal: true` and `stderrTail`, the end of
-  what was printed. The rows are in "How an ssh failure becomes a code".
+- **The client ends before any marker**: `classifyFailure` gets `terminal: true`, the
+  `loginShell` and `stderrTail`, the end of what was printed, and reads them on a remote
+  whose `loginShell` is not `posix`. The rows are in "How an ssh failure becomes a code".
 
 ### Refusals before anything starts
 
@@ -448,6 +448,7 @@ and ssh's exit status is 0 for any command that ran; a login that fails still gi
 | pty exec while `pty` is not advertised | `error` `EUNSUPPORTED` |
 | `cols`/`rows` outside `1..PTY_DIM_MAX`, a non-string `term`, a non-object `pty`, `shell`/`env`/`timeoutMs` present, `argv` empty or not strings, an `envOverlay` name outside cc's `ENV_NAME_RE` or a non-string value, a blob larger than `PTY_INPUT_WINDOW_BYTES` | `error` `EPROTO`, id-addressed |
 | `signal` or `detach` naming a terminal | ignored (§5 allows it) |
+| ssh: the connection it would share cannot be opened, or a refused login is on file | `error` with that failure ("How an ssh failure becomes a code") |
 
 ### Credit
 
@@ -625,7 +626,7 @@ it, and cc takes a listing as complete.
 
 | | |
 |---|---|
-| Hosts | a kind with `Transport.mayBeWindows` (ssh) whose stored `baseline.loginShell` is not `posix`, an absent one included |
+| Hosts | a kind whose `Transport.hasDrives` says so (ssh), for one whose stored `baseline.loginShell` is not `posix`, an absent one included |
 | Requests | a path with `list` that spells `/` (`/`, `/.`, `/./.`). A looked-up `/` gets no drives |
 | Added | each top-level mount in the host's `/proc/mounts` that the listing lacks, once |
 | Left out | a mount that cannot be stat'd, such as a drive that is not ready; a mount below another folder; a name `/proc/mounts` escapes |
@@ -684,7 +685,7 @@ card's credentials add, before `--`:
 is **never** in argv. `kinds/askpass.sh` answers only a prompt matching
 `*[Pp]assword*`; every other prompt gets exit 1, so ssh fails instead of
 hanging. Every invocation (`connect`, `reachability`, `disconnect`, `reap`,
-`spawnPlan`, `ptyPlan`, `fileShells`) takes both halves from `sshAuth` in `kinds/ssh.mjs`. A password
+`spawnPlan`, `ptyPlan`, `fileShells`) takes both halves from `sshAuth` in `kinds/sshclient.mjs`. A password
 remote's `connect` first runs `<cli> -V` and refuses below OpenSSH 8.4; a key
 remote's `connect` refuses a missing, unreadable or group/world-accessible file.
 The ControlPath hash appends `\0password` or `\0key:<path>` when a credential is
@@ -695,11 +696,11 @@ with `wireQuote`, joined with spaces, **and prefixed with one space**, so the
 string never begins with `'`. Win32-OpenSSH, when Git for Windows' `bash.exe` is
 its default shell, drops every argument after the first word of a command that
 begins with `'`; a POSIX login shell skips the blank, so Linux targets parse the
-same argv. `remoteCommand` in `kinds/ssh.mjs` is the one function that builds
+same argv. `remoteCommand` in `kinds/sshcommand.mjs` is the one function that builds
 the string, for `spawnPlan`, `ptyPlan`, `fileShells` and `reap` alike.
 
 **One spelling, exact on every host this provider serves** (`wireQuote` and
-`remoteCommand` in `kinds/ssh.mjs`). It is `shellQuote`'s, except for these. A
+`remoteCommand` in `kinds/sshcommand.mjs`). It is `shellQuote`'s, except for these. A
 command with none of them has exactly `shellQuote`'s bytes.
 
 | In a word | Sent as | Why |
@@ -719,7 +720,7 @@ nothing else. bash, dash, BusyBox ash and fish are tested; fish was measured fro
 bash and starts `%SYSTEMROOT%\System32\WindowsPowerShell\v1.0\powershell.exe` for a caller's
 own command. Its answers: `docs/architecture.md` → "How a Windows host is reaped".
 
-**How that string reaches the host** (`commandDelivery` in `kinds/ssh.mjs`) depends
+**How that string reaches the host** (`commandDelivery` in `kinds/windows.mjs`) depends
 on the stored `baseline.loginShell`, which the baseline probe records for ssh:
 
 | `loginShell` | Recorded when the shell that answered is |
@@ -868,7 +869,7 @@ leading space in front of the first):
 /bin/sh -c <RUN_SCRIPT> sh <nonce> <dir> [-i] -- [CC_REMOTE=<id>] CC_EXEC_TOKEN=<tok> <command…>
 ```
 
-`RUN_SCRIPT` (owned by `kinds/ssh.mjs`) enters the cwd, runs the command as its child and
+`RUN_SCRIPT` (owned by `kinds/sshcommand.mjs`) enters the cwd, runs the command as its child and
 prints the **completion marks** round it. It is one line; wrapped here for reading:
 
 ```
@@ -941,7 +942,7 @@ script, which `shift`s them off before `env` runs, and never begin with `-`.
 | `-o StrictHostKeyChecking=accept-new` | always, on both credential paths. An unknown host key is accepted and recorded, a changed one refused — never a prompt. See *The `known_hosts` policy* |
 | `-o ConnectTimeout=5` | always. With `BatchMode`, this is what makes an unreachable host answer in seconds rather than hang past cc's deadline |
 | `-o ControlPath=<path>` | provider-computed, never configurable — formula in `docs/architecture.md` |
-| `-o ControlMaster` | **`no` on every operation**; `yes` only in `connect`, and only after its own `no` pre-check found no master. `no` means "use a master if one exists, never create one", so the exec path needs no directory and `spawnPlan` stays pure. **`-M` is never emitted**: doubled with `-o ControlMaster=yes` it means `ask`, which `BatchMode` cannot answer (measured) |
+| `-o ControlMaster` | **`no` on every operation**; `yes` only where a connection is opened (the four steps below), and only after their own `no` pre-check found no master. `no` means "use a master if one exists, never create one", so the plan needs no directory and `spawnPlan` stays pure. **`-M` is never emitted**: doubled with `-o ControlMaster=yes` it means `ask`, which `BatchMode` cannot answer (measured) |
 | `-o ControlPersist=600` | finite, so a master orphaned by a crashed launcher reaps itself |
 | `-p <port>` | only when the card sets a `port`, as two argv elements right after `ControlPersist` and before any credential options. Part of the shared option block, so every dial carries it (exec, `-O check`, connect's master, `-O exit`, the kill relay); the `-V` probe does not dial and has none. Unset emits nothing, so ssh's own default (22, or the config's `Port`) applies. Under an explicit `ControlPath`, `-O check`, `-O exit` and a multiplexed exec ignore `-p` (measured); the port separates masters only through the ControlPath |
 | `UserKnownHostsFile` | **never set**: keys are recorded in, and checked against, the operator's own `known_hosts`. See below |
@@ -970,14 +971,16 @@ The remote command is built as above, from the words
 | `ControlPath` | new for every pool, in the directory `connect` uses, so no session is taken from commands and terminals |
 | `ProxyCommand=false` | a session the server refuses (`MaxSessions`) ends the client with exit 255 at once; ssh would otherwise log in by itself |
 | the connection | opened by the four steps below with `ServerAliveInterval=15` and `ServerAliveCountMax=3`; `-O exit` closes it with the pool |
-| refused login | `Permission denied (…)`, or `Received disconnect from …: Too many authentication failures`, on any line of ssh's stderr: `error` `EUNKNOWN` saying to correct the credential, then Disconnect and Connect. It is kept in `<identityHash>.refused` beside the sockets (0600, no password in it), and every later file operation gets it without a dial, in every launcher, until `connect` succeeds |
+| refused login | `Permission denied (…)`, or `Received disconnect from …: Too many authentication failures`, on any line of ssh's stderr: `error` `EUNKNOWN` saying to correct the credential, then Disconnect and Connect. It is kept in `<identityHash>.refused` beside the sockets (0600, no password in it), and every later request frame of the remote gets it without a dial, in every launcher, until `connect` succeeds |
 | any other failure | classified as below, kept nowhere, tried again by the next operation |
 
+**The shared connection** is opened before a command or terminal that finds none, by the
+same four steps and with the same two rows for a failure. All that wait get one answer.
 The identity is that of the ControlPath of commands: cards with the same user, host, port
 and kind of credential share a refusal, and Connect on any of them clears it.
 
-**`connect` is four steps, in this order, and it is idempotent.** Once a master is up it
-removes a kept refusal. Steps 1, 3 and
+**Opening a connection is four steps, in this order, and it is idempotent.** Once a master is
+up, `connect` removes a kept refusal. Steps 1, 3 and
 4 each spawn ssh — **three spawns**, in two invocation shapes (`-O check` twice,
 `-N -f` once); steps 2 and 4 each also do one filesystem operation.
 
@@ -1013,7 +1016,7 @@ constant or the provider-computed ControlPath.
 
 - **The recording dial writes one line to stderr first**: `Warning: Permanently
   added '<host>' (<TYPE>) to the list of known hosts.` (CRLF). It never reaches a
-  command's stderr: `connect` discards it, and on an exec that dials without a master it
+  command's stderr: `connect` discards it, and on an exec that dials past `MaxSessions` it
   comes before the start mark. It is a measured lead-in for the classifier, so an auth
   refusal behind it still classifies.
 - **Precedence.** A command-line `-o` beats `~/.ssh/config`, so `accept-new`
@@ -1060,12 +1063,12 @@ once, in `.wiki/gotchas/ssh-controlmaster-transport.md` §1.
 |---|---|---|---|
 | 255 | stderr | `ssh: connect to host …` / `ssh: Could not resolve hostname …` | `ENOREMOTE`, naming the **configured** host |
 | 255 | stderr | `hostname contains invalid characters` | `ENOREMOTE`, naming the configured host |
-| 255 | stderr | `Permission denied (publickey…` on a line of ssh's own **opening**; ssh prefixes it on that line with `<user>@<host>: ` | `EUNKNOWN` naming `~/.ssh/config`, the agent and `CODE_SYSTEM_SSH` — **never `ENOREMOTE`**: our access failing is not the remote being absent |
-| 255 | stderr | `@@@…@` then `@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @` as the **first two lines** — a changed host key. ssh's `Host key verification failed.` closes this ~900-byte banner, past the 512-byte head the classifier receives, so the banner's opening is the anchor | `EUNKNOWN` naming the change and `ssh-keygen -R`, same reason |
-| 255 | stderr | `Host key verification failed` on a line of ssh's own **opening** — either the first line, or the second when ssh prefixes it (with CRLF) with `No <type> host key is known for … strict checking.` Reached only when `CODE_SYSTEM_SSH` forces strict checking | `EUNKNOWN` naming `known_hosts` and `CODE_SYSTEM_SSH`, same reason |
+| 255 | stderr | `Permission denied (publickey…` on any line, with or without `<user>@<host>: ` in front, or `Received disconnect from …: Too many authentication failures` | `EUNKNOWN` naming `~/.ssh/config`, the agent and `CODE_SYSTEM_SSH` — **never `ENOREMOTE`**: our access failing is not the remote being absent |
+| 255 | stderr | the line `@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @` — a changed host key. ssh's `Host key verification failed.` closes this ~900-byte banner, past the head the classifier receives | `EUNKNOWN` naming the change and `ssh-keygen -R`, same reason |
+| 255 | stderr | `Host key verification failed` at the start of any line; ssh may prefix it with the line `No <type> host key is known for … strict checking.` Reached only when `CODE_SYSTEM_SSH` forces strict checking | `EUNKNOWN` naming `known_hosts` and `CODE_SYSTEM_SSH`, same reason |
 | **127** | stderr | one line opening `env: ` — GNU `env: '<argv0>': No such file or directory`, BusyBox `env: can't execute '<argv0>': No such file or directory`. GNU adds a hint line, `env: use -[v]S to pass options in shebang lines`, when the command name contains whitespace; that exact line (`ENV_SHEBANG_HINT`) is the only permitted second line | `ENOENT` — §5's "a command that never started is an `error` frame, not an `exit` frame" |
 | **125** | stderr | `code-system: cannot change directory to <dir>: <the login /bin/sh's own cd diagnostic>`, **opening** stderr — our marker, from `RUN_SCRIPT` | `ENOENT`, same reason. **Note the different exit code.** `125` + an `env: ` line is the *command's own* failure (a nested `env`), and `127` + our marker is too |
-| **125** | stderr | `code-system: this login shell is cmd.exe`, **opening** stderr: the guard's answer | `EUNKNOWN` (`cmdShellText`, `src/launcher/hostos.mjs`): the shell is not the one last recorded, nothing was run, Disconnect and Connect |
+| **125** | stderr | `code-system: this login shell is cmd.exe`, **opening** stderr: the guard's answer | `EUNKNOWN` (`cmdShellText`, `src/launcher/kinds/windows.mjs`): the shell is not the one last recorded, nothing was run, Disconnect and Connect |
 | **125** | stderr | `code-system: Git Bash was not found`, **opening** stderr: the starter's answer | `EUNKNOWN` (`NO_GIT_BASH_TEXT`): the places looked in, and to install Git for Windows |
 | anything else | — | — | **not a transport failure**: the command's own `exit` frame |
 
@@ -1085,25 +1088,15 @@ needs none: the local ssh client prints it, and no console host sees it.
 | the window title `…conhost.exe` | `changedShellText`: a Windows host whose default shell is not the one last recorded; nothing was run, Disconnect and Connect |
 | `Session open refused by peer`, at exit 255 | the shared connection had no room and a connection of its own failed, with ssh's last line. Not retried |
 
-**Two anchors are in use, and the difference is measured rather than stylistic.**
-The rows whose wording *opens the stream* are matched with `startsWith` on the
-stream — the strictest available; the changed-key banner opens it too, and is
-matched as its first two whole lines. The auth and unknown-host-key rows cannot
-be: neither
-wording opens the stream (ssh prefixes the first on its line and the second with
-a whole line). They are matched **per line, within ssh's own opening**: the walk
-takes the first line that matches, and stops as soon as a line is neither a
-match nor one of the measured lead-in lines (strict checking's `No <type> host
-key is known …`, and the `Warning: Permanently added …` notice a first
-connect writes). Forging either therefore requires exiting
-exactly 255 (or 127 / 125 with those rows' bytes), writing **nothing** to stdout, and putting
-ssh's exact bytes at the *start* of stderr. These rows report the **whole**
-normalised diagnostic as `stderr` and quote the **matched line** in the message,
-because ssh's host-key refusal spans two lines and the first is the less useful
-half.
+**A wording that opens the stream is matched there** (`startsWith`). The refused login, the
+two host key rows and the refused terminal are matched **on whichever line they stand**,
+because a server's banner, the `Warning: Permanently added …` notice of a first connect, or a
+line of ssh's own may come first. That is safe because these rows are read only where no
+command of a caller's has run: for an exec the start mark says so. They report the **whole**
+normalised diagnostic as `stderr` and quote the **matched line** in the message.
 
-**The baseline probe acts on the two `cmd.exe` answers** (`probeBaseline` in
-`src/baseline.mjs`; `ProtocolError.reason`, which is on no wire). It always asks as
+**The baseline probe acts on the two `cmd.exe` answers** (`askHost` in
+`src/launcher/kinds/windows.mjs`; `ProtocolError.reason`, which is on no wire). It always asks as
 if no `loginShell` were stored:
 
 | Answer to the guarded probe | Then |
@@ -1125,8 +1118,8 @@ refusal, but after the start mark, so it is the command's own exit with its text
 **The `env` row can be forged by the command.** Its bytes come after the start mark in
 both cases. A command's own 125 with `env:`
 text, or its own 127 followed by other stderr lines, usually gets an `exit` frame,
-but the classifier sees only the stderr head (`HEAD_BYTES` in `session.mjs`,
-`CLASSIFY_HEAD_BYTES` in `run.mjs`), so these residuals remain:
+but the classifier sees only the stderr head (`HEAD_BYTES` in
+`run.mjs`), so these residuals remain:
 
 - **Nested `env`.** A command whose only act is a failing nested `env` exec exits
   127 with a byte-identical `env: ` line and an empty stdout, which
@@ -1597,7 +1590,7 @@ matches how it reaches argv.
 in play. For `host` and `docker` nothing validated here reaches a shell at all —
 the core spawns argv directly and `fileops.mjs` quotes what it interpolates. For
 `ssh` the remote command **is** tokenized by a shell on the target, which is
-why `kinds/ssh.mjs` quotes every token it interpolates and hands ssh one argv
+why `kinds/sshcommand.mjs` quotes every token it interpolates and hands ssh one argv
 element. Either way the operand rule is about the **argv/option boundary**: a
 leading `-` in a stored `host`/`user` is an option to the *local* ssh client,
 before any remote shell exists.)

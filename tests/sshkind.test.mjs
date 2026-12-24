@@ -17,16 +17,16 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  CONTROL_PATH_MAX, SSH_ENV, controlDir, controlPathFor, createSshTransport, sshBaseArgs,
-  sshCliArgv,
-} from '../src/launcher/kinds/ssh.mjs';
+import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
+import { CONTROL_PATH_MAX, controlDir, controlPathFor, sshBaseArgs, sshCliArgv } from '../src/launcher/kinds/sshclient.mjs';
+import { SSH_ENV } from '../src/launcher/kinds/sshfailure.mjs';
 import { shellQuote } from '../src/launcher/fileops.mjs';
 import { safeKill, stubSshCli as stubSsh, unmarked } from './helpers.mjs';
 import { stubWindowsSsh } from './windowsSsh.mjs';
 import { PROBE_SCRIPT, probeBaseline } from '../src/baseline.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
-import { ptyTrampolineArgv } from '../src/launcher/kinds/ptyscript.mjs';
+import { trampoline } from '../src/launcher/kinds/ptyscript.mjs';
+import { HOST_LINE } from '../src/launcher/kinds/windows.mjs';
 import { reapScriptFor } from '../src/launcher/kinds/reapscript.mjs';
 import { buildWindowsReapScript } from '../src/launcher/kinds/winreap.mjs';
 
@@ -717,8 +717,7 @@ test('classifyFailure: an auth or host-key failure is EUNKNOWN, never ENOREMOTE'
   assert.notEqual(denied.code, 'ENOREMOTE');
   assert.match(denied.message, /ssh config|agent/i, 'and the message names where the fix lives');
 
-  // TWO MEASURED SHAPES, and the second is why the guard is `includes` rather
-  // than `startsWith`. With StrictHostKeyChecking `ask` the refusal is that line
+  // TWO MEASURED SHAPES, and the second is why the guard looks at every line. With StrictHostKeyChecking `ask` the refusal is that line
   // alone; with an explicit `StrictHostKeyChecking yes` ssh PREFIXES it, and
   // writes both lines with CRLF. A `startsWith` guard misses the
   // prefixed shape and reports a host-key refusal as the command's own exit 255
@@ -756,8 +755,8 @@ test('classifyFailure: an auth or host-key failure is EUNKNOWN, never ENOREMOTE'
 // ssh's changed-host-key refusal, the MEASURED bytes (OpenSSH_10.0p2, against
 // the live fixture with a wrong ed25519 key on file): 903 bytes, CRLF lines with
 // one bare LF inside. `Host key verification failed.` is the LAST line, past the
-// 512-byte head that session.mjs and run.mjs hand the classifier — so the row is
-// anchored on the banner's first two lines, and this test feeds the head only.
+// 512-byte head the classifier gets — so the row is anchored on the banner's own
+// title, and this test feeds the head only.
 const CHANGED_KEY_STDERR = '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\n'
   + '@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\n'
   + '@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\r\n'
@@ -794,21 +793,23 @@ test('classifyFailure: a CHANGED host key is EUNKNOWN naming the change, from th
   // The guards every row shares.
   assert.equal(classify({ code: 255, stdout: 'out', stderr: head }), null, 'stdout means a command ran');
   assert.equal(classify({ code: 1, stdout: '', stderr: head }), null, 'ssh refuses with 255 only');
-  assert.equal(classify({ code: 255, stdout: '', stderr: `my own line\n${head}` }), null,
-    'the banner must OPEN stderr, or a command\'s own output got there first');
+  assert.equal(classify({ code: 255, stdout: '', stderr: head, started: true }), null, 'a nested ssh wrote it');
 });
 
 // PINS the first-connect lead-in. `accept-new` writes `Warning: Permanently
-// added …` before an authentication refusal, so without it among the measured
-// lead-in lines a first connect with a bad credential reads as the command's
-// own exit 255.
-test('classifyFailure: the known_hosts "Permanently added" lead-in does not hide an auth refusal', () => {
-  const v = classify({
-    code: 255, stdout: '',
-    stderr: `${KEY_RECORDED_LINE}root@172.17.0.4: Permission denied (publickey,password).\r\n`,
-  });
-  assert.equal(v?.code, 'EUNKNOWN');
-  assert.match(v.message, /Permission denied/, 'the message quotes the refusal, not the notice');
+// added …` before an authentication refusal, and a server its own banner. Neither may
+// hide the refusal, in either of ssh's two wordings for it.
+test('classifyFailure: what comes ahead of an auth refusal does not hide it', () => {
+  for (const lead of [KEY_RECORDED_LINE, 'Authorized use only.\r\n\r\nCall 555 for help.\r\n']) {
+    for (const refusal of [
+      'root@172.17.0.4: Permission denied (publickey,password).',
+      'Received disconnect from 172.17.0.4 port 22:2: Too many authentication failures',
+    ]) {
+      const v = classify({ code: 255, stdout: '', stderr: `${lead}${refusal}\r\n`, started: false });
+      assert.equal(v?.code, 'EUNKNOWN');
+      assert.ok(v.message.endsWith(refusal), 'the message quotes the refusal, and nothing else');
+    }
+  }
   assert.equal(classify({ code: 255, stdout: '', stderr: KEY_RECORDED_LINE }), null,
     'the notice alone classifies nothing');
 });
@@ -878,17 +879,16 @@ test('classifyFailure: a command cannot forge a transport verdict', () => {
   // there swallows the command's own exit status and points the operator at
   // their own ~/.ssh/config to fix somebody else's failure.
   //
-  // These bytes are INDISTINGUISHABLE from our own refusal by content — the
-  // discriminator is position: when OUR authentication fails the command never
-  // ran, so ssh's diagnostic OPENS stderr. A command that ran has its own
-  // output in front of it.
+  // These bytes are INDISTINGUISHABLE from our own refusal by content — what tells
+  // them apart is the start mark: when OUR authentication fails the command never ran.
   for (const stderr of [
     "Cloning into 'dep'...\nroot@inner: Permission denied (publickey).\nfatal: Could not read from remote repository.\n",
     "Cloning into 'dep'...\nHost key verification failed.\nfatal: Could not read from remote repository.\n",
     "Submodule 'x' (git@h:x) registered\nHost key verification failed.\n",
     "warning: something\nroot@inner: Permission denied (publickey).\n",
+    'root@inner: Permission denied (publickey).\n',
   ]) {
-    assert.equal(classify({ code: 255, stdout: '', stderr }), null,
+    assert.equal(classify({ code: 255, stdout: '', stderr, started: true }), null,
       `a nested ssh inside the command must stay the COMMAND's failure: ${JSON.stringify(stderr)}`);
   }
   // …and the same wording buried mid-LINE rather than mid-stream.
@@ -951,40 +951,6 @@ test('classifyFailure: the never-started arms cannot be crossed or forged', () =
   assert.equal(classify({ code: 125, stdout: '', stderr: 'code-system: some other message\n' }), null);
   assert.equal(classify({ code: 125, stdout: '', stderr: marker })?.code, 'ENOENT');
   assert.equal(classify({ code: 127, stdout: '', stderr: envLine })?.code, 'ENOENT');
-});
-
-// PINS THE BLANK-LINE BOUNDARY, in both directions, because the two differ and
-// nothing else fixes where the line falls. `allOf` trims the whole stream
-// before `sshOwnLine` splits it, so:
-//
-//  - a LEADING blank is normalised away and the wording still classifies. The
-//    wrong implementation this catches is an `allOf` that stopped trimming (or
-//    trimmed only `\r`): a genuine refusal arriving with a leading newline
-//    would then stop being classified at all.
-//  - an INTERIOR blank TERMINATES the walk. The wrong implementation this
-//    catches is the plausible "robustness" edit of SKIPPING blank lines instead
-//    of stopping at them — which re-opens the mid-stream hole for any command
-//    whose own output ends in a blank line before a nested ssh's message.
-//
-// The asymmetry is deliberate: ssh's own diagnostic has no interior blank line
-// (measured — the prefixed shape is two adjacent CRLF lines), so refusing a
-// shape ssh does not produce is the conservative direction, while a leading
-// newline changes nothing about who wrote the message.
-test('classifyFailure: a LEADING blank is normalised away; an INTERIOR one stops the walk', () => {
-  // Leading — still ours.
-  assert.equal(classify({ code: 255, stdout: '', stderr: '\nHost key verification failed.\n' })?.code,
-    'EUNKNOWN');
-  assert.equal(classify({ code: 255, stdout: '', stderr: '\r\n  \nroot@h: Permission denied (publickey).\n' })?.code,
-    'EUNKNOWN');
-
-  // Interior — between ssh's OWN preamble and the match, which is the only
-  // place a blank-skipping mutant differs from the shipped walk. ssh does not
-  // emit this, so refusing it is correct rather than merely safe.
-  assert.equal(classify({
-    code: 255, stdout: '',
-    stderr: 'No ED25519 host key is known for 1.2.3.4 and you have requested strict checking.\n'
-      + '\nHost key verification failed.\n',
-  }), null, 'a blank line is not one of ssh\'s own opening lines — the walk must stop, not skip');
 });
 
 // ── U13-U16: the async seams, driven through a stub ssh ──────────────
@@ -1453,52 +1419,48 @@ test('reap: a Windows host gets longer to answer than any other', async (t) => {
 });
 
 // PINS what a Windows host is asked to do: its own script, whichever shell answers there,
-// built from the handle's own `anyProgram`, `sid` and age. A flag or a start time lost on
-// the way would leave native programs running, or put nothing or everything in doubt.
+// built from the handle's own `anyProgram` and `sid`. A flag lost on the way would leave
+// native programs running, or a terminal's session.
 test('reap: a Windows host is sent its own script, with what the handle says', async (t) => {
   const dir = await withTmpdir(t);
-  const now = Date.now();
-  t.mock.method(Date, 'now', () => now);
   const sent = path.join(dir, 'sent');
   const tr = await scriptedSsh(t, `for a; do last=$a; done; { printf '%s' "$last"; cat; } > '${sent}'; echo 'CCREAP ok 2 3'`);
-  const scriptFor = async (handle) => {
-    assert.equal(await tr.reap(CONFIG, handle), 2);
-    const text = await fs.readFile(sent, 'utf8');
-    const words = text.slice(text.indexOf(" '/bin/bash' '-c' ")).replace(/( #\w+|\n\}\n)$/, '');
-    const [shell, flag, script, ...more] = shellTokens(words);
-    assert.deepEqual([shell, flag, more], ['/bin/bash', '-c', []]);
-    return script;
-  };
-  const ageOf = (script) => Number(/^since=.*\*10-(\d+)\)\)/m.exec(script)[1]);
   for (const loginShell of ['git-bash', 'cmd']) {
-    const base = { pid: null, token: 'tok', remoteId: 'r1', loginShell, startedAt: now };
-    const youngest = ageOf(await scriptFor(base));
-    assert.ok(youngest > 0, 'never younger than the command, as the reap takes time to arrive');
     for (const over of [{}, { anyProgram: true }, { sid: '77' }]) {
-      const handle = { ...base, ...over, startedAt: now - 3_600_000 };
-      assert.equal(await scriptFor(handle), buildWindowsReapScript(handle, { ageMs: youngest + 3_600_000 }),
-        `${loginShell} ${JSON.stringify(over)}`);
+      const handle = { pid: null, token: 'tok', remoteId: 'r1', loginShell, ...over };
+      assert.equal(await tr.reap(CONFIG, handle), 2);
+      const text = await fs.readFile(sent, 'utf8');
+      const words = text.slice(text.indexOf(" '/bin/bash' '-c' ")).replace(/( #\w+|\n\}\n)$/, '');
+      assert.deepEqual(shellTokens(words), ['/bin/bash', '-c', buildWindowsReapScript(handle)], `${loginShell} ${JSON.stringify(over)}`);
     }
   }
 });
 
-// PINS that a Windows host's answer with a doubt in it is a failed reap, which says how
-// many it ended, what is in doubt, and that something may be left. `ok` is the control.
-test('reap: every doubt in a Windows host\'s answer fails it, by name', async (t) => {
+// PINS that a Windows host's answer with a doubt in it is a failed reap, which quotes what
+// the script said, also when its client was still open at the limit. `ok` is the control.
+test('reap: every doubt in a Windows host\'s answer fails it, in the script\'s own words', async (t) => {
   await withTmpdir(t);
-  const answer = async (line) => reapOn(await scriptedSsh(t, `echo '${line}'`), 'git-bash');
-  assert.equal(await answer('CCREAP ok 2 5'), 2);
-  await Promise.all([
-    ['unread=41,42', [/could not be checked: 41, 42\b/]],
-    ['skipped=7', [/\b7 more processes were not checked/]],
-    ['native=none', [/native Windows programs could not be looked for/]],
-    ['left=3', [/\b3 native Windows programs could not be ended/]],
-    ['unread=41 skipped=7 left=3', [/checked: 41\b/, /\b7 more/, /\b3 native/]],
-  ].map(async ([why, says]) => {
-    const failed = await answer(`CCREAP partial 2 5 ${why}`);
-    assert.equal(typeof failed, 'string', `${why}: it must reject`);
-    for (const say of [/ended 2\b/, /may have survived/, ...says]) assert.match(failed, say, why);
-  }));
+  const answer = async (script, loginShell = 'git-bash') => reapOn(await scriptedSsh(t, script), loginShell);
+  assert.equal(await answer('echo CCREAP ok 2 5'), 2);
+  const doubt = 'echo CCREAP partial 2 5 one could not be ended';
+  // The short limit of any other host, so that the test need not wait for the long one.
+  for (const failed of await Promise.all([answer(doubt), answer(`${doubt}; exec sleep 20`, 'posix')])) {
+    assert.match(failed, /CCREAP partial 2 5 one could not be ended.*may have survived/);
+  }
+});
+
+// PINS the same on a refused account whose connection is still up: the relay ran there, and
+// what it answered is the news, not the refusal.
+test('reap: a doubt in the answer is quoted on a refused account too', async (t) => {
+  await withTmpdir(t);
+  const tr = await scriptedSsh(t, `case " $* " in
+*' -O '*) exit 255 ;;
+*' -N '*) echo 'Permission denied (password).' >&2; exit 255 ;;
+esac
+echo CCREAP partial 2 5 one could not be ended`);
+  await assert.rejects(tr.connect(CONFIG));
+  assert.ok(await tr.refused(CONFIG), 'the refusal is on file');
+  assert.match(await reapOn(tr, 'git-bash'), /CCREAP partial 2 5 one could not be ended.*may have survived/);
 });
 
 // ── U18: where the control directory is created, and where it is NOT ──
@@ -1670,7 +1632,8 @@ test('the live-ssh gate needs BOTH a daemon and a client, and says so when it sk
 // ── terminals: ptyPlan ───────────────────────────────────────────────
 
 const PTY_REQ = {
-  command: ['/bin/sh', '-c', 'TRAMPOLINE', 'sh', 'nonce', '/w'], token: 'tok', remoteId: 'r1', loginShell: 'posix',
+  nonce: 'n', token: 'tok', cwd: '/w', cols: 80, rows: 24, argv: ['x'], overlay: Buffer.from('abc'), remoteId: 'r1',
+  loginShell: 'posix',
 };
 
 // PINS the terminal's ssh argv: `-tt` in place of `-T` (a tty forced even with
@@ -1688,8 +1651,9 @@ test('ptyPlan: -tt not -T, LogLevel=ERROR, no escape char, plumbing on the tramp
   assert.ok(runIndex(p.args, ['-o', 'LogLevel=ERROR']) !== -1);
   assert.ok(runIndex(p.args, ['-e', 'none']) !== -1);
   assert.ok(runIndex(p.args, ['-o', 'ControlMaster=no']) !== -1, 'it multiplexes when a master exists');
+  const { command } = trampoline(PTY_REQ, { mode: 'child' });
   assert.deepEqual(p.args.slice(-3), ['--', DEST,
-    ` ${['/usr/bin/env', '--', 'CC_REMOTE=r1', 'CC_EXEC_TOKEN=tok', ...PTY_REQ.command].map(shellQuote).join(' ')}`]);
+    ` ${['/usr/bin/env', '--', 'CC_REMOTE=r1', 'CC_EXEC_TOKEN=tok', ...command].map(shellQuote).join(' ')}`]);
   assert.equal(p.env, undefined, 'no credential, no client env of its own');
   const pw = transport().ptyPlan({ ...CONFIG, password: 'pw' }, PTY_REQ);
   assert.equal(pw.env?.CODE_SYSTEM_SSH_PASSWORD, 'pw', 'a password remote still carries it in the client env');
@@ -1700,14 +1664,13 @@ test('ptyPlan: -tt not -T, LogLevel=ERROR, no escape char, plumbing on the tramp
 // nothing else may. Neither has anything typed into it but the environment.
 test('ptyPlan: a Linux host, and one not checked yet, are sent exactly this string and nothing more', async (t) => {
   await withTmpdir(t);
-  const command = ptyTrampolineArgv({ nonce: 'n', cwd: '/w', cols: 80, rows: 24, mode: 'child', blobBytes: 3, argv: ['x'] });
   for (const [loginShell, sum] of [
     ['posix', '6c40b45034de2c7a1a45f0294598f7c03b905b25308dc0dd4bd65cbb238d4e55'],
     [undefined, '547047bd832ccb0dd3ee4fa7202a13c57b43ff7e1dfd8d4d461d1a0873b27317'],
   ]) {
-    const p = transport().ptyPlan(CONFIG, { command, nonce: 'n', token: 'tok', remoteId: 'r1', loginShell });
+    const p = transport().ptyPlan(CONFIG, { ...PTY_REQ, loginShell });
     assert.equal(createHash('sha256').update(p.args.at(-1)).digest('hex'), sum, String(loginShell));
-    assert.equal(p.typed, undefined, String(loginShell));
+    assert.deepEqual(p.answers, { overlay: PTY_REQ.overlay }, String(loginShell));
   }
 });
 
@@ -1737,15 +1700,13 @@ test('spawnPlan, reap, connect, disconnect and the check keep -T; only ptyPlan s
 
 // THE QUOTING SURFACE. ssh hands the far login shell ONE string, so every argv
 // word and overlay value must come out of that shell's single tokenization
-// byte-exact. Re-parsed here by a real /bin/sh with a printer in the
-// trampoline's place.
+// byte-exact. Re-parsed here by a real /bin/sh.
 test('ptyPlan: the remote string hands the far side every word byte-exact', async (t) => {
   await withTmpdir(t);
   const values = ['a file with spaces', 'two\nlines', 'hello — héllo', "it's", '$HOME', '*', 'A=b c'];
-  const p = transport().ptyPlan(CONFIG, { ...PTY_REQ, command: ['/usr/bin/printf', '%s\\0', ...values] });
-  const r = spawnSync('/bin/sh', ['-c', p.args.at(-1)], { cwd: os.tmpdir(), env: { PATH: '/usr/bin:/bin', HOME: '/nowhere' } });
-  assert.equal(r.status, 0, String(r.stderr));
-  assert.deepEqual(r.stdout.toString('utf8').split('\0').slice(0, -1), values);
+  const ptyReq = { ...PTY_REQ, argv: values };
+  const p = transport().ptyPlan(CONFIG, ptyReq);
+  assert.deepEqual(shellTokens(p.args.at(-1)).slice(4), trampoline(ptyReq, { mode: 'child' }).command);
   assert.notEqual(p.args.at(-1)[0], "'", 'the remote string never begins with a single quote');
 });
 
@@ -1764,7 +1725,7 @@ test('classifyFailure: a refused pty request is EPTY', () => {
 // host that may be Windows: by words anywhere in what came last, whatever the exit
 // code, because no command of a caller's has run. Without `terminal` the same bytes
 // are a command's own.
-test('classifyFailure: a terminal that never started is named by what came last, and only a terminal', () => {
+test('classifyFailure: a terminal that never started is named by what came last, unless the host is not Windows', () => {
   const title = '\x1b[2J\x1b]0;C:\\WINDOWS\\system32\\conhost.exe\x07';
   const full = 'mux_client_request_session: session request failed: Session open refused by peer\n';
   const denied = `${DEST}: Permission denied (publickey,password).`;
@@ -1775,10 +1736,14 @@ test('classifyFailure: a terminal that never started is named by what came last,
     [255, `${full}${denied}\n`, /me@box.*no room for another session.*Permission denied \(publickey,password\)\.$/],
   ]) {
     const res = { code, stdout: '', stderr: stderrTail, stderrTail };
-    const v = transport().classifyFailure(CONFIG, { ...res, terminal: true });
-    assert.equal(v?.code, 'EUNKNOWN', stderrTail);
-    assert.match(v.message, message);
-    assert.equal(transport().classifyFailure(CONFIG, res), null, 'a command that printed it keeps its own result');
+    for (const loginShell of [undefined, 'cmd', 'git-bash']) {
+      const v = transport().classifyFailure(CONFIG, { ...res, terminal: true, loginShell });
+      assert.equal(v?.code, 'EUNKNOWN', stderrTail);
+      assert.match(v.message, message);
+    }
+    assert.deepEqual(transport().classifyFailure(CONFIG, { ...res, terminal: true, loginShell: 'posix' }),
+      transport().classifyFailure(CONFIG, res), stderrTail);
+    assert.equal(transport().classifyFailure(CONFIG, { ...res, started: true }), null, 'a command that printed it keeps its own result');
   }
   // The refused session is a failure only when the login that followed failed too.
   assert.equal(transport().classifyFailure(CONFIG, { code: 0, stderr: '', stderrTail: full, terminal: true }), null);
@@ -1877,7 +1842,7 @@ test('the baseline probe reaches ssh through the builder of an exec', async (t) 
   assert.match(w[8], /^CC_EXEC_TOKEN=./);
   // The command can read its token, and must not be able to print a mark with it.
   assert.ok(w[4].length > 0 && !w[8].includes(w[4]));
-  assert.deepEqual(w.slice(9), ['/bin/sh', '-c', PROBE_SCRIPT]);
+  assert.deepEqual(w.slice(9), ['/bin/sh', '-c', `${PROBE_SCRIPT}\n${HOST_LINE}`]);
 });
 
 // PINS quoting safety on the exec path: hostile argv survives the real

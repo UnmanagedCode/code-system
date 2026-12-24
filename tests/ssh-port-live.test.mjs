@@ -13,7 +13,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { controlDir, controlPathFor, createSshTransport } from '../src/launcher/kinds/ssh.mjs';
+import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
+import { controlDir, controlPathFor } from '../src/launcher/kinds/sshclient.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import {
   authCount, bareSshConfig, controlPathProcs, resolveSshGate, run, setPassword, skipUnlessSsh,

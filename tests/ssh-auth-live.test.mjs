@@ -14,12 +14,14 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { controlDir, controlPathFor, createSshTransport } from '../src/launcher/kinds/ssh.mjs';
+import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
+import { controlDir, controlPathFor } from '../src/launcher/kinds/sshclient.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
 import {
   authCount, bareSshConfig, controlPathProcs, resolveSshGate, run, setPassword, skipUnlessSsh,
   withSshTarget,
 } from './sshFixture.mjs';
+import { Launcher, record, tempStore, writeRecord } from './helpers.mjs';
 import { poolRunner } from './shellFixture.mjs';
 
 const PASSWORD = 'live pw \'quoted\' $x';
@@ -169,6 +171,39 @@ live('a password remote\'s file operations cost one login', async (t, g) => {
   assert.equal(await authCount(g.cli, target.name, 'password for dev'), 1);
 });
 
+async function failedPasswords(g, target) {
+  const res = await run([...g.cli, 'logs', target.name]);
+  return (`${res.stdout}${res.stderr}`.match(/Failed password for dev/g) ?? []).length;
+}
+
+// PINS the same for a whole remote, through the shipped launcher.
+live('ten commands and file operations at once with a wrong password are one failed login', async (t, g) => {
+  const { target, bare, transport, closing } = await credentialTarget(t, g);
+  const right = { host: target.ip, user: 'dev', password: PASSWORD };
+  closing(right);
+  const store = await tempStore();
+  t.after(() => store.cleanup());
+  await writeRecord(store.dir, record('alpha', { kind: 'ssh', config: { ...right, password: 'not the password' } }));
+  const l = new Launcher(['--kind', 'ssh'], { CODE_SYSTEM_STORE: store.dir, CODE_SYSTEM_SSH: JSON.stringify([...g.ssh, '-F', bare]) });
+  t.after(() => l.kill());
+  await l.hello();
+  const ops = [
+    { type: 'exec', cwd: '/', argv: ['true'] }, { type: 'exec', cwd: '/', argv: ['true'], fileOp: true },
+    { type: 'readFile', path: '/etc/passwd' }, { type: 'listEntries', paths: [{ path: '/' }] },
+    { type: 'exec', cwd: '/', argv: ['id'] },
+  ];
+  const ids = Array.from({ length: 10 }, (_, i) => `x${i}`);
+  ids.forEach((id, i) => l.send({ ...ops[i % ops.length], id, remoteId: 'alpha' }));
+  for (const id of ids) {
+    const f = await l.waitFor(x => x.id === id);
+    assert.deepEqual([f.type, f.code], ['error', 'EUNKNOWN'], JSON.stringify(f));
+    assert.match(f.message, /Disconnect and Connect/);
+  }
+  assert.equal(await failedPasswords(g, target), 1);
+  // Takes the refusal away again: the next target can have the same address.
+  await transport.connect(right);
+});
+
 // PINS what a wrong password costs, counted by sshd: one login however many operations
 // there are, also while the connection of commands is up, and one more after a Connect.
 live('a wrong password for the file shells is refused once', async (t, g) => {
@@ -177,10 +212,7 @@ live('a wrong password for the file shells is refused once', async (t, g) => {
   const wrong = { ...right, password: 'not the password' };
   closing(right);
   const op = poolRunner(t, transport, { remoteId: 'alpha', config: wrong });
-  const refused = async () => {
-    const res = await run([...g.cli, 'logs', target.name]);
-    return (`${res.stdout}${res.stderr}`.match(/Failed password for dev/g) ?? []).length;
-  };
+  const refused = () => failedPasswords(g, target);
   const burst = async () => {
     for (let i = 0; i < 5; i++) {
       await assert.rejects(op({ script: 'id -un' }), (e) => e.code === 'EUNKNOWN' && /could not authenticate/.test(e.message));

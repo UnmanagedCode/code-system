@@ -5,6 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createAgentTransport, readMarker } from '../src/launcher/kinds/agent.mjs';
+import { trampoline } from '../src/launcher/kinds/ptyscript.mjs';
 import { keyIdOf } from '../src/agent/protocol.mjs';
 import { BRIDGE_MAIN } from '../src/paths.mjs';
 import { FS_ERROR_CODES } from '../src/launcher/protocol.mjs';
@@ -15,6 +16,9 @@ const k = createAgentTransport();
 const req = (over = {}) => ({
   argv: ['ls', '-la'], shell: null, cwd: '/srv', env: null, stdinMode: 'ignore', remoteId: 'box', token: 'tok123', ...over,
 });
+const ptyReq = {
+  nonce: 'n', token: 'tt', cwd: '/w', cols: 80, rows: 24, argv: ['x'], overlay: Buffer.from('abc'), remoteId: 'box',
+};
 const afterDashes = args => args.slice(args.indexOf('--') + 1);
 
 // PINS: the secret is in NO plan's argv — /proc/<pid>/cmdline is world-readable
@@ -24,7 +28,7 @@ test('no plan carries the secret; every plan carries its key id', () => {
     k.spawnPlan(CONFIG, req()),
     k.spawnPlan(CONFIG, req({ env: { A: 'b' }, stdinMode: 'pipe', shell: 'echo hi', argv: null })),
     k.fileShells(CONFIG, { remoteId: 'box' }).plan('t'),
-    k.ptyPlan(CONFIG, { command: ['/bin/sh', '-c', 'x'], token: 't', remoteId: 'box' }),
+    k.ptyPlan(CONFIG, ptyReq),
   ];
   for (const p of plans) {
     assert.equal(p.file, process.execPath);
@@ -76,9 +80,9 @@ test('a file shell reads its commands from stdin at /, with its remote and its t
 });
 
 test('the pty plan runs the trampoline under --pty with the token, exec mode, no resize relay', () => {
-  const p = k.ptyPlan(CONFIG, { command: ['/bin/sh', '-c', 'tramp'], token: 'tt', remoteId: 'box' });
+  const p = k.ptyPlan(CONFIG, ptyReq);
   assert.ok(p.args.includes('--pty'));
-  assert.deepEqual(afterDashes(p.args), ['/bin/sh', '-c', 'tramp']);
+  assert.deepEqual({ command: afterDashes(p.args), answers: p.answers }, trampoline(ptyReq, { mode: 'exec' }));
   assert.ok(p.args.includes('CC_EXEC_TOKEN=tt'));
   assert.equal(k.ptyMode, 'exec');
   assert.equal(k.ptyResizeRelay, false);

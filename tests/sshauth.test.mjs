@@ -12,9 +12,8 @@ import { spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import {
-  ASKPASS_HELPER, controlPathFor, createSshTransport, sshAuth, sshBaseArgs,
-} from '../src/launcher/kinds/ssh.mjs';
+import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
+import { ASKPASS_HELPER, controlPathFor, sshAuth, sshBaseArgs } from '../src/launcher/kinds/sshclient.mjs';
 import { stubSshCli } from './helpers.mjs';
 
 const PW = 'pa ss"w0rd\'$x ';

@@ -233,7 +233,7 @@ export function createPools({ transport, reap, silenceMs = SILENCE_MS, idleMs = 
       classify: (res) => transport.classifyFailure?.(config, res) ?? null,
       silenceMs,
       idleMs,
-      onLost: ({ token, startedAt }) => track(reap({ config, handle: { pid: null, token, remoteId, loginShell, startedAt } })),
+      onLost: ({ token }) => track(reap({ config, handle: { pid: null, token, remoteId, loginShell } })),
       onIdle: () => { pools.delete(key); track(pool.close()); },
     });
     pools.set(key, pool);

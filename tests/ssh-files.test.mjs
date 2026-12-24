@@ -5,7 +5,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { promises as fs } from 'node:fs';
 import { createPools } from '../src/launcher/pool.mjs';
-import { controlPathFor, createSshTransport } from '../src/launcher/kinds/ssh.mjs';
+import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
+import { controlPathFor } from '../src/launcher/kinds/sshclient.mjs';
 import { UNREACHABLE, sshRig } from './fakeSsh.mjs';
 import { alive, held, running, until } from './shellFixture.mjs';
 import { stubWindowsSsh } from './windowsSsh.mjs';
@@ -29,7 +30,7 @@ test('file shells and commands never share a connection', async (t) => {
   assert.deepEqual([(await r.logins()).length, r.sockets().length], [2, 1]);
   await Promise.all(r.pools.close());
   assert.deepEqual(r.sockets(), [], 'the file shells close their own');
-  assert.ok(alive(Number(await fs.readFile(commands, 'utf8'))), 'and only that');
+  assert.ok(alive(await r.master(commands)), 'and only that');
 });
 
 test('a session the server refuses never logs in by itself, and every operation is served', async (t) => {
@@ -46,7 +47,7 @@ test('a socket whose connection died is cleared, and one new login serves the ne
   const r = await sshRig(t);
   const shell = Number(await r.run('echo $$'));
   const [socket] = r.sockets();
-  process.kill(Number(await fs.readFile(socket, 'utf8')), 'SIGKILL');
+  process.kill(await r.master(socket), 'SIGKILL');
   process.kill(shell, 'SIGKILL');
   await until(() => !alive(shell), 'the shell to die');
   // The pool may still hand an operation to a shell it has not seen end.
@@ -59,7 +60,7 @@ test('closing after the connection died leaves no socket behind', async (t) => {
   const r = await sshRig(t);
   await r.run('true');
   const [socket] = r.sockets();
-  const master = Number(await fs.readFile(socket, 'utf8'));
+  const master = await r.master(socket);
   process.kill(master, 'SIGKILL');
   await until(() => !alive(master), 'the connection to die');
   assert.deepEqual(r.sockets(), [socket]);

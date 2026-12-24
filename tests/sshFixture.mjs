@@ -33,7 +33,8 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { SSH_ENV, createSshTransport } from '../src/launcher/kinds/ssh.mjs';
+import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
+import { SSH_ENV } from '../src/launcher/kinds/sshfailure.mjs';
 import { DOCKER_ENV } from '../src/launcher/kinds/docker.mjs';
 import { resolveDockerCli, run, settle, tempDir } from './dockerFixture.mjs';
 

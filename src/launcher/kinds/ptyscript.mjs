@@ -53,6 +53,7 @@
 //  - THE PROGRAM WAITS FOR ONE BYTE after `STARTED`, so one that clears the screen
 //    cannot take the marker with it. The terminal stays raw until then.
 //  - NO SIZE IS SET: ssh has set it.
+//  - THE ENVIRONMENT IS TYPED as one line of ASCII (`typedBlob`).
 
 import { shellQuote } from '../fileops.mjs';
 import { cdOperand } from './config.mjs';
@@ -67,10 +68,10 @@ export const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 // The codes the trampoline can answer before a start. EPTY is protocol-level —
 // the target could not give us a working terminal — and may carry a one-word
 // detail; the rest are the spawn failure's FS code (§8).
-export const MARKER_CODES = ['EPTY', 'ENOENT', 'ENOTDIR', 'EACCES'];
+const MARKER_CODES = ['EPTY', 'ENOENT', 'ENOTDIR', 'EACCES'];
 
 // The tools the trampoline runs before the program, each checked up front.
-export const TRAMPOLINE_TOOLS = ['stty', 'tty', 'id', 'head'];
+const TRAMPOLINE_TOOLS = ['stty', 'tty', 'id', 'head'];
 
 const ESC = '\x1b';
 const BEL = '\x07';
@@ -86,7 +87,7 @@ const BEL = '\x07';
 // inherit as an IGNORED signal) keeps ^C and the program's own `kill 0` from ending
 // it, and it reports the program's status — 128+n for a signal, which is all a shell
 // can report.
-function trampoline(viaConsole) {
+function trampolineScript(viaConsole) {
   // One marker: `text` is a printf format whose first `%s` is the nonce.
   const title = (text, args = '') => `printf '\\033]0;${text}\\007' "$_ccp_n"${args}`;
   const mark = (text, args = '') => (viaConsole ? title(text, args) : `printf '${text}\\n' "$_ccp_n"${args}`);
@@ -157,21 +158,28 @@ function trampoline(viaConsole) {
   ].join('\n');
 }
 
-const SCRIPT = trampoline(false);
-const CONSOLE_SCRIPT = trampoline(true);
+const SCRIPT = trampolineScript(false);
+const CONSOLE_SCRIPT = trampolineScript(true);
+// What the console form waits for behind `STARTED`.
+const GO = Buffer.from('\n');
 
 /**
- * The far-side command a kind wraps in its transport. Carries the blob's
- * LENGTH only; the blob itself goes in-band when the trampoline asks.
+ * A terminal's far-side command, for a kind to wrap in its client, and what the launcher
+ * types when the far side prints each marker (`findMarker`'s `kind`). The command carries
+ * the environment's LENGTH only.
  *
- * @param {{nonce:string, cwd:string, cols:number, rows:number, mode:'exec'|'child',
- *          blobBytes:number, argv:string[]|null, viaConsole?:boolean}} o
+ * @param {import('./index.mjs').PtyRequest} req
+ * @param {{mode:'exec'|'child', viaConsole?:boolean}} o
  *   `viaConsole` picks the console form, for a terminal on a Windows host.
- * @returns {string[]}
+ * @returns {{command:string[], answers:{overlay:Buffer, started?:Buffer}}}
  */
-export function ptyTrampolineArgv({ nonce, cwd, cols, rows, mode, blobBytes, argv, viaConsole = false }) {
-  return ['/bin/sh', '-c', viaConsole ? CONSOLE_SCRIPT : SCRIPT, 'sh', nonce, cdOperand(cwd), String(cols), String(rows), mode,
-    String(blobBytes), ...(argv ?? [])];
+export function trampoline({ nonce, cwd, cols, rows, argv, overlay }, { mode, viaConsole = false }) {
+  const blob = viaConsole ? typedBlob(overlay) : overlay;
+  return {
+    command: ['/bin/sh', '-c', viaConsole ? CONSOLE_SCRIPT : SCRIPT, 'sh', nonce, cdOperand(cwd), String(cols), String(rows),
+      mode, String(blob.length), ...(argv ?? [])],
+    answers: { overlay: blob, ...(viaConsole ? { started: GO } : {}) },
+  };
 }
 
 /**
@@ -213,8 +221,8 @@ export function typedBlob(blob) {
 
 /**
  * The trampoline's next marker in what the terminal has printed so far, or
- * null. `end` is the offset just past it. `command` asks for `ptyPlan`'s `typed`
- * and `overlay` for the blob;
+ * null. `end` is the offset just past it. `command` and `overlay` ask for the answer of
+ * that name in the kind's plan;
  * `started` means everything from `end` is the program's.
  * @returns {{kind:'started', tty:string, sid:string, end:number}
  *          |{kind:'command'|'overlay', end:number}
@@ -279,6 +287,12 @@ export class ExitTitle {
     return held;
   }
 }
+
+/**
+ * Whether another session can set the size of the far terminal `tty`. Not that of a
+ * Windows console: ssh's own window change is the resize there.
+ */
+export const resizable = (tty) => !/^\/dev\/cons\d+$/.test(tty);
 
 /**
  * The resize relay's far-side script: set the far terminal's size directly,

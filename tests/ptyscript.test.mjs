@@ -14,7 +14,7 @@ import { promises as fs, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  ENV_NAME_RE, ExitTitle, findMarker, overlayBlob, ptyTrampolineArgv, typedBlob,
+  ENV_NAME_RE, ExitTitle, findMarker, overlayBlob, trampoline, typedBlob,
 } from '../src/launcher/kinds/ptyscript.mjs';
 import { HELPER_INPUT_WINDOW_BYTES, probePtyHelper, spawnPty } from '../src/launcher/ptyhost.mjs';
 
@@ -30,16 +30,17 @@ async function scratch(t) {
 }
 
 // One trampoline under the helper, driven as terminal.mjs drives it: on
-// `OVERLAY` it is sent `env` (name/value pairs, applied in order) in-band.
+// each marker it is sent the trampoline's answer, `env` (name/value pairs, applied in
+// order) on `OVERLAY`.
 // Resolves with everything the terminal printed after the overlay exchange,
 // the final marker, and the helper's exit report. `onOutput` is handed the
 // terminal and everything after the marker, on every chunk once it is seen. The
-// console form is sent the blob as it is typed, and its go unless `go` is false.
+// console form gets no go when `go` is false.
 function runTrampoline({
   cwd, argv = null, env = [], mode = 'exec', cols = 80, rows = 24, helperEnv = process.env, onOutput, viaConsole = false, go = true,
 }) {
   const nonce = randomBytes(12).toString('hex');
-  const blob = viaConsole ? typedBlob(overlayBlob(env)) : overlayBlob(env);
+  const { command, answers } = trampoline({ nonce, cwd, cols, rows, argv, overlay: overlayBlob(env) }, { mode, viaConsole });
   return new Promise((resolve, reject) => {
     let out = '';
     let marker = null;
@@ -49,7 +50,7 @@ function runTrampoline({
     const timer = setTimeout(() => { proc.close(); reject(new Error(`no exit within 10s: ${JSON.stringify(out)}`)); }, 10_000);
     const proc = spawnPty({
       interpreter: probe.interpreter,
-      argv: ptyTrampolineArgv({ nonce, cwd, cols, rows, mode, blobBytes: blob.length, argv, viaConsole }),
+      argv: command,
       env: helperEnv,
       programEnv: {},
       cwd: '/',
@@ -62,11 +63,11 @@ function runTrampoline({
         out += b.toString('latin1');
         if (!marker) marker = findMarker(out, nonce);
         if (marker?.kind === 'overlay') {
-          if (!sent) { sent = true; asked = true; proc.write(blob); }
+          if (!sent) { sent = true; asked = true; proc.write(answers.overlay); }
           out = out.slice(marker.end);
           marker = findMarker(out, nonce);
         }
-        if (viaConsole && go && !gone && marker?.kind === 'started') { gone = true; proc.write(Buffer.from('\n')); }
+        if (answers.started && go && !gone && marker?.kind === 'started') { gone = true; proc.write(answers.started); }
         if (marker) onOutput?.(proc, out.slice(marker.end));
       },
       onWritten() {},
@@ -81,7 +82,8 @@ const tail = (r) => r.out.slice(r.marker.end);
 // PINS THE BYTES every target that is not a Windows console is sent: a deliberate
 // change of the script changes this value, and nothing else may.
 test('the script a Linux target runs is exactly this one', () => {
-  const [, , script] = ptyTrampolineArgv({ nonce: 'n', cwd: '/w', cols: 80, rows: 24, mode: 'child', blobBytes: 3, argv: ['x'] });
+  const req = { nonce: 'n', cwd: '/w', cols: 80, rows: 24, argv: ['x'], overlay: Buffer.from('abc') };
+  const { command: [, , script] } = trampoline(req, { mode: 'child' });
   assert.equal(createHash('sha256').update(script).digest('hex'), '03d3dd5bcba210f18355ccba3a43e11949b7a61ffae1043e8a4427f0198d7e78');
 });
 
@@ -118,7 +120,8 @@ test('a program that is not there is ENOENT; one that is not executable is EACCE
 test('run without a terminal it answers EPTY and starts nothing', { skip: SKIP }, async (t) => {
   const dir = await scratch(t);
   const nonce = randomBytes(12).toString('hex');
-  const [file, ...args] = ptyTrampolineArgv({ nonce, cwd: dir, cols: 80, rows: 24, mode: 'exec', blobBytes: 0, argv: ['echo', 'RAN'] });
+  const req = { nonce, cwd: dir, cols: 80, rows: 24, argv: ['echo', 'RAN'], overlay: Buffer.alloc(0) };
+  const { command: [file, ...args] } = trampoline(req, { mode: 'exec' });
   const r = spawnSync(file, args, { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
   const m = findMarker(r.stdout, nonce);
   assert.deepEqual([m?.kind, m?.code], ['error', 'EPTY'], JSON.stringify(r.stdout));

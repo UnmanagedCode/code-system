@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { HOST_LINE, loginShellFrom } from '../src/launcher/hostos.mjs';
+import { HOST_LINE, loginShellFrom } from '../src/launcher/kinds/windows.mjs';
 
 const run = (PATH = process.env.PATH) => execFileSync('/bin/sh', ['-c', HOST_LINE],
   { env: { PATH }, stdio: ['ignore', 'pipe', 'pipe'] });

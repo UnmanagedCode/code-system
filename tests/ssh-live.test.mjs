@@ -24,7 +24,7 @@ import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { controlPathFor } from '../src/launcher/kinds/ssh.mjs';
+import { controlPathFor, masterAnswers } from '../src/launcher/kinds/sshclient.mjs';
 import { buildReapScript } from '../src/launcher/kinds/reapscript.mjs';
 import { PROBE_SCRIPT, parseProbeOutput, probeBaseline } from '../src/baseline.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
@@ -689,11 +689,9 @@ live('every operation routes on its remoteId, and the routed host really differs
 // with nothing restarted. A memoised connect state would keep reporting a
 // master that is gone.
 //
-// It also pins the [D1] consequence a UI must not overstate: connect/disconnect
-// govern THE MULTIPLEXED MASTER, not authorization. After the master is gone an
-// exec still SUCCEEDS — unmultiplexed, paying its own authentication — and does
-// NOT silently re-create the master.
-live('an out-of-band `ssh -O exit` is reflected, and an exec still succeeds unmultiplexed', async (t, g) => {
+// It also pins that a command then opens the connection again, for whoever comes after it:
+// connect and disconnect are not what decides whether a command may run.
+live('an out-of-band `ssh -O exit` is reflected, and the next exec reopens the connection', async (t, g) => {
   const target = await withSshTarget(t, g);
   const store = await storeFor(t, target);
   const tr = target.transport();
@@ -714,14 +712,12 @@ live('an out-of-band `ssh -O exit` is reflected, and an exec still succeeds unmu
   const authBefore = await authCount(g.cli, target.name);
   const l = launcherFor(t, store, target.sshEnv);
   await l.hello();
-  l.send({ type: 'exec', id: 'after', remoteId: 'alpha', cwd: '/tmp', argv: ['printf', 'unmuxed-ok'] });
+  l.send({ type: 'exec', id: 'after', remoteId: 'alpha', cwd: '/tmp', argv: ['printf', 'reopened-ok'] });
   const exit = await l.waitFor(f => f.type === 'exit' && f.id === 'after');
   assert.equal(exit.code, 0, textOf(l.frames, 'after', 'stderr'));
-  assert.equal(textOf(l.frames, 'after'), 'unmuxed-ok');
-  assert.equal(await authCount(g.cli, target.name), authBefore + 1,
-    'it paid its own authentication — so it really ran unmultiplexed');
-  await assert.rejects(() => fs.stat(cp), /ENOENT/,
-    'and NOTHING was restarted: an exec must not silently re-create the master');
+  assert.equal(textOf(l.frames, 'after'), 'reopened-ok');
+  assert.equal(await authCount(g.cli, target.name), authBefore + 1);
+  assert.equal((await tr.reachability(target.config)).connected, true);
 });
 
 // PINS THE FIX FOR AN OPTION INJECTION against a real host rather than on the
@@ -783,16 +779,9 @@ live('-T holds against a RequestTTY force in the operator\'s own ssh config', as
   assert.deepEqual(bytesOf(l.frames, 'tr'), body, 'and no CR was injected into the payload');
 });
 
-// PINS THE MEASURED TRUTH ABOUT THE CONTROL DIRECTORY, IN BOTH DIRECTIONS —
-// and the first half pins the OPPOSITE of what ssh_config(5)'s "will fall back
-// to connecting normally if the control socket does not exist" suggests for a
-// missing DIRECTORY. Measured: `ControlMaster=auto` with the directory absent
-// exits 255 (`unix_listener: cannot bind to path …`), while `ControlMaster=no`
-// runs fine and creates nothing. That is why every operation carries `no` and
-// `spawnPlan` can stay pure.
-//
-// A mutant switching operations to `auto` reds the first half on a fresh remote.
-live('with no master an exec still runs and creates nothing; after connect() execs share one socket', async (t, g) => {
+// PINS that commands open the connection they share, with one login for all that wait, and
+// that asking whether it is up costs no login and leaves its master alone.
+live('ten first execs open the shared connection with one login, and later ones ride it', async (t, g) => {
   const target = await withSshTarget(t, g);
   const store = await storeFor(t, target);
   const cp = controlPathFor(target.config);
@@ -800,21 +789,20 @@ live('with no master an exec still runs and creates nothing; after connect() exe
 
   const l = launcherFor(t, store, target.sshEnv);
   await l.hello();
-  l.send({ type: 'exec', id: 'cold', remoteId: 'alpha', cwd: '/tmp', argv: ['printf', 'cold-ok'] });
-  const exit = await l.waitFor(f => f.type === 'exit' && f.id === 'cold');
-  assert.equal(exit.code, 0, `a first exec must work with no master at all: ${textOf(l.frames, 'cold', 'stderr')}`);
-  assert.equal(textOf(l.frames, 'cold'), 'cold-ok');
-  await assert.rejects(() => fs.stat(cp), /ENOENT/,
-    'and it must not have created a master — nothing on the pure exec path may bind one');
-
-  // THE OTHER DIRECTION: once connect() has bound one, execs ride it.
-  await target.transport().connect(target.config);
-  const ino = (await fs.stat(cp)).ino;
-  for (const id of ['warm1', 'warm2']) {
-    l.send({ type: 'exec', id, remoteId: 'alpha', cwd: '/tmp', argv: ['printf', 'warm-ok'] });
-    assert.equal((await l.waitFor(f => f.type === 'exit' && f.id === id)).code, 0);
-  }
-  assert.equal((await fs.stat(cp)).ino, ino, 'both execs rode the one master socket');
+  const before = await authCount(g.cli, target.name);
+  const ten = async (name) => {
+    const ids = Array.from({ length: 10 }, (_, i) => `${name}${i}`);
+    for (const id of ids) l.send({ type: 'exec', id, remoteId: 'alpha', cwd: '/tmp', argv: ['true'] });
+    for (const id of ids) assert.equal((await answered(l, id)).code, 0, textOf(l.frames, id, 'stderr'));
+  };
+  const master = async () => (await target.transport().reachability(target.config));
+  await ten('cold');
+  const opened = await master();
+  assert.equal(opened.connected, true);
+  for (let i = 0; i < 200; i++) assert.equal(await masterAnswers(cp), true);
+  await ten('warm');
+  assert.deepEqual(await master(), opened, 'the same process at the same socket');
+  assert.equal(await authCount(g.cli, target.name) - before, 1);
 });
 
 // PINS the relay's blindness detection on THIS target's shell (debian:13-slim's
@@ -1501,13 +1489,17 @@ live('endings: a command past MaxSessions has a clean stderr', async (t, g) => {
 });
 
 // PINS EPTY on both arms of `PermitTTY no`, which ssh answers DIFFERENTLY: a
-// direct connection exits 255 with "PTY allocation request failed" and never
+// direct connection, which a terminal past MaxSessions makes, exits 255 with "PTY allocation request failed" and never
 // runs the command (the classifier's row), while the mux runs it with NO tty
 // (the trampoline's `[ -t 0 ]`). The negative control is the same box with
 // sshd's PermitTTY set back to yes: then it opens.
 live('pty: PermitTTY no is EPTY, direct and through the mux; the same box with PermitTTY yes opens', async (t, g) => {
-  const target = await withSshTarget(t, g, { permitTty: 'no' });
+  const target = await withSshTarget(t, g, { permitTty: 'no', maxSessions: 1 });
   const store = await storeFor(t, target);
+  // As the probe leaves a Linux host. One that may be Windows is told of the full connection.
+  await writeRecord(store.dir, sshRecord('alpha', target.alias, {
+    baseline: { state: 'ok', fingerprint: 'f', missing: [], checkedAt: null, loginShell: 'posix' },
+  }));
   const attempt = async (id) => {
     const l = launcherFor(t, store, target.sshEnv);
     await l.hello();
@@ -1516,16 +1508,26 @@ live('pty: PermitTTY no is EPTY, direct and through the mux; the same box with P
     l.kill();
     return f;
   };
+  const holder = launcherFor(t, store, target.sshEnv);
+  await holder.hello();
+  holder.send({ type: 'exec', id: 'held', remoteId: 'alpha', cwd: '/tmp', argv: ['/bin/sh', '-c', 'echo up; cat'], stdin: 'pipe' });
+  await holder.waitFor(f => f.id === 'held' && f.type === 'stdout');
   const direct = await attempt('d1');
   assert.deepEqual([direct.type, direct.code], ['error', 'EPTY'], `direct: ${JSON.stringify(direct)}`);
-  await target.transport().connect(target.config);
+  // A connection of its own, with room for the terminal.
+  holder.closeStdin();
+  await holder.exited;
+  await target.transport().disconnect(target.config);
   const viaMux = await attempt('m1');
   assert.deepEqual([viaMux.type, viaMux.code], ['error', 'EPTY'], `mux: ${JSON.stringify(viaMux)}`);
 
-  await target.transport().disconnect(target.config);
   const re = await inTarget(g.cli, target.name, 'printf "PermitTTY yes\\n" > /etc/ssh/sshd_config.d/00-tty.conf && kill -HUP 1');
   assert.equal(re.code, 0, re.stderr);
-  assert.ok(await settle(async () => (await attempt(`y${Date.now()}`)).type === 'ptyStarted', 10_000),
+  assert.ok(await settle(async () => {
+    // One opened before sshd read its settings again keeps the old ones.
+    await target.transport().disconnect(target.config);
+    return (await attempt(`y${Date.now()}`)).type === 'ptyStarted';
+  }, 10_000),
     'with PermitTTY yes the same box opens a terminal');
 });
 

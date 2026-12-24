@@ -17,6 +17,7 @@ import {
 } from '../../agent/protocol.mjs';
 import { ensureBroker } from '../../agent/supervisor.mjs';
 import { asObject, execEnv, operatorError } from './config.mjs';
+import { trampoline } from './ptyscript.mjs';
 import { REAP_TAG, TOKEN_VAR, reapScriptFor, reapedCount } from './reapscript.mjs';
 
 // 32 random bytes, base64url without padding — what the card UI generates.
@@ -154,10 +155,11 @@ export function createAgentTransport() {
     ptyResizeRelay: false,
 
     ptyPlan(config, req) {
+      const { command, answers } = trampoline(req, { mode: this.ptyMode });
       const args = [...bridgeHead(config, req.remoteId, '/'), '--pty'];
       if (req.remoteId !== null) args.push('--env', `CC_REMOTE=${req.remoteId}`);
-      args.push('--env', `${TOKEN_VAR}=${req.token}`, '--', ...req.command);
-      return { file: process.execPath, args, env: undefined };
+      args.push('--env', `${TOKEN_VAR}=${req.token}`, '--', ...command);
+      return { file: process.execPath, args, env: undefined, answers };
     },
 
     /**

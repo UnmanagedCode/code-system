@@ -12,7 +12,7 @@
 
 import path from 'node:path';
 import { listRemoteIds, readRemote } from '../store.mjs';
-import { LOGIN_SHELL_CAPABILITY } from './hostos.mjs';
+import { LOGIN_SHELL_CAPABILITY } from './kinds/windows.mjs';
 
 /**
  * @typedef {{remoteId:string|null, config:object, root:string|null, maxChannels?:unknown,

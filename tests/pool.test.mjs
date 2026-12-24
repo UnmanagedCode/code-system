@@ -147,7 +147,7 @@ test('a cancelled operation that waits never runs, and one that runs takes its s
   await until(() => !alive(Number(pid)), 'the shell to die');
   assert.equal(r.reaped.length, 1);
   const { config, handle } = r.reaped[0];
-  assert.deepEqual([config, handle.token, handle.remoteId, typeof handle.startedAt], [{}, token, 'alpha', 'number']);
+  assert.deepEqual([config, handle.token, handle.remoteId], [{}, token, 'alpha']);
   assert.equal(await r.out('echo ok', { cap: 1 }), 'ok\n');
   assert.equal(existsSync(r.at('ran')), false);
   const gone = new AbortController();

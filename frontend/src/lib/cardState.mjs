@@ -99,8 +99,8 @@ const DISAGREEMENT = {
     'The container is not running. code-system is attach-only and never starts one:'
     + ' start it yourself and it will show here on the next refresh.',
   ssh:
-    'The shared SSH connection is down. Commands still run — each one just pays its own'
-    + ' authentication. Connect again to restore multiplexing.',
+    'The shared SSH connection is down. Commands still run: the next one opens it again. If the host'
+    + ' refused the login, nothing does until you correct the credential, then Disconnect and Connect.',
 };
 
 /**
@@ -119,8 +119,8 @@ export function cardAlert(remote) {
 
   // GATE ON, PROBE DOWN. A WARNING, never an error, on both kinds — for docker
   // the remote genuinely cannot serve until someone starts the container, but
-  // that someone is not us; for ssh the remote WORKS, and only its multiplexing
-  // is gone. Calling either an error sends the operator to debug a fault that
+  // that someone is not us; for ssh the remote WORKS, and only its connection
+  // is closed. Calling either an error sends the operator to debug a fault that
   // is not there.
   if (enabled && probe.level === 'down') {
     return { level: 'warn', text: own(DISAGREEMENT, remote.kind) ?? `The target is not reachable: ${probe.detail}` };
