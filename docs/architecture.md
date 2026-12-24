@@ -1376,12 +1376,12 @@ and `fileops.mjs` are kind-agnostic and `spawnPlan` is pure, so **`host` passing
 the core suite proves the core's LOGIC for every kind.** The per-kind residue is
 argv construction, `reap` and `classifyFailure` — covered for `docker` by unit
 tests on the pure `spawnPlan`, `tests/docker-live.test.mjs` against a real
-container, and now the bound run; and for `ssh` by `tests/sshkind.test.mjs` plus
+container, and the bound run; and for `ssh` by `tests/sshkind.test.mjs` plus
 `tests/ssh-live.test.mjs` against a real sshd.
 
-**It does not carry the core's assumptions about when a transport may speak**: the defect
-above is in kind-agnostic `session.mjs` but triggered by where a wrapper CLI puts its own
-diagnostic.
+**It does not carry the core's assumptions about when a transport may speak**: the
+`exec NEVER rejects` defect ("The bound conformance run") is in kind-agnostic `session.mjs`
+but triggered by where a wrapper CLI puts its own diagnostic.
 
 **Do not add a flag to docker or ssh to fake `remotes:false`**: it would be a test-only
 divergence in the one field cc negotiates on, and a bound run needs no such lie.
