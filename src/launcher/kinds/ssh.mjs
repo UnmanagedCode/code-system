@@ -43,7 +43,7 @@ import { CMD_SHELL, NO_GIT_BASH, NO_GIT_BASH_TEXT, changedShellText, cmdShellTex
 import { PTY_INPUT_WINDOW_BYTES, ProtocolError } from '../protocol.mjs';
 import { openFailure } from '../shell.mjs';
 import { REAP_TAG, TOKEN_VAR, reapScriptFor, reapedCount } from './reapscript.mjs';
-import { PTY_ENV_BIN } from './ptyscript.mjs';
+import { PTY_ENV_BIN, trampoline } from './ptyscript.mjs';
 import { buildWindowsReapScript } from './winreap.mjs';
 
 // THE ONE PLACE an ssh remote command string is made. Every builder hands it
@@ -1392,19 +1392,21 @@ export function createSshTransport({ cli, env = process.env } = {}) {
     // reaches the program only. The client's own env is the credential's, as
     // for every invocation.
     //
-    // ON A WINDOWS HOST the command goes in-band too, as `typed`: the string ssh is
+    // ON A WINDOWS HOST the command goes in-band too, as `answers.command`: the string ssh is
     // given is `terminalStarter`'s, whichever of its two shells answers.
     // `ControlMaster=no` also means a master with no room for another session costs
     // one more login and nothing else.
     ptyPlan(config, req) {
       const auth = sshAuth(config, env);
+      const viaConsole = isWindows(req.loginShell);
+      const { command, answers } = trampoline(req, { mode: this.ptyMode, viaConsole });
       const plain = remoteCommand([
         PTY_ENV_BIN, '--',
         ...(req.remoteId !== null ? [`CC_REMOTE=${req.remoteId}`] : []),
         `${TOKEN_VAR}=${req.token}`,
-        ...req.command,
+        ...command,
       ]);
-      const typed = isWindows(req.loginShell) ? typedCommand(plain) : null;
+      const typed = viaConsole ? typedCommand(plain) : null;
       const bare = notWindows(req.loginShell);
       if (!typed && !bare && !fitsCommandLine(plain)) {
         throw new Error(`the terminal's command is ${plain.length} characters long once quoted, and at most`
@@ -1421,7 +1423,7 @@ export function createSshTransport({ cli, env = process.env } = {}) {
           '--', destFor(config), remote,
         ],
         env: auth.env,
-        ...(typed ? { typed } : {}),
+        answers: typed ? { command: typed, ...answers } : answers,
       };
     },
 
@@ -1555,14 +1557,14 @@ export function createSshTransport({ cli, env = process.env } = {}) {
     // for what that guarantees and what it cannot. The measurements live in
     // .wiki/gotchas/ssh-controlmaster-transport.md, the contract and the
     // residual limitation in docs/protocol.md.
-    classifyFailure(config, { code, stdout = '', stderr = '', stderrTail = '', terminal = false, started }) {
+    classifyFailure(config, { code, stdout = '', stderr = '', stderrTail = '', terminal = false, loginShell, started }) {
       const host = String(config?.host ?? '');
       const dest = destFor(config);
 
       // A TERMINAL THAT ENDED BEFORE ANYTHING OF OURS SPOKE, on a host that may be
       // Windows. No command of a caller's has run, so the words may stand anywhere,
       // and the exit code says nothing: under a tty that host's is 0 for whatever ran.
-      if (terminal) {
+      if (terminal && !notWindows(loginShell)) {
         const answer = (message) => ({ code: 'EUNKNOWN', message });
         const printed = joinWrapped(stderrTail);
         if (printed.includes(NO_GIT_BASH_MARKER)) return answer(NO_GIT_BASH_TEXT);

@@ -12,6 +12,7 @@
 import { appendFileSync } from 'node:fs';
 
 import { execEnv } from '../src/launcher/kinds/config.mjs';
+import { trampoline } from '../src/launcher/kinds/ptyscript.mjs';
 import { TOKEN_VAR } from '../src/launcher/kinds/reapscript.mjs';
 import { cutTransport } from './cutTransport.mjs';
 
@@ -59,26 +60,27 @@ export function createTransport(opts = {}) {
       ptyMode: process.env.CODE_SYSTEM_FAKE_PTY_MODE ?? 'exec',
       ptyResizeRelay: process.env.CODE_SYSTEM_FAKE_PTY_RELAY === '1',
       ptyPlan(config, req) {
-        if (config.ptyFail === 'down') return { file: '/bin/sh', args: ['-c', 'echo "FAKE-DOWN: no target"; exit 9'] };
-        if (config.ptyFail === 'garbage') return { file: '/bin/sh', args: ['-c', 'echo "odd: ENOENT happened"; exit 9'] };
+        const { command, answers } = trampoline(req, { mode: this.ptyMode });
+        if (config.ptyFail === 'down') return { file: '/bin/sh', args: ['-c', 'echo "FAKE-DOWN: no target"; exit 9'], answers };
+        if (config.ptyFail === 'garbage') return { file: '/bin/sh', args: ['-c', 'echo "odd: ENOENT happened"; exit 9'], answers };
         // A client the helper cannot exec at all: the helper answers `e` before
         // anything — no OVERLAY, no STARTED — through `onFailed`.
-        if (config.ptyFail === 'noexec') return { file: '/nonexistent/code-system-client', args: [] };
+        if (config.ptyFail === 'noexec') return { file: '/nonexistent/code-system-client', args: [], answers };
         // Asks for the blob as the trampoline does, ON A COOKED TTY that echoes
         // it and prints it back, then dies: the worst case for what a quoted
-        // head could leak. The nonce and the blob's length are the trampoline's
-        // own positional parameters.
+        // head could leak.
         if (config.ptyFail === 'afterOverlay') {
           return {
             file: '/bin/sh',
             args: ['-c', 'printf "%s OVERLAY\\n" "$1"; head -c "$2"; echo; echo "FAKE-GONE: lost"; exit 9',
-              'sh', req.command[4], req.command[9]],
+              'sh', req.nonce, String(answers.overlay.length)],
+            answers,
           };
         }
         const gate = process.env.CODE_SYSTEM_FAKE_PTY_GATE;
         const plumbing = [`${TOKEN_VAR}=${req.token}`, ...(req.remoteId ? [`CC_REMOTE=${req.remoteId}`] : [])];
-        const command = gate ? ['/bin/sh', '-c', GATED, 'sh', gate, ...req.command] : req.command;
-        return { file: '/usr/bin/env', args: ['--', ...plumbing, ...command] };
+        const gated = gate ? ['/bin/sh', '-c', GATED, 'sh', gate] : [];
+        return { file: '/usr/bin/env', args: ['--', ...plumbing, ...gated, ...command], answers };
       },
       classifyFailure(_config, { stderr }) {
         return stderr.startsWith('FAKE-DOWN') ? { code: 'ENOREMOTE', message: 'the fake target is down' } : null;

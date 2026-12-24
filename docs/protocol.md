@@ -423,13 +423,13 @@ characters per terminal.
 
 On a remote whose stored `loginShell` is `cmd` or `git-bash`, a console host stands
 between the trampoline and ssh. It sends what a screen shows, not the bytes written,
-and ssh's exit status is 0 for any command that ran; a login that fails still gives 255. `ptyTrampolineArgv({…, viaConsole: true})` and
-`src/launcher/terminal.mjs` therefore differ from the above in this:
+and ssh's exit status is 0 for any command that ran; a login that fails still gives 255. `trampoline(req, {viaConsole: true})`
+(`kinds/ptyscript.mjs`) therefore differs from the above in this:
 
 | What | Console form |
 |---|---|
 | every marker | a window title, `ESC ] 0 ; <marker> BEL`, which comes through whole. `findMarker` takes both endings |
-| the command | `<nonce> COMMAND` first: Git Bash is there, raw and `-echo`; the launcher types the plan's `typed` ("`ssh` — what goes on the wire") |
+| the command | `<nonce> COMMAND` first: Git Bash is there, raw and `-echo`; the launcher types the plan's `answers.command` ("`ssh` — what goes on the wire") |
 | the environment | on `OVERLAY`, one line of ASCII, `eval "$(echo <base64>\|base64 -d)"` (`typedBlob`), of which `<N>` is the length. A CR in a value is spelled as `$1` of a function, because Git Bash ignores a literal one in script text and a variable could be one the environment sets |
 | the size | not set by the trampoline: ssh has set it |
 | the start | after `STARTED` the trampoline waits for one byte. The launcher sends `\n`, ahead of any held input; then the terminal's settings come back, the screen is cleared and the program starts |
@@ -437,9 +437,9 @@ and ssh's exit status is 0 for any command that ran; a login that fails still gi
 - ssh is not waited for after `EXIT`: it stays while a job the program left holds the
   console.
 - What the launcher types earns no `inputAck`, and nothing is quoted from `COMMAND` on.
-- **The client ends before any marker**, on a remote whose `loginShell` is not
-  `posix`: `classifyFailure` also gets `terminal: true` and `stderrTail`, the end of
-  what was printed. The rows are in "How an ssh failure becomes a code".
+- **The client ends before any marker**: `classifyFailure` gets `terminal: true`, the
+  `loginShell` and `stderrTail`, the end of what was printed, and reads them on a remote
+  whose `loginShell` is not `posix`. The rows are in "How an ssh failure becomes a code".
 
 ### Refusals before anything starts
 

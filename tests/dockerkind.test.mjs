@@ -19,6 +19,7 @@ import {
 } from '../src/launcher/kinds/docker.mjs';
 // MOVED to kinds/reapscript.mjs when card 2026-0004 landed: `ssh` needs the
 // identical relay, so the script is shared rather than copied.
+import { trampoline } from '../src/launcher/kinds/ptyscript.mjs';
 import { buildReapScript } from '../src/launcher/kinds/reapscript.mjs';
 import { stubDockerCli as stubCli } from './helpers.mjs';
 
@@ -844,9 +845,10 @@ test('fileShells: an unrouted shell carries no CC_REMOTE', () => {
 
 // ── terminals: ptyPlan ───────────────────────────────────────────────
 
-// A terminal request as terminal.mjs hands it to a kind: the far-side command
-// (the shared trampoline, opaque here) and the plumbing.
-const PTY_REQ = { command: ['/bin/sh', '-c', 'TRAMPOLINE', 'sh', 'nonce', '/w'], token: 'tok', remoteId: 'r1' };
+// A terminal request as terminal.mjs hands it to a kind.
+const PTY_REQ = {
+  nonce: 'n', token: 'tok', cwd: '/w', cols: 80, rows: 24, argv: ['x'], overlay: Buffer.from('abc'), remoteId: 'r1',
+};
 
 // PINS the terminal's docker argv: a tty (`-i -t`), NO `-w` (the trampoline
 // enters the cwd, so a missing one is our marker rather than an OCI line on the
@@ -855,11 +857,13 @@ const PTY_REQ = { command: ['/bin/sh', '-c', 'TRAMPOLINE', 'sh', 'nonce', '/w'],
 // the trampoline after the container operand.
 test('ptyPlan: -i -t, the detach keys, -u, plumbing-only -e, no -w, and the trampoline after the operand', () => {
   const p = createDockerTransport({ cli: ['sudo', '-n', 'docker'] }).ptyPlan({ container: 'app', user: 'node' }, PTY_REQ);
+  const { command, answers } = trampoline(PTY_REQ, { mode: 'child' });
   assert.equal(p.file, 'sudo');
   assert.deepEqual(p.args, [
     '-n', 'docker', 'exec', '-i', '-t', '--detach-keys', DETACH_KEYS, '-u', 'node',
-    '-e', 'CC_REMOTE=r1', '-e', 'CC_EXEC_TOKEN=tok', '--', 'app', ...PTY_REQ.command,
+    '-e', 'CC_REMOTE=r1', '-e', 'CC_EXEC_TOKEN=tok', '--', 'app', ...command,
   ]);
+  assert.deepEqual(p.answers, answers);
   assert.equal(p.env, undefined, 'the client gets the launcher\'s environment, nothing added');
   const unrouted = createDockerTransport({ cli: ['docker'] }).ptyPlan({ container: 'app' }, { ...PTY_REQ, remoteId: null });
   assert.equal(unrouted.args.includes('-u'), false, 'no identity, no -u');

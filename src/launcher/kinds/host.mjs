@@ -39,7 +39,7 @@
 import os from 'node:os';
 
 import { execEnv } from './config.mjs';
-import { PTY_ENV_BIN } from './ptyscript.mjs';
+import { PTY_ENV_BIN, trampoline } from './ptyscript.mjs';
 import { TOKEN_VAR } from './reapscript.mjs';
 
 // The test seam, sibling to CODE_SYSTEM_STORE. cc spawns the launcher with the
@@ -159,9 +159,11 @@ export function createHostTransport({
     // `CC_REMOTE` is the routing evidence cc's bound-views row reads — and the
     // caller's overlay goes in-band over the terminal, reaching the program only.
     ptyPlan(_config, req) {
+      const { command, answers } = trampoline(req, { mode: this.ptyMode });
       return {
         file: PTY_ENV_BIN,
-        args: ['--', ...(req.remoteId !== null ? [`CC_REMOTE=${req.remoteId}`] : []), `${TOKEN_VAR}=${req.token}`, ...req.command],
+        args: ['--', ...(req.remoteId !== null ? [`CC_REMOTE=${req.remoteId}`] : []), `${TOKEN_VAR}=${req.token}`, ...command],
+        answers,
       };
     },
 

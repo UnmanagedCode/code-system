@@ -26,7 +26,7 @@ import { safeKill, stubSshCli as stubSsh, unmarked } from './helpers.mjs';
 import { stubWindowsSsh } from './windowsSsh.mjs';
 import { PROBE_SCRIPT, probeBaseline } from '../src/baseline.mjs';
 import { makeRunner } from '../src/launcher/run.mjs';
-import { ptyTrampolineArgv } from '../src/launcher/kinds/ptyscript.mjs';
+import { trampoline } from '../src/launcher/kinds/ptyscript.mjs';
 import { reapScriptFor } from '../src/launcher/kinds/reapscript.mjs';
 import { buildWindowsReapScript } from '../src/launcher/kinds/winreap.mjs';
 
@@ -1652,7 +1652,8 @@ test('the live-ssh gate needs BOTH a daemon and a client, and says so when it sk
 // ── terminals: ptyPlan ───────────────────────────────────────────────
 
 const PTY_REQ = {
-  command: ['/bin/sh', '-c', 'TRAMPOLINE', 'sh', 'nonce', '/w'], token: 'tok', remoteId: 'r1', loginShell: 'posix',
+  nonce: 'n', token: 'tok', cwd: '/w', cols: 80, rows: 24, argv: ['x'], overlay: Buffer.from('abc'), remoteId: 'r1',
+  loginShell: 'posix',
 };
 
 // PINS the terminal's ssh argv: `-tt` in place of `-T` (a tty forced even with
@@ -1670,8 +1671,9 @@ test('ptyPlan: -tt not -T, LogLevel=ERROR, no escape char, plumbing on the tramp
   assert.ok(runIndex(p.args, ['-o', 'LogLevel=ERROR']) !== -1);
   assert.ok(runIndex(p.args, ['-e', 'none']) !== -1);
   assert.ok(runIndex(p.args, ['-o', 'ControlMaster=no']) !== -1, 'it multiplexes when a master exists');
+  const { command } = trampoline(PTY_REQ, { mode: 'child' });
   assert.deepEqual(p.args.slice(-3), ['--', DEST,
-    ` ${['/usr/bin/env', '--', 'CC_REMOTE=r1', 'CC_EXEC_TOKEN=tok', ...PTY_REQ.command].map(shellQuote).join(' ')}`]);
+    ` ${['/usr/bin/env', '--', 'CC_REMOTE=r1', 'CC_EXEC_TOKEN=tok', ...command].map(shellQuote).join(' ')}`]);
   assert.equal(p.env, undefined, 'no credential, no client env of its own');
   const pw = transport().ptyPlan({ ...CONFIG, password: 'pw' }, PTY_REQ);
   assert.equal(pw.env?.CODE_SYSTEM_SSH_PASSWORD, 'pw', 'a password remote still carries it in the client env');
@@ -1682,14 +1684,13 @@ test('ptyPlan: -tt not -T, LogLevel=ERROR, no escape char, plumbing on the tramp
 // nothing else may. Neither has anything typed into it but the environment.
 test('ptyPlan: a Linux host, and one not checked yet, are sent exactly this string and nothing more', async (t) => {
   await withTmpdir(t);
-  const command = ptyTrampolineArgv({ nonce: 'n', cwd: '/w', cols: 80, rows: 24, mode: 'child', blobBytes: 3, argv: ['x'] });
   for (const [loginShell, sum] of [
     ['posix', '6c40b45034de2c7a1a45f0294598f7c03b905b25308dc0dd4bd65cbb238d4e55'],
     [undefined, '547047bd832ccb0dd3ee4fa7202a13c57b43ff7e1dfd8d4d461d1a0873b27317'],
   ]) {
-    const p = transport().ptyPlan(CONFIG, { command, nonce: 'n', token: 'tok', remoteId: 'r1', loginShell });
+    const p = transport().ptyPlan(CONFIG, { ...PTY_REQ, loginShell });
     assert.equal(createHash('sha256').update(p.args.at(-1)).digest('hex'), sum, String(loginShell));
-    assert.equal(p.typed, undefined, String(loginShell));
+    assert.deepEqual(p.answers, { overlay: PTY_REQ.overlay }, String(loginShell));
   }
 });
 
@@ -1719,15 +1720,13 @@ test('spawnPlan, reap, connect, disconnect and the check keep -T; only ptyPlan s
 
 // THE QUOTING SURFACE. ssh hands the far login shell ONE string, so every argv
 // word and overlay value must come out of that shell's single tokenization
-// byte-exact. Re-parsed here by a real /bin/sh with a printer in the
-// trampoline's place.
+// byte-exact. Re-parsed here by a real /bin/sh.
 test('ptyPlan: the remote string hands the far side every word byte-exact', async (t) => {
   await withTmpdir(t);
   const values = ['a file with spaces', 'two\nlines', 'hello — héllo', "it's", '$HOME', '*', 'A=b c'];
-  const p = transport().ptyPlan(CONFIG, { ...PTY_REQ, command: ['/usr/bin/printf', '%s\\0', ...values] });
-  const r = spawnSync('/bin/sh', ['-c', p.args.at(-1)], { cwd: os.tmpdir(), env: { PATH: '/usr/bin:/bin', HOME: '/nowhere' } });
-  assert.equal(r.status, 0, String(r.stderr));
-  assert.deepEqual(r.stdout.toString('utf8').split('\0').slice(0, -1), values);
+  const ptyReq = { ...PTY_REQ, argv: values };
+  const p = transport().ptyPlan(CONFIG, ptyReq);
+  assert.deepEqual(shellTokens(p.args.at(-1)).slice(4), trampoline(ptyReq, { mode: 'child' }).command);
   assert.notEqual(p.args.at(-1)[0], "'", 'the remote string never begins with a single quote');
 });
 
@@ -1746,7 +1745,7 @@ test('classifyFailure: a refused pty request is EPTY', () => {
 // host that may be Windows: by words anywhere in what came last, whatever the exit
 // code, because no command of a caller's has run. Without `terminal` the same bytes
 // are a command's own.
-test('classifyFailure: a terminal that never started is named by what came last, and only a terminal', () => {
+test('classifyFailure: a terminal that never started is named by what came last, unless the host is not Windows', () => {
   const title = '\x1b[2J\x1b]0;C:\\WINDOWS\\system32\\conhost.exe\x07';
   const full = 'mux_client_request_session: session request failed: Session open refused by peer\n';
   const denied = `${DEST}: Permission denied (publickey,password).`;
@@ -1757,9 +1756,12 @@ test('classifyFailure: a terminal that never started is named by what came last,
     [255, `${full}${denied}\n`, /me@box.*no room for another session.*Permission denied \(publickey,password\)\.$/],
   ]) {
     const res = { code, stdout: '', stderr: stderrTail, stderrTail };
-    const v = transport().classifyFailure(CONFIG, { ...res, terminal: true });
-    assert.equal(v?.code, 'EUNKNOWN', stderrTail);
-    assert.match(v.message, message);
+    for (const loginShell of [undefined, 'cmd', 'git-bash']) {
+      const v = transport().classifyFailure(CONFIG, { ...res, terminal: true, loginShell });
+      assert.equal(v?.code, 'EUNKNOWN', stderrTail);
+      assert.match(v.message, message);
+    }
+    assert.equal(transport().classifyFailure(CONFIG, { ...res, terminal: true, loginShell: 'posix' }), null, stderrTail);
     assert.equal(transport().classifyFailure(CONFIG, res), null, 'a command that printed it keeps its own result');
   }
   // The refused session is a failure only when the login that followed failed too.

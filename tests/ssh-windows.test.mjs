@@ -14,7 +14,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { PROBE_SCRIPT } from '../src/baseline.mjs';
 import { makeNonce, shellQuote } from '../src/launcher/fileops.mjs';
-import { ptyTrampolineArgv } from '../src/launcher/kinds/ptyscript.mjs';
 import { reapScriptFor } from '../src/launcher/kinds/reapscript.mjs';
 import { createSshTransport } from '../src/launcher/kinds/ssh.mjs';
 import { FS_ERROR_CODES, PTY_INPUT_WINDOW_BYTES, PTY_WINDOW_BYTES } from '../src/launcher/protocol.mjs';
@@ -225,6 +224,11 @@ test('no text from a word is evaluated by the login shell', async (t) => {
   }
 });
 
+const PTY_REQ = {
+  nonce: 'ab12', token: TOKEN, cwd: '/', cols: 80, rows: 24, argv: ['x'], overlay: Buffer.alloc(0), remoteId: 'r1',
+  loginShell: 'cmd',
+};
+
 // Every command string this kind can send, for one stored fact.
 async function everyString(t, loginShell, nasty) {
   const stub = await stubWindowsSsh(t, { windows: false });
@@ -239,7 +243,7 @@ async function everyString(t, loginShell, nasty) {
     env: planOf({ env: { K: nasty }, loginShell }).args.at(-1),
     cwd: planOf({ cwd: `/${nasty}`, loginShell }).args.at(-1),
     fileShell: tr.fileShells(CONFIG, { remoteId: 'r1', loginShell }).plan(TOKEN).args.at(-1),
-    terminal: tr.ptyPlan(CONFIG, { command: ['x', nasty], token: TOKEN, nonce: TOKEN, remoteId: 'r1', loginShell }).args.at(-1),
+    terminal: tr.ptyPlan(CONFIG, { ...PTY_REQ, argv: ['x', nasty], loginShell }).args.at(-1),
     reap,
     sessionReap,
   };
@@ -619,7 +623,7 @@ test('a long terminal command is refused on a host not checked yet, and ssh is n
 const WINDOWS = { cmd: { cmd: true }, 'git-bash': {} };
 const REMOTE = { cmd: 'cmd', 'git-bash': 'yes' };
 const ptyPlanOf = (over = {}) => createSshTransport({ cli: ['ssh'] })
-  .ptyPlan(CONFIG, { command: ['x'], token: TOKEN, nonce: 'ab12', remoteId: 'r1', loginShell: 'cmd', ...over });
+  .ptyPlan(CONFIG, { ...PTY_REQ, ...over });
 // The ssh commands that are not a terminal. Without a file operation, each is a kill relay.
 const relays = async (stub) => (await stub.argvs()).filter(argv => !argv.includes('-tt'));
 // The parent of `p`, or null once `p` has ended.
@@ -873,18 +877,14 @@ test('a resize is relayed to a Windows host whose tty is not a numbered console'
 
 // PINS that a cut inside the group runs not one command of it. A cut in the last
 // characters may leave the group whole, which is the next test's.
-test('a typed command cut before its closing brace runs nothing', async (t) => {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-wincut-'));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
-  const made = path.join(dir, 'ran');
-  const { typed } = ptyPlanOf({ command: ['/usr/bin/touch', made] });
+// With no terminal the trampoline says so on stdout, which tells that it ran.
+test('a typed command cut before its closing brace runs nothing', () => {
+  const { command: typed } = ptyPlanOf().answers;
   const run = (b) => spawnSync('/bin/bash', ['-c', 's=$(base64 -d 2>/dev/null); IFS=; set -f; eval $s'], { input: b });
-  for (let n = 0; n < typed.length - 8; n += 7) {
-    run(typed.subarray(0, n));
-    await assert.rejects(fs.stat(made), { code: 'ENOENT' }, `${n} of ${typed.length} ran the command`);
+  for (let n = 0; n < typed.length - 8; n += 41) {
+    assert.equal(String(run(typed.subarray(0, n)).stdout), '', `${n} of ${typed.length} ran the command`);
   }
-  run(typed);
-  await fs.stat(made);
+  assert.match(String(run(typed).stdout), /ab12 EPTY/);
 });
 
 // PINS that a lost connection inside the command, at any point, never starts the program:
@@ -893,15 +893,13 @@ test('a typed command cut before its closing brace runs nothing', async (t) => {
 test('a command cut short by a lost connection never starts its program', { skip: NO_PTY }, async (t) => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'code-system-wincut-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
-  const blob = Buffer.from('eval ""\n');
-  const nonce = 'ab12';
+  const { nonce } = PTY_REQ;
   // The far bash with only `bytes` of the command ever arriving; `whole` gets the rest too.
   const far = async (n, whole = false) => {
     const made = path.join(dir, `ran${n}`);
-    const plan = ptyPlanOf({ nonce, command: ptyTrampolineArgv({
-      nonce, cwd: '/', cols: 80, rows: 24, mode: 'child', blobBytes: blob.length, argv: ['/usr/bin/touch', made], viaConsole: true,
-    }) });
-    const bytes = plan.typed.length + n;
+    const plan = ptyPlanOf({ argv: ['/usr/bin/touch', made] });
+    const { command, overlay, started } = plan.answers;
+    const bytes = command.length + n;
     const reader = cmdReads(plan.args.at(-1)).terminal.replace(/head -c \d+/, `head -c ${bytes}`);
     let out = '';
     let over = false;
@@ -913,7 +911,7 @@ test('a command cut short by a lost connection never starts its program', { skip
       onStarted() {}, onWritten() {}, onExit() { over = true; }, onFailed() { over = true; },
       onData(b) {
         out += b.toString('latin1');
-        for (const [kind, answer] of [['COMMAND', plan.typed.subarray(0, bytes)], ...(whole ? [['OVERLAY', blob], ['STARTED', '\n']] : [])]) {
+        for (const [kind, answer] of [['COMMAND', command.subarray(0, bytes)], ...(whole ? [['OVERLAY', overlay], ['STARTED', started]] : [])]) {
           if (sent.has(kind) || !new RegExp(`${nonce} ${kind}[^\\x07]*\\x07`).test(out)) continue;
           sent.add(kind);
           p.write(Buffer.from(answer));
@@ -924,7 +922,7 @@ test('a command cut short by a lost connection never starts its program', { skip
     assert.ok(await settle(() => over || (!whole && asked()), 10_000), JSON.stringify(out));
     p.close();
     await new Promise(r => setTimeout(r, 150));
-    return { ran: await fs.stat(made).then(() => true, () => false), asked: asked(), length: plan.typed.length };
+    return { ran: await fs.stat(made).then(() => true, () => false), asked: asked(), length: command.length };
   };
   const { ran, length } = await far(0, true);
   assert.equal(ran, true, 'uncut, and answered, it starts');
@@ -936,10 +934,10 @@ test('a command cut short by a lost connection never starts its program', { skip
 
 // PINS the limit in bytes typed, and that nothing is started past it.
 test('a typed command of exactly the limit is sent, and past it the terminal is refused', { skip: NO_PTY }, async (t) => {
-  const textOf = (plan) => Buffer.from(plan.typed.toString(), 'base64').length;
-  const room = (PTY_INPUT_WINDOW_BYTES / 4) * 3 - textOf(ptyPlanOf({ command: ['x', ''] }));
-  assert.equal(ptyPlanOf({ command: ['x', 'y'.repeat(room)] }).typed.length, PTY_INPUT_WINDOW_BYTES);
-  assert.throws(() => ptyPlanOf({ command: ['x', 'y'.repeat(room + 1)] }), new RegExp(`\\b${PTY_INPUT_WINDOW_BYTES + 4}\\b.*\\b${PTY_INPUT_WINDOW_BYTES}\\b`));
+  const textOf = (plan) => Buffer.from(plan.answers.command.toString(), 'base64').length;
+  const room = (PTY_INPUT_WINDOW_BYTES / 4) * 3 - textOf(ptyPlanOf({ argv: ['x', ''] }));
+  assert.equal(ptyPlanOf({ argv: ['x', 'y'.repeat(room)] }).answers.command.length, PTY_INPUT_WINDOW_BYTES);
+  assert.throws(() => ptyPlanOf({ argv: ['x', 'y'.repeat(room + 1)] }), new RegExp(`\\b${PTY_INPUT_WINDOW_BYTES + 4}\\b.*\\b${PTY_INPUT_WINDOW_BYTES}\\b`));
   const { l, stub } = await rig(t, { cmd: true });
   for (const id of ['cmd', 'yes']) {
     openTerminal(l, id, id, ['/bin/echo', 'x'.repeat(200_000)]);

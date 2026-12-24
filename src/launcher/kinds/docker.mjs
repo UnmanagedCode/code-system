@@ -10,6 +10,7 @@
 
 import { spawn } from 'node:child_process';
 import { asObject, execEnv, operand } from './config.mjs';
+import { trampoline } from './ptyscript.mjs';
 // The kill relay's far-side script is SHARED with `ssh`: identical mechanism,
 // identical reason (a far-side child is not this process's OS descendant).
 import { REAP_TAG, TOKEN_VAR, reapScriptFor, reapedCount } from './reapscript.mjs';
@@ -353,7 +354,7 @@ export function createDockerTransport({ cli, resolver = sharedDockerCli } = {}) 
     ptyResizeRelay: true,
 
     // PURE, like `spawnPlan`. `-i -t` for the tty; NO `-w`, because the
-    // trampoline (`req.command`, kinds/ptyscript.mjs) enters the cwd and
+    // trampoline (kinds/ptyscript.mjs) enters the cwd and
     // answers a missing one with its own marker rather than an OCI line on the
     // terminal; the identity; and the two PLUMBING variables as `-e` — on the
     // trampoline itself, where the reap finds them — and nothing else: the
@@ -365,9 +366,10 @@ export function createDockerTransport({ cli, resolver = sharedDockerCli } = {}) 
       const user = String(config?.user ?? '');
       if (user) args.push('-u', user);
       if (req.remoteId !== null) args.push('-e', `CC_REMOTE=${req.remoteId}`);
-      args.push('-e', `${TOKEN_VAR}=${req.token}`, '--', container, ...req.command);
+      const { command, answers } = trampoline(req, { mode: this.ptyMode });
+      args.push('-e', `${TOKEN_VAR}=${req.token}`, '--', container, ...command);
       const argv = argv0();
-      return { file: argv[0], args: [...argv.slice(1), ...args], env: undefined };
+      return { file: argv[0], args: [...argv.slice(1), ...args], env: undefined, answers };
     },
 
     // `-i` always: a shell's stdin is where its commands come from.

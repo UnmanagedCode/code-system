@@ -143,16 +143,18 @@ implementation covers `exec`, a file shell that does not open and the baseline p
 each stream for it, and a bounded 512-byte TAIL of stderr), `openFailure` in
 `shell.mjs`, and `run.mjs`. The tail exists for `agent`, whose own diagnostic (a session lost
 mid-command) comes AFTER the command's output; the other kinds ignore it, except that
-`src/launcher/terminal.mjs` passes ssh `terminal: true` and a tail for a terminal that
-ended before any marker on a host that may be Windows. Returning `null` — the common
+ssh reads it for a terminal that ended before it started (`terminal: true`, with the
+remote's `loginShell`) on a host that may be Windows. Returning `null` — the common
 case, and every kind without the member — leaves behaviour exactly as it was.
 
-`ptyPlan(config, {command, token, remoteId, nonce, loginShell})` is **optional** and **pure**, with
-`ptyMode` (`'exec'`/`'child'`) and `ptyResizeRelay`. It wraps the far-side
-command `src/launcher/terminal.mjs` hands it — the shared trampoline — in the
-kind's client, which the pty helper then runs under a host pty. `nonce` is the
-terminal's marker secret. A plan with `typed` (ssh to a Windows host) has the core type
-those bytes when the far side prints `<nonce> COMMAND`. A kind without
+`ptyPlan(config, req)` is **optional** and **pure**, with
+`ptyMode` (`'exec'`/`'child'`) and `ptyResizeRelay`. `req` is the terminal as asked for
+(`PtyRequest` in `kinds/index.mjs`), with `nonce`, its marker secret. The kind gets the
+far-side command and its `answers` from the shared `trampoline` (`kinds/ptyscript.mjs`)
+and wraps the command in its client, which the pty helper then runs under a host pty.
+`answers` says what `src/launcher/terminal.mjs` types when the far side prints each
+marker: the environment on `OVERLAY`, and for ssh to a Windows host also the command on
+`COMMAND` and a go on `STARTED`. A kind without
 it never advertises `pty`. See "Terminals" below.
 
 **`ExecRequest.env` is THE FRAME'S OWN `env`**, with `null` meaning "inherit the
@@ -1114,7 +1116,7 @@ how it is built. Measurements: `.wiki/gotchas/pty-transport.md`.
 | Module | Owns | Does not |
 |---|---|---|
 | `src/launcher/ptyhost.mjs` | the probe, and driving `ptyHelper.py` over its stdio protocol: `v` first (always `{}`), `d`/`r` in, `S`/`o`/`w`/`x`/`e` out, with `pause`/`resume`/`close` | know about frames, kinds or the far side |
-| `src/launcher/kinds/ptyscript.mjs` | the far-side trampoline, its console form for a Windows host, its markers (`findMarker`, `ExitTitle`), the in-band environment it reads (`overlayBlob`, `typedBlob` — never argv), and the resize relay's script | spawn anything |
+| `src/launcher/kinds/ptyscript.mjs` | the far-side trampoline, its console form for a Windows host, its markers (`findMarker`, `ExitTitle`), the in-band environment it reads (`overlayBlob`, `typedBlob` — never argv), what is typed at each marker (`trampoline`), and the resize relay's script | spawn anything |
 | `src/launcher/terminal.mjs` | `Terminals`: validation, the plan, the marker, credit, held input, the relay, close/shutdown | build argv (the kind does) |
 
 `Session` only routes: an `exec` with `pty` to `Terminals.open` (after the

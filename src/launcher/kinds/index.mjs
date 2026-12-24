@@ -37,17 +37,16 @@ import { CHANNEL_CAP } from '../pool.mjs';
  *                                   docker and no ssh.
  * @property {(config:object, ctx:{remoteId:string|null, loginShell?:LoginShell}) => FileShells} fileShells
  *   PURE. How one pool (src/launcher/pool.mjs) gets its shells on the target.
- * @property {(config:object, req:{command:string[], token:string, remoteId:string|null, nonce:string, loginShell?:LoginShell})
- *            => {file:string, args:string[], env?:Record<string,string>, typed?:Buffer}} [ptyPlan]
- *   OPTIONAL, and PURE. A TERMINAL's client: wraps `command` — the far-side
- *   trampoline (kinds/ptyscript.mjs), opaque here — in whatever reaches the
+ * @property {(config:object, req:PtyRequest)
+ *            => {file:string, args:string[], env?:Record<string,string>, answers:PtyAnswers}} [ptyPlan]
+ *   OPTIONAL, and PURE. A TERMINAL's client: wraps the far-side `trampoline`
+ *   (kinds/ptyscript.mjs) in whatever reaches the
  *   target WITH A TTY, putting `token` (as CC_EXEC_TOKEN) and `remoteId` (as
  *   CC_REMOTE) on the trampoline's own environment and nothing else. The env
  *   overlay never appears here: the core sends it in-band over the terminal,
  *   and no argv may carry it (/proc/<pid>/cmdline is world-readable). The core runs it
  *   under the host pty helper. A kind without it never advertises `pty`.
- *   `typed` is what the core types into the terminal when the far side prints
- *   `<nonce> COMMAND` (`findMarker`), for a kind that cannot put `command` in argv.
+ *   `answers` is `trampoline`'s, with a `command` for a kind that cannot put it in argv.
  * @property {'exec'|'child'} [ptyMode]  Whether the trampoline `exec`s the program
  *                                   or stays as its parent and reports its exit
  *                                   code in-band (`ExitTitle`), for a client whose
@@ -95,7 +94,7 @@ import { CHANNEL_CAP } from '../pool.mjs';
  *   does: "enabled" must never mean "enabled but we could not".
  *   `disconnect` throwing is a warning on an otherwise-successful disable —
  *   disabling is a safety action and must not be blockable.
- * @property {(config:object, res:{code:number, stdout:string, stderr:string, stderrTail?:string, terminal?:boolean, started?:boolean})
+ * @property {(config:object, res:{code:number, stdout:string, stderr:string, stderrTail?:string, terminal?:boolean, loginShell?:LoginShell, started?:boolean})
  *            => {code:string, message:string, stderr?:string, reason?:string}|null} [classifyFailure]
  *   OPTIONAL. Reads THE TRANSPORT's own error vocabulary — a docker daemon
  *   response, an ssh refusal — and turns a non-zero exit into a named protocol
@@ -107,11 +106,10 @@ import { CHANNEL_CAP } from '../pool.mjs';
  *   `stdout`/`stderr` are bounded HEADS of each stream; `stderrTail` is the
  *   bounded END of stderr, for a transport whose own diagnostic can arrive
  *   after the command's output (`agent`: a session lost mid-command). It is
- *   absent where no tail exists (a terminal that never started, unless `terminal`).
+ *   absent for a terminal whose far side has spoken, as nothing may be quoted then.
  *
- *   `terminal` marks a terminal whose client ended before any marker, on a host that
- *   may be Windows: no command has run, and `stderrTail` ends with the client's last
- *   words.
+ *   `terminal` marks a terminal whose client ended before it started: no command has
+ *   run. `loginShell` comes with it.
  *
  *   `started` comes with a plan that is `marked`, and says whether the command did
  *   start. When it did not, both stderr texts are from before it would have; when it
@@ -147,6 +145,16 @@ import { CHANNEL_CAP } from '../pool.mjs';
  *
  * `loginShell` is the stored `baseline.loginShell`, here and on `fileShells`,
  * `ptyPlan` and the `ExecHandle`.
+ */
+
+/**
+ * @typedef {{nonce:string, token:string, cwd:string, cols:number, rows:number, argv:string[]|null,
+ *            overlay:Buffer, remoteId:string|null, loginShell?:LoginShell}} PtyRequest
+ * `overlay` is the program's environment (`overlayBlob`); no `argv` means the login shell.
+ *
+ * @typedef {{command?:Buffer, overlay:Buffer, started?:Buffer}} PtyAnswers
+ * What the core types into the terminal when the far side prints the marker of that name
+ * (`findMarker`). A marker without one is answered with nothing.
  */
 
 /**
