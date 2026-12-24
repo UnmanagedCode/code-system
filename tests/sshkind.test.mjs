@@ -1449,6 +1449,20 @@ test('reap: every doubt in a Windows host\'s answer fails it, in the script\'s o
   }
 });
 
+// PINS the same on a refused account whose connection is still up: the relay ran there, and
+// what it answered is the news, not the refusal.
+test('reap: a doubt in the answer is quoted on a refused account too', async (t) => {
+  await withTmpdir(t);
+  const tr = await scriptedSsh(t, `case " $* " in
+*' -O '*) exit 255 ;;
+*' -N '*) echo 'Permission denied (password).' >&2; exit 255 ;;
+esac
+echo CCREAP partial 2 5 one could not be ended`);
+  await assert.rejects(tr.connect(CONFIG));
+  assert.ok(await tr.refused(CONFIG), 'the refusal is on file');
+  assert.match(await reapOn(tr, 'git-bash'), /CCREAP partial 2 5 one could not be ended.*may have survived/);
+});
+
 // ── U18: where the control directory is created, and where it is NOT ──
 
 // PINS A DESIGN CONSTRAINT THAT WAS MEASURED, and the measurement contradicts

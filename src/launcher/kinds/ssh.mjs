@@ -482,7 +482,7 @@ export function createSshTransport({ cli, env = process.env } = {}) {
       const why = res.stdout.startsWith(`${REAP_TAG} blind`)
         ? 'the target could not read any /proc/<pid>/environ (no `tr`, or no readable /proc)'
         : res.timedOut && !res.stdout.startsWith(REAP_TAG) ? `no answer within ${timeoutMs} ms`
-          : refused ? refused.message : first(res.error?.message || res.stdout || res.stderr) || `exit ${res.code}`;
+          : first(res.error?.message || res.stdout) || refused?.message || first(res.stderr) || `exit ${res.code}`;
       throw new Error(
         `reap could not be proved to have run on '${dest}': ${why}`
         + ' — a remote process may have survived');
