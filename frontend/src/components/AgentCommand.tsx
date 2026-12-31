@@ -37,7 +37,7 @@ export function CommandRow({ label, text }: { label: string; text: string }) {
           {state === 'copied' ? 'Copied' : state === 'failed' ? 'Select & copy' : 'Copy'}
         </Button>
       </div>
-      <code data-slot="agent-command" className="rounded-md border bg-muted px-2 py-1 font-mono text-xs break-all select-all">{text}</code>
+      <code data-slot="agent-command" className="rounded-md border bg-muted px-2 py-1 font-mono text-xs text-foreground break-all select-all">{text}</code>
       {state === 'failed' && (
         <p id={noteId} className="text-xs text-muted-foreground">
           The browser would not give this page the clipboard — select the command and copy it by hand.

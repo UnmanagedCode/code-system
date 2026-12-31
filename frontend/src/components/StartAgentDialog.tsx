@@ -32,8 +32,8 @@ export function StartAgentDialog({ remoteId, remotes, broker, onClose }: {
   return (
     <Dialog open={remoteId !== null} onOpenChange={(open) => { if (!open) onClose(); }}>
       <DialogContent onOpenAutoFocus={focusContent}>
-        <DialogHeader className="pr-8">
-          <DialogTitle>How to start the agent</DialogTitle>
+        <DialogHeader>
+          <DialogTitle className="pr-8">How to start the agent</DialogTitle>
           <DialogDescription>
             The agent is a small program that lets code-conductor run commands on a Linux machine. Start it on the
             machine for remote '<Name>{id}</Name>' when its card says no agent is connected, for example after that
@@ -62,8 +62,8 @@ function Instructions({ remoteId, remote, broker }: { remoteId: string; remote: 
         )}
         {state === 'listener-down' && (
           <Alert variant="destructive" role="note">
-            <AlertDescription className="break-words">
-              <p className="min-w-0 break-all">{brokerLine(broker)?.text}</p>
+            <AlertDescription>
+              <p className="wrap-anywhere">{brokerLine(broker)?.text}</p>
               <p>No agent can connect until it runs. This page keeps checking, and the commands appear here once it does.</p>
             </AlertDescription>
           </Alert>
