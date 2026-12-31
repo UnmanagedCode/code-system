@@ -97,7 +97,14 @@ export function RemoteCard({ remote, descriptor, busy, onGate, onEdit, onDelete,
       )}
 
       {onStartHelp && (
-        <Button type="button" variant="link" size="sm" className="w-fit px-0" aria-haspopup="dialog" onClick={onStartHelp}>
+        <Button
+          type="button"
+          variant="link"
+          size="sm"
+          className="h-auto min-h-8 w-fit px-0 py-1 text-left whitespace-normal text-foreground underline"
+          aria-haspopup="dialog"
+          onClick={onStartHelp}
+        >
           How to start the agent
         </Button>
       )}

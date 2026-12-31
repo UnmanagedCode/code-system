@@ -6,7 +6,7 @@ import { AGENT_PYTHON_MIN, SECRET_PLACEHOLDER, agentStartCommands, agentStartSta
 import { focusContent } from '@/lib/modalFocus';
 import type { BrokerStatus, Remote } from '@/lib/types';
 
-const Name = ({ children }: { children: ReactNode }) => <span className="font-mono break-all">{children}</span>;
+const Name = ({ children }: { children: ReactNode }) => <span className="font-mono wrap-anywhere">{children}</span>;
 
 const Section = ({ title, children }: { title: string; children: ReactNode }) => (
   <div className="flex min-w-0 flex-col gap-2 text-sm text-muted-foreground">
@@ -29,18 +29,24 @@ export function StartAgentDialog({ remoteId, remotes, broker, onClose }: {
   const shown = useRef(remoteId);
   if (remoteId !== null) shown.current = remoteId;
   const id = shown.current ?? '';
+  const remote = remotes.find((r) => r.remoteId === id);
   return (
     <Dialog open={remoteId !== null} onOpenChange={(open) => { if (!open) onClose(); }}>
-      <DialogContent onOpenAutoFocus={focusContent}>
+      {/* `min-w-0`: a grid child's widest word would otherwise set the column's width at large text sizes. */}
+      <DialogContent className="[&>*]:min-w-0" onOpenAutoFocus={focusContent}>
         <DialogHeader>
           <DialogTitle className="pr-8">How to start the agent</DialogTitle>
           <DialogDescription>
-            The agent is a small program that lets code-conductor run commands on a Linux machine. Start it on the
-            machine for remote '<Name>{id}</Name>' when its card says no agent is connected, for example after that
-            machine restarts.
+            The agent is a small program that lets code-conductor run commands on a Linux machine.
+            {agentStartState(remote, broker) !== 'gone' && (
+              <>
+                {' '}Start it on the machine for remote '<Name>{id}</Name>' when its card says "no agent connected", for
+                example after that machine restarts.
+              </>
+            )}
           </DialogDescription>
         </DialogHeader>
-        <Instructions remoteId={id} remote={remotes.find((r) => r.remoteId === id)} broker={broker} />
+        <Instructions remoteId={id} remote={remote} broker={broker} />
       </DialogContent>
     </Dialog>
   );

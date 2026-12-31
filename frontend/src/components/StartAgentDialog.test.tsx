@@ -205,7 +205,8 @@ describe('how to start the agent', () => {
     await waitFor(() => expect(commands()).toHaveLength(2));
   });
 
-  // Invariant: a remote deleted while the dialog is open leaves it open, saying so, with no commands.
+  // Invariant: a remote deleted while the dialog is open leaves it open, saying so, with no commands, and
+  // still described, without telling the reader to start that remote.
   it('says so when the remote is deleted', async () => {
     fakePoll();
     const { state, calls } = await openDialog();
@@ -213,6 +214,9 @@ describe('how to start the agent', () => {
     await poll(calls);
     await waitFor(() => expect(status()).toMatch(/not available/));
     expect(commands()).toHaveLength(0);
+    const description = document.getElementById(dialog().getAttribute('aria-describedby') ?? '')?.textContent ?? '';
+    expect(description).not.toBe('');
+    expect(description).not.toContain('host-a');
   });
 
   // Invariant: opening, editing, copying and closing send only GETs.

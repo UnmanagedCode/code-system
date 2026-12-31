@@ -24,12 +24,14 @@ export function CommandRow({ label, text }: { label: string; text: string }) {
   };
   return (
     <div className="flex flex-col gap-1">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-xs text-muted-foreground">{label}</span>
+      {/* The button stays at the top, so it does not move under the pointer when its longer word re-wraps the label. */}
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <span className="flex min-h-8 min-w-12 flex-1 items-center text-xs text-muted-foreground">{label}</span>
         <Button
           type="button"
           variant="outline"
           size="sm"
+          className="h-auto min-h-8 max-w-full py-1 whitespace-normal"
           aria-label={`Copy: ${label}`}
           aria-describedby={state === 'failed' ? noteId : undefined}
           onClick={copy}
