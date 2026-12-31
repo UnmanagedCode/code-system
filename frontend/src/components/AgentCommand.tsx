@@ -3,10 +3,10 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { COPY_RESET_MS } from '@/components/CredRow';
-import { agentCommands } from '@/lib/cardState.mjs';
+import { AGENT_PYTHON_MIN, agentCommands } from '@/lib/cardState.mjs';
 
 /** One command and its copy button: the same awaited, confirmed-on-resolve copy as `CredRow`. */
-function CommandRow({ label, text }: { label: string; text: string }) {
+export function CommandRow({ label, text }: { label: string; text: string }) {
   const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const noteId = useId();
@@ -47,9 +47,20 @@ function CommandRow({ label, text }: { label: string; text: string }) {
   );
 }
 
+/** The editable address the start commands dial. */
+export function ListenerAddress({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+  const id = useId();
+  return (
+    <div className="flex flex-col gap-1.5">
+      <Label htmlFor={id} className="text-xs text-muted-foreground">Listener address, as the target reaches it</Label>
+      <Input id={id} className="font-mono" value={value} onChange={(e) => onChange(e.target.value)} />
+    </div>
+  );
+}
+
 /**
  * THE ONLY TIME THE SECRET IS SHOWN: right after Create or Generate new secret, from the page's
- * memory. The API never returns it, so after a reload the only way back is a new secret.
+ * memory. The API never returns it; `StartAgentDialog` shows the commands without it.
  */
 export function AgentCommand({ remoteId, secret, dialDefault, onDismiss }: {
   remoteId: string;
@@ -59,18 +70,14 @@ export function AgentCommand({ remoteId, secret, dialDefault, onDismiss }: {
   onDismiss: () => void;
 }) {
   const [dial, setDial] = useState(dialDefault);
-  const dialId = useId();
   const cmds = agentCommands({ dial, remoteId, secret });
   return (
     <section aria-label="Start the agent" className="flex flex-col gap-2 rounded-md border p-3">
       <p className="text-sm font-semibold">Start the agent on the target machine</p>
       <p className="text-xs text-muted-foreground">
-        This is the only time the secret is shown. Linux, Python 3.9 or later; the agent reconnects by itself.
+        This is the only time the secret is shown. Linux, Python {AGENT_PYTHON_MIN} or later; the agent reconnects by itself.
       </p>
-      <div className="flex flex-col gap-1.5">
-        <Label htmlFor={dialId} className="text-xs text-muted-foreground">Listener address, as the target reaches it</Label>
-        <Input id={dialId} className="font-mono" value={dial} onChange={(e) => setDial(e.target.value)} />
-      </div>
+      <ListenerAddress value={dial} onChange={setDial} />
       <CommandRow label="Without a checkout" text={cmds.curl} />
       <CommandRow label="From a code-system checkout" text={cmds.checkout} />
       <div className="flex justify-end">

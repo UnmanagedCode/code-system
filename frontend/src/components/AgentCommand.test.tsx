@@ -5,20 +5,11 @@ import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { cleanup } from '@testing-library/react';
-import { DOCKER, addTile, card, cardEl, lastBody, renderApp, unknownBaseline, type Reply } from '@/test/fixtures';
-import { kindDescriptors } from '@/test/backend';
-import type { BrokerStatus, Remote, WorkingRemote } from '@/lib/types';
+import { AGENT, BROKER, DOCKER, addTile, agentRemote, card, cardEl, lastBody, renderApp, type Reply } from '@/test/fixtures';
+import type { BrokerStatus, Remote } from '@/lib/types';
 
-const AGENT = kindDescriptors().find((k) => k.kind === 'agent')!;
 const KINDS = [DOCKER, AGENT];
 const SECRET_RE = /^[A-Za-z0-9_-]{43}$/;
-
-const BROKER: BrokerStatus = { listen: '0.0.0.0:7420', dialDefault: '127.0.0.1:7420', running: true, address: '0.0.0.0:7420', refusals: [] };
-
-const agentRemote = (over: Partial<WorkingRemote> = {}): WorkingRemote => ({
-  remoteId: 'host-a', kind: 'agent', label: 'Host A', enabled: false, config: {}, storedSecrets: ['secret'],
-  mirror: null, baseline: unknownBaseline, reachability: { connected: false, detail: 'no agent connected' }, ...over,
-});
 
 // A backend whose remote list gains the created agent remote, and which serves the listener status.
 function agentBackend(start: Remote[] = []) {

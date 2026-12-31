@@ -301,14 +301,33 @@ and runs commands as the user that started it, with that user's environment.
 
 **The secret is shown only then.** It is kept in the page's memory and never
 returned by code-system's API, so after a reload the card cannot show it again.
-To get a command again, **Edit → Generate new secret → Save**: that replaces the
-secret, **disconnects the agent using the old one**, and switches the card off;
-the new command appears on the card.
+
+### Starting it again
+
+A card with no agent connected, enabled or not, has a **How to start the
+agent** link (not while the card is showing the command above). It opens a
+dialog with the same two commands, the listener address (editable, not stored)
+and what the machine needs. The checkout command there is `make agent …`, run
+from the checkout's top folder.
+
+- **The secret is not in the dialog.** `${PASTE_SAVED_SECRET_HERE:?}` stands
+  where it goes: replace all of it with the saved secret. Left in, the shell
+  names it and starts nothing. Replacing only the words inside `${…:?}` can
+  still start an agent with a wrong secret, which the card then reports as
+  refused.
+- **Listener not running, or its state unreadable:** the dialog says so instead
+  of showing commands, and shows them once it runs.
+- **While it is open:** an agent connecting, or the remote being deleted,
+  replaces the commands with a message.
+- **Lost secret:** **Edit → Generate new secret → Save**. That replaces the
+  secret, **disconnects an agent using the old one**, and switches the card off;
+  the new command appears on the card.
 
 ### What the card shows
 
 - **agent connected** / **no agent connected**, with the agent's host name, pid,
-  Python version and address and since when.
+  Python version and address and since when. With none connected, the card
+  links to [how to start it](#starting-it-again).
 - **Why an agent was refused**, for that card: `last refused: wrong-secret from
   <address> at <time>` — an agent started with an old or mistyped secret.
 - **`the session was replaced N time(s) — two agents may be using this secret`**:

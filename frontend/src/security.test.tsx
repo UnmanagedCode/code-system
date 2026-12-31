@@ -4,7 +4,7 @@ import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import { stripeClass } from '@/lib/cardState.mjs';
-import { REMOTES, card, cardEl, renderApp } from '@/test/fixtures';
+import { AGENT, BROKER, REMOTES, agentRemote, card, cardEl, renderApp } from '@/test/fixtures';
 import type { Remote, WorkingRemote } from '@/lib/types';
 
 const HOSTILE = ['<img src=x onerror=alert(1)>', '<style>*{color:red}</style>', '<script>alert(1)</script>', '<iframe src=x></iframe>'];
@@ -55,6 +55,21 @@ describe('content renders as text', () => {
     // The connect error was replaced by the warning; it rendered inertly while it was shown.
     await user.click(screen.getByRole('button', { name: 'Dismiss' }));
     expect(document.querySelectorAll('img, script, style, iframe')).toHaveLength(0);
+  });
+
+  // Invariant: a hostile listener error stays text in the start dialog.
+  it('a hostile listener error stays text in the start dialog', async () => {
+    const user = userEvent.setup();
+    const error = evil(0, 'broker error');
+    await renderApp({
+      kinds: [AGENT],
+      remotes: [agentRemote()],
+      reply: (path) => (path === 'api/agent/broker' ? { body: { ...BROKER, running: false, error } } : null),
+    });
+    await user.click(card('host-a').getByRole('button', { name: 'How to start the agent' }));
+    expect(screen.getByRole('dialog').textContent).toContain(error);
+    expect(document.querySelectorAll('img, script, iframe')).toHaveLength(0);
+    expect(screen.getByRole('dialog').querySelectorAll('style')).toHaveLength(0);
   });
 
   // Invariant (H8): a hostile remoteId still yields exactly one stripe class from the fixed set; no

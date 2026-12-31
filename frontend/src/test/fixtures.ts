@@ -4,7 +4,7 @@ import { expect, vi } from 'vitest';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import { createElement } from 'react';
 import { App } from '@/App';
-import type { KindDescriptor, Registration, Remote, WorkingRemote } from '@/lib/types';
+import type { BrokerStatus, KindDescriptor, Registration, Remote, WorkingRemote } from '@/lib/types';
 import { kindDescriptors } from './backend';
 
 export const REAL_SSH = kindDescriptors().find((k) => k.kind === 'ssh')!;
@@ -74,6 +74,15 @@ export const pwRemote = (storedSecrets: string[]): WorkingRemote => ({
   remoteId: 'pw-box', kind: 'ssh', label: 'Pw box', enabled: false,
   config: { host: '10.0.0.5', user: 'dev' }, storedSecrets, mirror: null, baseline: unknownBaseline,
   reachability: { connected: false, detail: 'no master' },
+});
+
+export const AGENT = kindDescriptors().find((k) => k.kind === 'agent')!;
+
+export const BROKER: BrokerStatus = { listen: '0.0.0.0:7420', dialDefault: '127.0.0.1:7420', running: true, address: '0.0.0.0:7420', refusals: [] };
+
+export const agentRemote = (over: Partial<WorkingRemote> = {}): WorkingRemote => ({
+  remoteId: 'host-a', kind: 'agent', label: 'Host A', enabled: false, config: {}, storedSecrets: ['secret'],
+  mirror: null, baseline: unknownBaseline, reachability: { connected: false, detail: 'no agent connected' }, ...over,
 });
 
 export interface Call { path: string; method: string; body: unknown; cache?: RequestCache }

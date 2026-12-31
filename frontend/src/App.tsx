@@ -11,11 +11,12 @@ import { RegistrationPanel, type Notice } from '@/components/RegistrationPanel';
 import { BrokenCard, RemoteCard, type CardAction } from '@/components/RemoteCard';
 import { RemoteForm } from '@/components/RemoteForm';
 import { AgentCommand } from '@/components/AgentCommand';
+import { StartAgentDialog } from '@/components/StartAgentDialog';
 import { newSecret } from '@/lib/agentSecret';
 import { api, json } from '@/lib/api';
 import {
-  NEW_KEY, REG_KEY, createDraft, editDraft, fillGenerated, generatedSent, remotePath, routeFromSearch, searchForRoute,
-  submitRequest,
+  NEW_KEY, REG_KEY, createDraft, editDraft, fillGenerated, generatedSent, offersAgentStart, remotePath, routeFromSearch,
+  searchForRoute, submitRequest,
 } from '@/lib/cardState.mjs';
 import { useRemotes } from '@/lib/useRemotes';
 import type { Draft, FormMode, Revealed, WorkingRemote } from '@/lib/types';
@@ -45,6 +46,8 @@ export function App() {
   // A secret this page generated and the backend accepted, for the one card that shows its command.
   // In memory only: the API never returns it, so a reload loses it by design.
   const [revealed, setRevealed] = useState<Revealed | null>(null);
+  // The remote whose start instructions are open. Held here, so polls and card changes leave it open.
+  const [startHelp, setStartHelp] = useState<string | null>(null);
   const addTitleId = useId();
 
   // `history.replaceState`, never pushState and never the hash: cc's bridge demotes pushState anyway,
@@ -199,6 +202,7 @@ export function App() {
               const id = String(r.remoteId);
               const onDelete = () => setPendingDelete(id);
               const editingThis = !r.broken && editing(r);
+              const showsCommand = revealed?.remoteId === id && data.broker !== null;
               return (
                 <CardBoundary
                   key={id}
@@ -221,6 +225,7 @@ export function App() {
                         onGate={(verb) => void gateAction(id, verb)}
                         onEdit={() => go({ view: 'edit', remoteId: id }, editDraft(r, descriptorFor(r.kind), data.mirrorDefaults))}
                         onDelete={onDelete}
+                        onStartHelp={!showsCommand && offersAgentStart(r) ? () => setStartHelp(id) : undefined}
                       >
                         {revealed?.remoteId === id && data.broker && (
                           <AgentCommand
@@ -251,6 +256,7 @@ export function App() {
         onCancel={() => setPendingDelete(null)}
         onConfirm={(id) => { setPendingDelete(null); void deleteRemote(id); }}
       />
+      <StartAgentDialog remoteId={startHelp} remotes={data.remotes} broker={data.broker} onClose={() => setStartHelp(null)} />
     </div>
   );
 }

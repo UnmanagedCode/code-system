@@ -12,10 +12,14 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { kindDescriptors } from '../src/launcher/kinds/index.mjs';
 import {
   agentCommands, brokerLine, fillGenerated, generatedSent,
+  AGENT_PYTHON_MIN, SECRET_PLACEHOLDER, agentStartCommands, agentStartState, offersAgentStart,
   GATE_COPY, STRIPE_COUNT, baselineNotice, gateCopy, own, cardAlert, configPayload, createDraft, editDraft, fieldLabel, gateStatus,
   mirrorDraft, mirrorPayload, mirrorSummary, probeStatus, advancedOpenOnEdit, advancedSummary, registrationView,
   remotePath, routeFromSearch, searchForRoute, stripeClass, submitRequest, switchKind, maxChannelsPayload,
@@ -474,6 +478,100 @@ test('agentCommands quotes every variable part and keeps the secret out of argv'
   // The shell parses the dial back to exactly what was typed.
   const words = execFileSync('/bin/sh', ['-c', `printf '%s\\n' ${evil.curl.split(' | ')[1].split(' --connect ')[1].split(' --remote')[0]}`], { encoding: 'utf8' });
   assert.equal(words, "x'; rm -rf / #\n");
+});
+
+// PINS: the dialog's commands are the one-time commands with only the secret and
+// the checkout's path differing.
+test('agentStartCommands differs from agentCommands only in the secret and the make prefix', () => {
+  const o = { dial: '10.0.0.9:7999', remoteId: 'box' };
+  const c = agentStartCommands(o);
+  const real = agentCommands({ ...o, secret: 'Se_cr-et' });
+  assert.ok(c.curl.includes(`CODE_SYSTEM_AGENT_SECRET=${SECRET_PLACEHOLDER} python3`), c.curl);
+  assert.equal(c.curl.replace(SECRET_PLACEHOLDER, () => 'Se_cr-et'), real.curl);
+  assert.equal(c.checkout,
+    `CODE_SYSTEM_AGENT_SECRET=${SECRET_PLACEHOLDER} make agent ARGS='--connect 10.0.0.9:7999 --remote box'`);
+  const evil = agentStartCommands({ dial: "x'; rm -rf / #", remoteId: 'box' });
+  const words = execFileSync('/bin/sh', ['-c', `printf '%s\\n' ${evil.curl.split(' | ')[1].split(' --connect ')[1].split(' --remote')[0]}`], { encoding: 'utf8' });
+  assert.equal(words, "x'; rm -rf / #\n");
+});
+
+// PINS: a command pasted with the placeholder left in names it, starts nothing,
+// and leaves an interactive shell open. The interactive half needs a terminal:
+// dash reading a pipe exits where dash at a prompt does not.
+test('a command with the placeholder left in starts nothing', (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'cs-placeholder-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const marker = path.join(dir, 'started');
+  const fake = (name, body) => {
+    writeFileSync(path.join(dir, name), `#!/bin/sh\n${body}\n`);
+    chmodSync(path.join(dir, name), 0o755);
+  };
+  fake('curl', 'exit 0');
+  for (const name of ['python3', 'make']) fake(name, `printf '%s\\n' "$CODE_SYSTEM_AGENT_SECRET" >> '${marker}'`);
+  const env = { PATH: `${dir}:${process.env.PATH}`, HOME: dir, HISTFILE: '/dev/null' };
+  const run = (shell, args, input) => spawnSync(shell, args, { cwd: dir, env, input, encoding: 'utf8', timeout: 5_000 });
+
+  const interactive = { sh: '-i', bash: '--norc -i', dash: '-i', zsh: '-f -i' };
+  const shells = Object.keys(interactive)
+    .map(name => [name, process.env.PATH.split(':').map(d => path.join(d, name)).find(existsSync)])
+    .filter(([, bin]) => bin);
+  assert.ok(shells.some(([name]) => name === 'sh'), 'sh is installed');
+
+  const commands = Object.values(agentStartCommands({ dial: 'h:1', remoteId: 'box' }));
+  for (const [name, shell] of shells) {
+    for (const command of commands) {
+      const one = run(shell, ['-c', command]);
+      assert.equal(one.error, undefined, `${name}: ${command}`);
+      assert.ok(one.status > 0, `${name} exits non-zero: ${one.status} ${command}`);
+      assert.match(one.stderr, /PASTE_SAVED_SECRET_HERE/, name);
+      // `AL""IVE`, so the terminal's echo of the typed line cannot satisfy the match.
+      const typed = run('script', ['-qec', `${shell} ${interactive[name]}`, '/dev/null'], `${command}\necho AL""IVE\nexit\n`);
+      assert.equal(typed.error, undefined, `script (util-linux) runs ${name}`);
+      assert.match(typed.stdout, /ALIVE\r?$/m, `${name} stays open: ${typed.stdout}`);
+      assert.ok(!existsSync(marker), `${name} started nothing: ${command}`);
+
+      // The positive control: the same command with a secret does start.
+      const real = run(shell, ['-c', command.replace(SECRET_PLACEHOLDER, () => 'Se_cr-et')]);
+      assert.equal(real.status, 0, `${name}: ${real.stderr}`);
+      assert.equal(readFileSync(marker, 'utf8'), 'Se_cr-et\n', name);
+      rmSync(marker);
+    }
+  }
+});
+
+test('offersAgentStart: a working agent remote with no agent connected, whatever the gate', () => {
+  const agent = (over) => remote({ kind: 'agent', ...over });
+  for (const enabled of [true, false]) assert.equal(offersAgentStart(agent({ enabled })), true);
+  assert.equal(offersAgentStart(agent({ reachability: { connected: true, detail: '' } })), false);
+  assert.equal(offersAgentStart(agent({ reachability: null })), false);
+  for (const kind of ['docker', 'ssh', 'constructor', '__proto__', 'toString']) {
+    assert.equal(offersAgentStart(remote({ kind })), false, kind);
+  }
+  assert.equal(offersAgentStart({ remoteId: 'x', kind: 'agent', broken: { reason: 'malformed', message: 'bad' } }), false);
+});
+
+test('agentStartState: the first matching state wins', () => {
+  const agent = (connected) => remote({ kind: 'agent', reachability: { connected, detail: '' } });
+  const up = { listen: 'h:1', dialDefault: 'h:1', running: true };
+  const down = { ...up, running: false, error: 'port in use' };
+  assert.equal(agentStartState(undefined, up), 'gone');
+  assert.equal(agentStartState({ remoteId: 'x', broken: { reason: 'malformed', message: 'bad' } }, up), 'gone');
+  assert.equal(agentStartState(remote(), up), 'gone');
+  assert.equal(agentStartState(agent(true), up), 'connected');
+  assert.equal(agentStartState(agent(false), null), 'listener-unknown');
+  assert.equal(agentStartState(agent(false), down), 'listener-down');
+  assert.equal(agentStartState(agent(false), up), 'ready');
+  // Precedence.
+  assert.equal(agentStartState(undefined, null), 'gone');
+  assert.equal(agentStartState(agent(true), down), 'connected');
+  assert.equal(agentStartState(agent(true), null), 'connected');
+});
+
+test('AGENT_PYTHON_MIN is the minimum the agent itself enforces', () => {
+  const src = readFileSync(new URL('../agent/agent.py', import.meta.url), 'utf8');
+  const m = src.match(/def platform_refusal\([\s\S]*?tuple\(version\[:2\]\) < \((\d+), (\d+)\)/);
+  assert.ok(m, 'agent/agent.py no longer matches the version check this test reads');
+  assert.equal(AGENT_PYTHON_MIN, `${m[1]}.${m[2]}`);
 });
 
 test('brokerLine says where the listener runs, or why not, with refusals', () => {
