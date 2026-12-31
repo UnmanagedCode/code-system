@@ -31,13 +31,15 @@ function Dot({ level }: { level: keyof typeof DOT }) {
  * (.wiki/gotchas/gate-versus-probe.md). The action button is how the operator moves the gate; it
  * is not a switch, so an in-flight failure cannot look like a state.
  */
-export function RemoteCard({ remote, descriptor, busy, onGate, onEdit, onDelete, children }: {
+export function RemoteCard({ remote, descriptor, busy, onGate, onEdit, onDelete, onStartHelp, children }: {
   remote: WorkingRemote;
   descriptor: KindDescriptor | null;
   busy: CardAction | undefined;
   onGate: (verb: 'connect' | 'disconnect') => void;
   onEdit: () => void;
   onDelete: () => void;
+  /** Opens the start instructions; absent when the card offers none. */
+  onStartHelp?: () => void;
   /** The edit form, when it is open on this card. */
   children?: ReactNode;
 }) {
@@ -92,6 +94,19 @@ export function RemoteCard({ remote, descriptor, busy, onGate, onEdit, onDelete,
         <Alert role="note" variant={alert.level === 'err' ? 'destructive' : 'warning'}>
           <AlertDescription className="whitespace-pre-wrap">{alert.text}</AlertDescription>
         </Alert>
+      )}
+
+      {onStartHelp && (
+        <Button
+          type="button"
+          variant="link"
+          size="sm"
+          className="h-auto min-h-8 w-fit px-0 py-1 text-left whitespace-normal text-foreground underline"
+          aria-haspopup="dialog"
+          onClick={onStartHelp}
+        >
+          How to start the agent
+        </Button>
       )}
 
       {notice && (

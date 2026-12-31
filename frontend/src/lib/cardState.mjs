@@ -93,8 +93,8 @@ export function probeStatus(remote) {
 // code-system will not do about it.
 const DISAGREEMENT = {
   agent:
-    'No agent is connected, so commands are refused. Start the agent on the target machine — the'
-    + ' command is shown when a secret is generated (Edit → Generate new secret).',
+    'No agent is connected, so commands are refused. Start the agent on the target machine: this card'
+    + ' shows how.',
   docker:
     'The container is not running. code-system is attach-only and never starts one:'
     + ' start it yourself and it will show here on the next refresh.',
@@ -527,6 +527,23 @@ export function generatedSent(body, descriptor) {
 // A shell word: bare when it cannot be misread, single-quoted otherwise.
 const shq = (s) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${String(s).replace(/'/g, `'\\''`)}'`);
 
+/** The oldest Python `agent/agent.py` runs on. */
+export const AGENT_PYTHON_MIN = '3.9';
+
+// Stands where the secret goes in a command shown without one. It must stay UNQUOTED in the command:
+// the shell's own refusal of an unset `${…:?}` is what stops a pasted placeholder from starting an agent.
+export const SECRET_PLACEHOLDER = '${PASTE_SAVED_SECRET_HERE:?}';
+
+// `secretWord` goes in as it is: the caller quotes it, or passes the placeholder.
+function startCommands({ dial, remoteId, secretWord, make }) {
+  const env = `CODE_SYSTEM_AGENT_SECRET=${secretWord}`;
+  const args = `--connect ${shq(dial)} --remote ${shq(remoteId)}`;
+  return {
+    curl: `curl -fsS ${shq(`http://${dial}/agent.py`)} | ${env} python3 - ${args}`,
+    checkout: `${env} ${make} agent ARGS=${shq(args)}`,
+  };
+}
+
 /**
  * The two ways to start an agent, as copyable commands. Every variable part is
  * a quoted shell word, the secret included; it travels in the environment,
@@ -537,12 +554,36 @@ const shq = (s) => (/^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${String(s).repla
  * @returns {{curl:string, checkout:string}}
  */
 export function agentCommands({ dial, remoteId, secret }) {
-  const env = `CODE_SYSTEM_AGENT_SECRET=${shq(secret)}`;
-  const args = `--connect ${shq(dial)} --remote ${shq(remoteId)}`;
-  return {
-    curl: `curl -fsS ${shq(`http://${dial}/agent.py`)} | ${env} python3 - ${args}`,
-    checkout: `${env} make -C path/to/code-system agent ARGS=${shq(args)}`,
-  };
+  return startCommands({ dial, remoteId, secretWord: shq(secret), make: 'make -C path/to/code-system' });
+}
+
+/**
+ * The same commands for a page that does not show the secret: the placeholder
+ * stands where it goes, and the checkout command runs from the checkout's top folder.
+ * @param {{dial:string, remoteId:string}} o
+ * @returns {{curl:string, checkout:string}}
+ */
+export function agentStartCommands({ dial, remoteId }) {
+  return startCommands({ dial, remoteId, secretWord: SECRET_PLACEHOLDER, make: 'make' });
+}
+
+/** Whether a card offers "How to start the agent": no agent connected, measured. */
+export function offersAgentStart(remote) {
+  return !remote?.broken && remote?.kind === 'agent' && probeStatus(remote).level === 'down';
+}
+
+/**
+ * What the start dialog shows for its remote, first match wins.
+ * @param {any} remote
+ * @param {{running?:boolean}|null|undefined} broker
+ * @returns {'gone'|'connected'|'listener-unknown'|'listener-down'|'ready'}
+ */
+export function agentStartState(remote, broker) {
+  if (!remote || remote.broken || remote.kind !== 'agent') return 'gone';
+  if (remote.reachability?.connected === true) return 'connected';
+  if (!broker) return 'listener-unknown';
+  if (broker.running !== true) return 'listener-down';
+  return 'ready';
 }
 
 /**
