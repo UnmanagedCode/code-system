@@ -62,7 +62,7 @@ export function createListener({ broker, tim, log }) {
       let lines;
       try { lines = decoder.push(chunk); }
       catch (e) {
-        if (http) { httpAnswer(431, 'text/plain', 'request header too large\n'); return; }
+        if (http) { httpAnswer(431, 'text/plain; charset=utf-8', 'request header too large\n'); return; }
         fail(REFUSAL.badFrame, e.message); return;
       }
       queue.push(...lines);
@@ -105,10 +105,10 @@ export function createListener({ broker, tim, log }) {
       }
       if (state === 'headers') {
         http.headerBytes += line.length + 1;
-        if (http.headerBytes > PROTOCOL.maxHttpHeaderBytes) { httpAnswer(431, 'text/plain', 'request header too large\n'); return; }
+        if (http.headerBytes > PROTOCOL.maxHttpHeaderBytes) { httpAnswer(431, 'text/plain; charset=utf-8', 'request header too large\n'); return; }
         if (line.length > 0 && !(line.length === 1 && line[0] === 13)) return;
-        if (http.method !== 'GET') { httpAnswer(405, 'text/plain', 'only GET /agent.py is served here\n'); return; }
-        if (http.path !== '/agent.py') { httpAnswer(404, 'text/plain', 'not found — this port serves GET /agent.py\n'); return; }
+        if (http.method !== 'GET') { httpAnswer(405, 'text/plain; charset=utf-8', 'only GET /agent.py is served here\n'); return; }
+        if (http.path !== '/agent.py') { httpAnswer(404, 'text/plain; charset=utf-8', 'not found — this port serves GET /agent.py\n'); return; }
         log(`served agent.py to ${peer}`);
         httpAnswer(200, 'text/x-python; charset=utf-8', broker.agentBytes);
         return;
