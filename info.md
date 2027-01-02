@@ -22,8 +22,8 @@ In New project, choose the machine as the project's system and target, and give 
 
 ## Good to know
 
-- **Setup needs.** Install needs Node.js 22.12 or later. Docker and SSH machines need the docker or ssh command on cc's machine; an Agent machine needs Linux with Python 3.9 or later. Target machines need GNU tools, so plain Alpine and macOS do not work.
+- **Setup needs.** Docker and SSH machines need the docker or ssh command on cc's machine; an Agent machine needs Linux with Python 3.9 or later. Target machines need GNU tools, so plain Alpine and macOS do not work.
 - **Docker can run as root.** Without plain docker access, Code System uses `sudo -n docker`, which is root-equivalent on cc's machine. Set `CODE_SYSTEM_DOCKER` to `["docker"]` in the plugin's environment to turn that off.
-- **No sign-in.** cc has none, and neither does this plugin: anyone who can open cc can add, connect or delete machines, and so control what runs on them.
+- **cc has no sign-in,** and neither does this plugin: anyone who can open cc can add, connect or delete machines, and so control what runs on them.
 - **Secrets and traffic are not encrypted.** Passwords and agent secrets are stored unencrypted under `~/.code-system`. Agent traffic is unencrypted too, so keep Agent machines on a trusted network.
 - **Nothing carries over between commands.** Each command starts at the project root; a cd, an export or a background job does not survive.
