@@ -194,7 +194,11 @@ test('GET /agent.py serves the agent\'s exact bytes; any other path is 404, any 
   assert.match(res.slice(0, split), /^HTTP\/1\.1 200 OK\r\n/);
   assert.match(res.slice(0, split), /Content-Type: text\/x-python/);
   assert.equal(res.slice(split + 4), readFileSync(AGENT_PY, 'utf8'));
-  assert.match(await httpGet(broker.port, 'GET /etc/passwd HTTP/1.1\r\n\r\n'), /^HTTP\/1\.1 404 /);
+  const notFound = await httpGet(broker.port, 'GET /etc/passwd HTTP/1.1\r\n\r\n');
+  const nfSplit = notFound.indexOf('\r\n\r\n');
+  assert.match(notFound.slice(0, nfSplit), /^HTTP\/1\.1 404 /);
+  assert.match(notFound.slice(0, nfSplit), /Content-Type: text\/plain; charset=utf-8\r\n/);
+  assert.equal(notFound.slice(nfSplit + 4), 'not found — this port serves GET /agent.py\n');
   assert.match(await httpGet(broker.port, 'POST /agent.py HTTP/1.1\r\n\r\n'), /^HTTP\/1\.1 405 /);
 });
 
